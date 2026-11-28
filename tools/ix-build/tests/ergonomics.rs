@@ -7,6 +7,51 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+/// Trace: FR-011-AC-7. Provenance: SWM-436.
+#[test]
+fn check_install_refuses_a_host_namespace_escape() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let outside = root.path().join("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700))?;
+    let policy = br#"{"host":"outside-fixture","disk_path":"/tmp"}"#;
+    std::fs::write(outside.join("policy.json"), policy)?;
+    std::fs::create_dir_all(home.join(".ix"))?;
+    std::os::unix::fs::symlink(&outside, home.join(".ix/ix-build"))?;
+    let state = root.path().join("state");
+    std::fs::create_dir(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    let config = root.path().join("safe-policy.json");
+    std::fs::write(&config, br#"{"host":"safe-fixture"}"#)?;
+    let manifest = root.path().join("tools.json");
+    std::fs::write(
+        &manifest,
+        br#"{"schema_version":1,"tools":[{"name":"fixture","executable":"true"}]}"#,
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_ix-build"))
+        .args(["check-install", "--manifest"])
+        .arg(&manifest)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("IX_BUILD_STATE", &state)
+        .env("IX_BUILD_CONFIG", &config)
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("IB_STATE_UNAVAILABLE"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("mismatch ix-build provenance"));
+    assert_eq!(std::fs::read(outside.join("policy.json"))?, policy);
+    assert_eq!(std::fs::read_dir(&outside)?.count(), 1);
+    assert!(std::fs::symlink_metadata(home.join(".ix/ix-build"))?.is_symlink());
+    Ok(())
+}
+
 /// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-444.
 #[test]
 fn policy_show_reports_effective_values_with_default_and_configured_provenance()

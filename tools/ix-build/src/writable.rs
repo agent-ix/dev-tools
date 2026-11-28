@@ -67,11 +67,6 @@ pub(crate) fn is_installed_host_namespace(
         })
 }
 
-pub(crate) fn host_root(home: Option<&Path>) -> PathBuf {
-    let root = home.map_or_else(|| PathBuf::from(".ix"), |home| home.join(".ix"));
-    existing_root(root.join("ix-build"), root.join("locked-build"))
-}
-
 pub(crate) fn validated_host_root(home: Option<&Path>) -> Result<PathBuf> {
     let root = home.map_or_else(|| PathBuf::from(".ix"), |home| home.join(".ix"));
     if !root.try_exists()? {
@@ -188,16 +183,6 @@ fn relocated_policy(source: &Path) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec_pretty(&raw)?)
     } else {
         Ok(bytes)
-    }
-}
-
-// Until install-tools publishes the new alias, use the existing namespace.
-// Never open a second queue or lose the recorded rollout owner during upgrade.
-fn existing_root(new: PathBuf, old: PathBuf) -> PathBuf {
-    if !new.exists() && old.exists() {
-        old
-    } else {
-        new
     }
 }
 
@@ -822,12 +807,14 @@ mod tests {
 
     /// Provenance: SWM-374. Trace: FR-011-AC-7
     #[test]
-    fn host_paths_ignore_lane_ix_home() {
+    fn host_paths_use_supplied_home_without_creating_a_namespace() -> Result<()> {
+        let home = tempfile::tempdir()?;
         assert_eq!(
-            host_root(Some(Path::new("/home/u"))),
-            Path::new("/home/u/.ix/ix-build")
+            validated_host_root(Some(home.path()))?,
+            home.path().join(".ix/ix-build")
         );
-        assert_eq!(host_root(None), Path::new(".ix/ix-build"));
+        assert!(!home.path().join(".ix").exists());
+        Ok(())
     }
 
     /// Provenance: SWM-374. Trace: FR-011-AC-7

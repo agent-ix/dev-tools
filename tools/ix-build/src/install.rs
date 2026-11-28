@@ -187,7 +187,7 @@ fn install_tools_owned(
         )
     })?;
     std::fs::create_dir_all(installed_bin_dir)?;
-    let config_dir = crate::writable::host_root(Some(home));
+    let config_dir = crate::writable::validated_host_root(Some(home))?;
     let shared = crate::writable::private_directory(shared)?;
     let first_rename = first_rename_required(home, &shared)?;
     let existing = crate::store::Store {
@@ -744,7 +744,7 @@ pub(crate) fn check_install(manifest_path: Option<&Path>) -> Result<i32> {
     let mut mismatches = 0_u32;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = &home {
-        let root = crate::writable::host_root(Some(home));
+        let root = crate::writable::validated_host_root(Some(home))?;
         if root.join("state").exists() || root.join("policy.json").exists() {
             Config::read(&root.join("policy.json"))?;
         }
@@ -1074,7 +1074,10 @@ mod tests {
         })?;
         let path = home.join(".ix/ix-build/policy.json");
         assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
-        assert_eq!(std::fs::read_link(shared.join("policy.json"))?, path);
+        assert_eq!(
+            std::fs::read_link(shared.join("policy.json"))?,
+            path.canonicalize()?
+        );
         let installed = Config::read(&path)?;
         let example: Config = serde_json::from_str(include_str!("../policy.example.json"))?;
         for config in [&installed, &example] {
@@ -1136,7 +1139,10 @@ mod tests {
         assert_eq!(config.memory_budget_bytes, Some(52_000_000_000));
         assert_eq!(config.memory_reserve_per_job_by_class["point"], 600_000_000);
         assert_eq!(config.target_root, Some(shared.join("targets")));
-        assert_eq!(std::fs::read_link(shared.join("policy.json"))?, path);
+        assert_eq!(
+            std::fs::read_link(shared.join("policy.json"))?,
+            path.canonicalize()?
+        );
         Ok(())
     }
 

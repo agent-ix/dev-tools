@@ -88,6 +88,35 @@ impl Fixture {
 
 /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-436.
 #[test]
+fn install_refuses_a_host_namespace_escape_without_writing_the_target() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let outside = crate::writable::private_directory(&fixture._root.path().join("outside"))?;
+    std::fs::write(outside.join("policy.json"), b"preserve outside policy")?;
+    std::fs::create_dir_all(fixture.home.join(".ix"))?;
+    symlink(&outside, fixture.home.join(".ix/ix-build"))?;
+    let state = std::fs::read_dir(&fixture.store.path)?.count();
+    let result = fixture.install_mode(
+        None,
+        || panic!("escape must fail before preparation"),
+        || panic!("escape must fail before publication"),
+    );
+    assert!(result.is_err_and(|error| error.code == ErrorCode::State));
+    assert_eq!(
+        std::fs::read(outside.join("policy.json"))?,
+        b"preserve outside policy"
+    );
+    assert_eq!(std::fs::read_dir(&outside)?.count(), 1);
+    assert_eq!(std::fs::read_dir(&fixture.store.path)?.count(), state);
+    assert_eq!(
+        std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
+        b"old artifact"
+    );
+    assert!(fixture.store.queue_hold()?.is_none());
+    Ok(())
+}
+
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-436.
+#[test]
 fn first_rename_shares_busy_store_and_preserves_live_legacy_callers_on_rerun() -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let fixture = Fixture::new()?;
@@ -343,7 +372,7 @@ fn real_legacy_roundtrip(legacy: &Path) -> Result<()> {
     let durable: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.store.path.join("state.json"))?)?;
     // A surviving legacy writer may republish its own supported schema (bc3
-    // writes v2; Titan's older binary writes v1). New writes project to v1.
+    // writes v2; an older binary writes v1). New writes project to v1.
     let written_schema = durable["schema_version"].as_u64().unwrap_or(u64::MAX);
     assert!((1..=u64::from(legacy_schema)).contains(&written_schema));
     if written_schema == 1 {
