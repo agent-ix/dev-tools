@@ -178,6 +178,37 @@ fn namespace_fixture_child() -> Result {
             assert_eq!(fs::read(real.join("metrics.json"))?, ledger);
             assert_eq!(fs::metadata(real.join("lock"))?.ino(), inode);
         }
+        // Recreated temporary policy links must find the durable HOME policy.
+        let durable_policy = home.join(".ix/ix-build/policy.json");
+        let durable_bytes = fs::read(&durable_policy)?;
+        fs::remove_file(real.join("policy.json"))?;
+        let restored = invoke(&legacy_command, &home, Selection::Default)
+            .arg("status")
+            .output()?;
+        assert_success(
+            &restored,
+            "status after temporary policy loss",
+            Selection::Default,
+            reverse,
+        );
+        assert_eq!(
+            real.join("policy.json").canonicalize()?,
+            durable_policy.canonicalize()?
+        );
+        assert_eq!(fs::read(&durable_policy)?, durable_bytes);
+        let collected = invoke(&legacy_command, &home, Selection::Default)
+            .arg("metrics-collect")
+            .output()?;
+        assert_success(
+            &collected,
+            "metrics after temporary policy loss",
+            Selection::Default,
+            reverse,
+        );
+        assert!(
+            String::from_utf8_lossy(&collected.stdout)
+                .contains("ix_build_state_dir_free_bytes{host=\"namespace-fixture\"}")
+        );
         // Arbitrary aliases retain strict rejection; only the two namespace names qualify.
         let foreign = scratch.path().join("custom-state");
         symlink(real, &foreign)?;

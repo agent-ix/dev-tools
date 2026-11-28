@@ -33,8 +33,11 @@ installation, the new binary selects the existing namespace automatically.
 Conflicting old and new stores cause an error; neither is overwritten.
 Fresh hosts create only the new paths. The initial rename can run with active
 leases, queued work and legacy callers. Aliases share the existing store and
-lock; installation keeps the legacy directory and policy in place. During
-this transition, `--drain` waits only for short publication locks. It takes
+lock; installation keeps the legacy directory in place. Host policy becomes
+a durable regular file under `~/.ix/ix-build/policy.json`; the old shared policy
+path aliases that file for surviving callers. Policy edits affect subsequent
+admissions while running leases retain their recorded limits. During this
+transition, `--drain` waits only for short publication locks. It takes
 no queue hold and leaves the running scheduler in charge. Conflicting stores
 and unsafe aliases still cause refusal.
 
@@ -197,8 +200,10 @@ parallelism times `memory_reserve_per_job_bytes` (default 3 GB) against the
 host budget. Their enforced hard cap uses `memory_limit_per_job_bytes`
 (default 8 GB) independently. Non-Cargo commands use requested units.
 Reservations can be overridden per class with `memory_reserve_per_job_by_class`;
-`memory_per_job_by_class` overrides hard limits. A `-j2` command reserves 6 GB
-and can peak at 8.3 GB under its 16 GB cap. Admission never exceeds the sum of
+`memory_per_job_by_class` overrides hard limits. Generated policies reserve
+1.25 GB per job for `block` and `must-fix`, and 0.75 GB for `point`.
+A `-j2` point command reserves 1.5 GB under its 16 GB hard cap.
+Admission never exceeds the sum of
 reserved memory allowed by the measured budget.
 
 Drain queued and running leases before this upgrade. Old binaries reject the

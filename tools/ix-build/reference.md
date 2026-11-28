@@ -56,10 +56,10 @@ Rules:
    old participants refuse drain before swap; the initial rollout needs an
    ordinary empty-queue install.
 6. `policy set KEY VALUE` validates the typed policy and cross-field constraints,
-   including `max_bytes` requiring `target_root` and a disk reserve of at least
-   100 GB. It backs up the previous bytes and atomically records the policy hash
-   in `policy-ledger.json`. `check-install` reports `IB_POLICY_MODIFIED` for edits
-   outside the audited command.
+   including `max_bytes` requiring `target_root`. Disk reserve accepts any
+   nonnegative byte value. It backs up the previous bytes and records the policy hash
+   in `policy-ledger.json` and prints the field's before/after values.
+   Plain file edits are supported; this command is an optional convenience.
 7. Store schema 2 declares `min_reader_version: 2`. Readers check compatibility
    before decoding request payloads and return `IB_STORE_VERSION` with upgrade
    guidance. Legacy schema 1 remains readable and is upgraded on a write.
@@ -121,8 +121,44 @@ non-Cargo commands use requested units. `memory_per_unit_bytes` and
 `memory_reserve_bytes` are required only in `live_available` mode.
 Relative filesystem paths resolve from the policy file's directory.
 On first use, ix-build measures the host and writes a conservative policy.
-Use `ix-build policy show` to print it or `ix-build policy init --force`
-to regenerate it.
+Use `ix-build policy show` to print effective values with a `provenance` map.
+Each provenance entry names its supplying key and source: `configured` for
+values present in the file, or `default` for omitted settings.
+Class reservations and limits include inherited per-job values. The automatic
+`max_request_memory` ceiling is printed as its resolved budget fraction.
+Generated defaults become configured values once written into the file.
+
+`ix-build policy init` writes all defaults visibly into a new durable file.
+An existing file is validated and preserved byte for byte, including operator
+edits. Initialization has no overwrite flag.
+
+Generated policies and the policy example reserve 1,250,000,000 bytes per job
+for `block` and `must-fix`, and 750,000,000 bytes per job for `point`.
+A four-job lease therefore reserves 5 GB, 5 GB, or 3 GB respectively.
+Other classes use the 3 GB per-job fallback. Hard limits retain the separate
+8 GB per-job default and existing cgroup/RSS enforcement.
+The titan host example sets `memory_budget_bytes` to 52,000,000,000.
+
+Edit the policy JSON directly to change admission. Each admission pass reads
+and validates the file again; queued requests use the new budget and class
+values without restarting workers. Running leases keep their granted reservations
+and hard limits. Invalid policy stops admission until corrected.
+For an atomic write with a backup and before/after output, use:
+
+```sh
+ix-build policy set memory_budget_bytes 52000000000
+ix-build policy set memory_reserve_per_job_by_class '{"block":1250000000,"must-fix":1250000000,"point":750000000}'
+ix-build policy set memory_per_job_by_class '{"block":8000000000,"must-fix":8000000000,"point":8000000000}'
+```
+
+Each command validates the whole policy, writes a temporary file, and renames
+it over the policy. A rejected value leaves the file unchanged.
+
+All memory settings accept live JSON edits and `policy set`: admission mode,
+budget, host reserve, per-unit charge, per-job reservation and limit, both
+class override maps, class caps, explicit-request ceiling, and missing-cgroup action.
+Fallbacks apply only when an override is absent; no separate byte ceiling is
+hard-coded in admission or memory enforcement. Existing running grants stay fixed.
 
 Measured defaults rank eligible writable local disks NVMe, SSD, HDD, using
 device metadata and a small file-creation probe rather than throughput tests.
@@ -185,8 +221,8 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `cargo_build_jobs` | Optional maximum Cargo jobs at one active leased unit. At spawn, divide by the total active leased units and clamp to at least one. |
 | `rust_test_threads` | Optional `RUST_TEST_THREADS` value set for each leased command. |
 | `cargo_incremental` | Optional incremental compilation setting; true sets `CARGO_INCREMENTAL=1`, false sets it to `0`. |
-| `target_root` | Optional root for owner-specific `CARGO_TARGET_DIR` directories, used only when the caller has not set `CARGO_TARGET_DIR`. Relative paths resolve from the policy file. |
-| `max_bytes` | Optional size limit for generated per-owner targets; caller-supplied `CARGO_TARGET_DIR` paths are never trimmed by lease cleanup. |
+| `target_root` | Root for generated owner/worktree targets; relative paths resolve from the policy file. |
+| `max_bytes` | Size limit for generated targets; caller-supplied targets are excluded. |
 | `priority_classes` | Mapping of `must-fix`, `point`, `block`, `periodic`, `arch-test`, and `kani` to numeric priorities. The largest value sets the accepted priority limit. |
 | `real_cargo` | Optional Cargo executable path used when this binary is invoked with `argv[0]` basename `cargo`. Relative paths resolve from the policy file. |
 
@@ -199,9 +235,14 @@ leased units include the command being started. The formula is
 `max(1, floor(configured_cargo_build_jobs / active_leased_units))`; for example,
 a policy value of 8 with 3 active units sets `CARGO_BUILD_JOBS=2`.
 When the caller has not set `CARGO_TARGET_DIR` and target lifecycle is enabled,
-each owner receives one generated directory under `target_root`. After the
-owner's final active lease, cleanup removes that directory when its measured
-size exceeds `max_bytes`. A caller-supplied `CARGO_TARGET_DIR` takes precedence
+each owner/worktree pair receives one generated directory under `target_root`.
+Its name is `<owner-key>-<worktree-hash>`, using the first 16 hexadecimal digits
+of SHA-256 over the canonical Git toplevel path, or canonical cwd outside Git.
+Subdirectories and symlink aliases of a worktree reuse its target for warm builds.
+Separate worktrees use separate targets even with the same owner.
+After a target's final active lease, cleanup removes it when its size exceeds `max_bytes`.
+Legacy owner-only directories remain eligible for cleanup after the owner's final active lease.
+A caller-supplied `CARGO_TARGET_DIR` takes precedence
 and is never trimmed by per-lease cleanup; worktree hygiene owns cleanup of a
 worktree's `target/`. Symlink entries are skipped and never followed. Reaching
 the bounded walk's entry limit marks a generated target oversized and removes
@@ -218,14 +259,18 @@ Different slot numbers run concurrently. The Kani replacement is
 `run --class kani -- ...`.
 
 Scheduler commands and the PATH shim read policy from `--config`, then
-`IX_BUILD_CONFIG`, then `/tmp/ix-build-<uid>/policy.json`.
+`IX_BUILD_CONFIG`, then `~/.ix/ix-build/policy.json`.
+An existing legacy `~/.ix/locked-build/policy.json` remains supported.
 State resolves from `--state`, then `IX_BUILD_STATE`, then
 `/tmp/ix-build-<uid>`; the state directory is created mode `0700`.
 Lane `IX_HOME` does not select host state or policy. Host aliases live under
 `~/.ix/ix-build`; generated targets default to its `targets` directory.
-Installation preserves the policy selected by existing host state, adopts the
-old `~/.config/ix-build/policy.json` when applicable, and archives competing
-fallback policy before migration. Policy paths and disk/target directories
+Installation keeps a regular policy file under `~/.ix`, preserving operator
+edits and creating measured defaults only when no policy exists.
+It adopts old `~/.config/ix-build/policy.json` when applicable and recovers
+former temporary policies into durable storage. The shared state's compatibility
+policy link points to this durable file, which survives reboot.
+Policy paths and disk/target directories
 are configuration metadata rather than the random store identity.
 
 The default state path is an owned symlink to `/tmp/ix-build-<uid>`.
@@ -236,7 +281,7 @@ its contents. The shared directory must be owned by the effective user,
 mode `0700`, and a directory rather than a symlink. Unsafe fallback directories
 cause an error; commands never bypass admission after a path failure.
 An existing canonical policy is read without opening it for write. If absent,
-generated policy is published atomically once in the shared state directory.
+generated policy is published atomically once under `~/.ix`.
 This keeps its canonical identity the same for writable and read-only lanes.
 An unwritable target root uses `<fallback>/targets`; explicit `CARGO_TARGET_DIR`
 remains authoritative. `status` includes `state_path`. `policy show` prints

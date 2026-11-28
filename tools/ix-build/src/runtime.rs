@@ -13,6 +13,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, HostSample};
 use crate::error::{Error, ErrorCode, Result};
@@ -58,6 +59,7 @@ pub(crate) fn enqueue(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 pub(crate) fn enqueue_with_memory(
     store: &Store,
     owner: &str,
@@ -218,6 +220,9 @@ pub(crate) fn enqueue_with_memory(
             let memory_reservation_bytes = if memory.is_some() { memory } else { memory_cap_bytes
                 .map(|_| estimate_memory_reservation(config, class_name, memory_parallelism))
                 .transpose()? };
+            if memory.is_none() && let Some(reservation) = memory_reservation_bytes {
+                validate_memory_reservation(config, class_name, memory_parallelism, reservation)?;
+            }
             state.requests.push(Request {
                 telemetry: telemetry.clone(),
                 client: Some(Processes::self_identity()?),
@@ -430,6 +435,7 @@ fn estimate_memory_lease(
     Ok(lease_bytes)
 }
 
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 fn estimate_memory_reservation(config: &Config, class: &str, parallelism: u32) -> Result<u64> {
     let per_job = config
         .memory_reserve_per_job_by_class
@@ -439,11 +445,26 @@ fn estimate_memory_reservation(config: &Config, class: &str, parallelism: u32) -
     let lease_bytes = u64::from(parallelism)
         .checked_mul(per_job)
         .ok_or_else(|| Error::new(ErrorCode::Request, "requested memory reservation overflows"))?;
+    Ok(lease_bytes)
+}
+
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+fn validate_memory_reservation(
+    config: &Config,
+    class: &str,
+    parallelism: u32,
+    lease_bytes: u64,
+) -> Result<()> {
+    let per_job = config
+        .memory_reserve_per_job_by_class
+        .get(class)
+        .copied()
+        .unwrap_or(config.memory_reserve_per_job_bytes);
     let budget = config.memory_budget_bytes.unwrap_or(0);
     if lease_bytes > budget {
         return Err(Error::new(
             ErrorCode::Request,
-            format!("requested memory lease {lease_bytes} exceeds memory budget {budget}"),
+            format!("memory reservation {lease_bytes} exceeds memory budget {budget}; per-job reservation {per_job}; effective jobs {parallelism}"),
         )
         .with_failure(crate::diagnostics::Failure::refused(
             ix_build::wire::Code::RefusedMemoryBudget,
@@ -451,12 +472,13 @@ fn estimate_memory_reservation(config: &Config, class: &str, parallelism: u32) -
             "policy.memory_budget_bytes",
             budget.into(),
             lease_bytes.into(),
-            "requested memory reservation bytes",
+            &format!("memory reservation bytes; per_job_bytes={per_job}; effective_jobs={parallelism}"),
         )));
     }
-    Ok(lease_bytes)
+    Ok(())
 }
 
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 fn resolve_build_parallelism(
     config: &crate::config::Config,
     command: &[String],
@@ -487,14 +509,34 @@ fn resolve_build_parallelism(
     if is_cargo {
         let jobs = prepared.record.cargo_build_jobs.unwrap_or(units);
         let test_threads = prepared.record.rust_test_threads;
-        (
-            Some(jobs),
-            test_threads,
-            jobs.max(test_threads.unwrap_or_default()),
-        )
+        (Some(jobs), test_threads, jobs.max(1))
     } else {
         (None, prepared.record.rust_test_threads, units)
     }
+}
+
+/// Reservation evaluated with the jobs that would be granted now, not at enqueue.
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+pub(crate) fn admission_reservation(
+    request: &Request,
+    config: &Config,
+    active_units: u32,
+) -> Result<u64> {
+    if request.memory_parallelism.is_none()
+        || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
+        || config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted
+    {
+        return Ok(request.reservation_bytes());
+    }
+    let (_, _, jobs) = resolve_build_parallelism(
+        config,
+        &request.command,
+        request.caller_cargo_build_jobs.as_deref(),
+        request.caller_rust_test_threads.as_deref(),
+        request.units,
+        active_units,
+    );
+    estimate_memory_reservation(config, &request.class, jobs)
 }
 
 fn validate_parallelism_input(
@@ -775,6 +817,10 @@ fn launch_worker(
 /// Redacted snapshot suitable for deterministic monitoring consumers.
 #[derive(Serialize)]
 pub struct Report {
+    /// Sum of reservations held by active leases.
+    pub memory_reserved_bytes: u64,
+    /// Whole host admission budget for comparison with active and head reservations.
+    pub memory_budget_bytes: Option<u64>,
     /// Durable admission hold; queued identity and ordering remain unchanged.
     pub queue_hold: Option<crate::queue::Hold>,
     /// Effective policy bound for explicitly sized memory requests.
@@ -1031,6 +1077,7 @@ fn status_at(store: &Store, now: u64, clock: u64) -> Result<Report> {
     status_with_clock(store, || Ok((now, clock)))
 }
 
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 fn status_with_clock(
     store: &Store,
     mut read_clock: impl FnMut() -> Result<(u64, u64)>,
@@ -1057,6 +1104,7 @@ fn status_with_clock(
         Err(error) => (None, Some(error.to_string())),
     };
     let positions = state.queue_positions(&config, clock);
+    let used = state.used();
     let free_budget = config
         .memory_budget_bytes
         .map(|budget| budget.saturating_sub(state.memory_used(&config)));
@@ -1070,7 +1118,7 @@ fn status_with_clock(
                     .as_ref()
                     .map(|processes| processes.identity(worker, &request.id))
             });
-            RequestReport {
+            Ok(RequestReport {
                 trace: {
                     let mut trace = request.trace_snapshot(clock);
                     if request.phase == Phase::Queued {
@@ -1078,9 +1126,18 @@ fn status_with_clock(
                     }
                     trace
                 },
-                memory_needed_bytes: request
-                    .memory_reservation_bytes
-                    .or(request.memory_cap_bytes),
+                memory_needed_bytes: if request.phase == Phase::Queued
+                    && config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted
+                {
+                    admission_reservation(request, &config, used.saturating_add(request.units))
+                        .ok()
+                        .or(request.memory_reservation_bytes)
+                        .or(request.memory_cap_bytes)
+                } else {
+                    request
+                        .memory_reservation_bytes
+                        .or(request.memory_cap_bytes)
+                },
                 memory_free_budget_bytes: free_budget,
                 pid_namespace: request.pid_namespace.clone(),
                 request_id: request.id.clone(),
@@ -1110,11 +1167,12 @@ fn status_with_clock(
                 exit_code: request.exit_code,
                 signal: request.signal,
                 lease_record: request.lease_record.clone(),
-            }
+            })
         })
-        .collect();
-    let used = state.used();
+        .collect::<Result<Vec<_>>>()?;
     Ok(Report {
+        memory_reserved_bytes: state.memory_used(&config),
+        memory_budget_bytes: config.memory_budget_bytes,
         queue_hold: store.queue_hold()?,
         max_request_memory: config.request_memory_cap(),
         max_queued_per_owner: config.owner_queue_cap(),
@@ -1499,6 +1557,9 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
         |state, config, now, clock| {
             let sample = config.sample(now).ok();
             while admission.is_some() {
+                if refuse_impossible_head(state, config, now, clock)? {
+                    continue;
+                }
                 let positions = state.queue_positions(config, clock);
                 let mut ordered: Vec<_> = positions.iter().collect();
                 ordered.sort_by_key(|(_, position)| **position);
@@ -1527,6 +1588,9 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
                 let Some(id) = candidate else {
                     break;
                 };
+                if refuse_impossible_request(state, config, &id, now, clock)? {
+                    continue;
+                }
                 grant_request(state, config, &id, now, clock)?;
             }
             let positions = state.queue_positions(config, clock);
@@ -1582,6 +1646,75 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
     )
 }
 
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+fn refuse_impossible_head(
+    state: &mut crate::model::State,
+    config: &Config,
+    now: u64,
+    clock: u64,
+) -> Result<bool> {
+    let Some(id) = state.next(config, clock).map(|request| request.id.clone()) else {
+        return Ok(false);
+    };
+    refuse_impossible_request(state, config, &id, now, clock)
+}
+
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+fn refuse_impossible_request(
+    state: &mut crate::model::State,
+    config: &Config,
+    id: &RequestId,
+    now: u64,
+    clock: u64,
+) -> Result<bool> {
+    let request = state.find(id)?;
+    if config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted
+        || request.memory_parallelism.is_none()
+        || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
+    {
+        return Ok(false);
+    }
+    let (_, _, jobs) = resolve_build_parallelism(
+        config,
+        &request.command,
+        request.caller_cargo_build_jobs.as_deref(),
+        request.caller_rust_test_threads.as_deref(),
+        request.units,
+        state.used().saturating_add(request.units),
+    );
+    let allocation = estimate_memory_reservation(config, &request.class, jobs)
+        .and_then(|bytes| validate_memory_reservation(config, &request.class, jobs, bytes))
+        .and_then(|()| estimate_memory_lease(config, &request.class, jobs));
+    let Err(error) = allocation else {
+        return Ok(false);
+    };
+    let id = request.id.clone();
+    let mut failure = crate::diagnostics::unscoped(&error, id.0.clone());
+    if let Some(message) = &mut failure.diagnostic.message {
+        *message = message.replace("request=pending ", &format!("request={} ", id.0));
+    }
+    state.finish(
+        &id,
+        Completion {
+            reason: Some("refused"),
+            ..Completion::default()
+        },
+        config,
+        now,
+        clock,
+    )?;
+    let request = state.find_mut(&id)?;
+    request.trace.lifecycle_state = "refused".into();
+    request.trace.diagnostic = failure.diagnostic;
+    let trace = request.trace_snapshot(clock);
+    if let Some(event) = state.events.last_mut() {
+        event.kind = "refused".into();
+        event.trace = trace;
+    }
+    Ok(true)
+}
+
+/// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 fn grant_request(
     state: &mut crate::model::State,
     config: &Config,
@@ -1589,7 +1722,35 @@ fn grant_request(
     now: u64,
     clock: u64,
 ) -> Result<()> {
+    let active_units = state.used().saturating_add(state.find(id)?.units);
     let request = state.find_mut(id)?;
+    if request.memory_parallelism.is_some()
+        && config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted
+    {
+        let (jobs, threads, parallelism) = resolve_build_parallelism(
+            config,
+            &request.command,
+            request.caller_cargo_build_jobs.as_deref(),
+            request.caller_rust_test_threads.as_deref(),
+            request.units,
+            active_units,
+        );
+        if request.memory_limit_key.as_deref() != Some("request.memory_bytes") {
+            request.memory_cap_bytes =
+                Some(estimate_memory_lease(config, &request.class, parallelism)?);
+            request.memory_reservation_bytes = Some(estimate_memory_reservation(
+                config,
+                &request.class,
+                parallelism,
+            )?);
+        }
+        request.memory_cargo_jobs = jobs;
+        request.memory_rust_test_threads = threads;
+        request.memory_parallelism = Some(parallelism);
+        let mut arguments = request.command.get(1..).unwrap_or_default().to_vec();
+        request.lease_record =
+            Some(prepare_request_environment(config, request, &mut arguments, active_units).record);
+    }
     request.observe_blocks(Vec::new(), clock);
     request.phase = Phase::Running;
     request.started_at_ms = Some(now);
@@ -1662,6 +1823,10 @@ fn admit_worker_with_clock(
             state.finish(id, Completion::default(), config, now, clock)?;
             return Ok(Admission::Stopped);
         }
+        while refuse_impossible_head(state, config, now, clock)? {}
+        if state.find(id)?.phase.terminal() {
+            return Ok(Admission::Stopped);
+        }
         let sample = sample_for(config, now);
         let reason = state.admission_reason(id, config, sample.as_ref(), now, clock)?;
         let blockers = state.block_observations(id, config, sample.as_ref(), now, clock)?;
@@ -1683,6 +1848,9 @@ fn admit_worker_with_clock(
                 }
             }
             return Ok(Admission::Waiting);
+        }
+        if refuse_impossible_request(state, config, id, now, clock)? {
+            return Ok(Admission::Stopped);
         }
         grant_request(state, config, id, now, clock)?;
         Ok(Admission::Granted)
@@ -3083,6 +3251,40 @@ fn target_directory(
     request: &Request,
     create: bool,
 ) -> Result<Option<std::path::PathBuf>> {
+    if config.target_root.is_none() {
+        return Ok(None);
+    }
+    let owner_key = owner_target_key(&request.owner);
+    let recorded_key = request
+        .lease_record
+        .as_ref()
+        .and_then(|lease| lease.cargo_target_dir.as_deref())
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|key| {
+            *key == owner_key
+                || key
+                    .strip_prefix(&format!("{owner_key}-"))
+                    .is_some_and(|suffix| {
+                        suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+        });
+    // Cleanup follows the actual assignment even if the command removed its cwd
+    // or changed Git metadata. New leases always derive the modern key.
+    let key = if !create && let Some(key) = recorded_key {
+        key.to_owned()
+    } else {
+        worktree_target_key(&request.owner, &request.cwd)?
+    };
+    target_directory_named(config, request, &key, create)
+}
+
+fn target_directory_named(
+    config: &crate::config::Config,
+    request: &Request,
+    key: &str,
+    create: bool,
+) -> Result<Option<std::path::PathBuf>> {
     let Some(configured_root) = &config.target_root else {
         return Ok(None);
     };
@@ -3116,7 +3318,7 @@ fn target_directory(
         return Ok(None);
     }
     let root = configured_root.canonicalize()?;
-    let target = root.join(owner_target_key(&request.owner));
+    let target = root.join(key);
     if create {
         match std::fs::create_dir(&target) {
             Ok(()) => {}
@@ -3202,22 +3404,65 @@ fn owner_target_key(owner: &str) -> String {
     )
 }
 
+// Hash raw canonical path bytes so non-UTF-8 paths cannot alias via lossy decoding.
+fn worktree_target_key(owner: &str, cwd: &Path) -> Result<String> {
+    let cwd = cwd.canonicalize()?;
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output();
+    let worktree = match output {
+        Ok(output) if output.status.success() => {
+            use std::os::unix::ffi::OsStringExt;
+            let mut path = output.stdout;
+            // Git terminates the path with one newline; preserve newlines in its name.
+            if path.last() == Some(&b'\n') {
+                path.pop();
+            }
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(path)).canonicalize()?
+        }
+        Ok(_) => cwd,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => cwd,
+        Err(error) => return Err(error.into()),
+    };
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(worktree.as_os_str().as_encoded_bytes())
+    );
+    let short_hash: String = hash.chars().take(16).collect();
+    Ok(format!("{}-{short_hash}", owner_target_key(owner)))
+}
+
 fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
+    // Legacy owner-only targets remain eligible for trimming, but are never reused.
+    for legacy in [false, true] {
+        cleanup_target_kind(store, id, legacy)?;
+    }
+    Ok(())
+}
+
+fn cleanup_target_kind(store: &Store, id: &RequestId, legacy: bool) -> Result<()> {
+    let resolve = |config: &Config, request: &Request| {
+        if legacy {
+            target_directory_named(config, request, &owner_target_key(&request.owner), false)
+        } else {
+            target_directory(config, request, false)
+        }
+    };
     let plan = store.transaction(|state, config| {
         let request = state.find(id)?;
         if request.caller_cargo_target_dir.is_some() {
             return Ok(None);
         }
-        let still_active = state
-            .requests
-            .iter()
-            .any(|candidate| candidate.owner == request.owner && candidate.phase == Phase::Running);
-        if still_active {
-            return Ok(None);
-        }
-        let Some(target) = target_directory(config, request, false)? else {
+        let Some(target) = resolve(config, request)? else {
             return Ok(None);
         };
+        if target_in_use(state, config, &request.owner, &target, legacy)? {
+            return Ok(None);
+        }
         if config.max_bytes.is_none() {
             return Ok(None);
         }
@@ -3240,15 +3485,11 @@ fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
     }
 
     let tombstone = store.transaction(|state, config| {
-        if state
-            .requests
-            .iter()
-            .any(|candidate| candidate.owner == plan.owner && candidate.phase == Phase::Running)
-        {
+        if target_in_use(state, config, &plan.owner, &plan.target, legacy)? {
             return Ok(None);
         }
         let request = state.find(id)?;
-        let Some(confirmed) = target_directory(config, request, false)? else {
+        let Some(confirmed) = resolve(config, request)? else {
             return Ok(None);
         };
         if confirmed != plan.target {
@@ -3274,6 +3515,36 @@ fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
         std::fs::remove_dir_all(tombstone)?;
     }
     Ok(())
+}
+
+fn target_in_use(
+    state: &crate::model::State,
+    config: &Config,
+    owner: &str,
+    target: &Path,
+    legacy: bool,
+) -> Result<bool> {
+    for candidate in state
+        .requests
+        .iter()
+        .filter(|candidate| candidate.owner == owner && candidate.phase == Phase::Running)
+    {
+        // Pre-upgrade leases can share the owner-only directory across worktrees.
+        if legacy {
+            return Ok(true);
+        }
+        let recorded = candidate
+            .lease_record
+            .as_ref()
+            .and_then(|lease| lease.cargo_target_dir.as_deref());
+        if recorded == Some(target)
+            || (recorded.is_none()
+                && target_directory(config, candidate, false)?.as_deref() == Some(target))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct TargetCleanupPlan {

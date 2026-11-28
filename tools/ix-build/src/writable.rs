@@ -86,6 +86,111 @@ pub(crate) fn validated_host_root(home: Option<&Path>) -> Result<PathBuf> {
     )
 }
 
+/// Keep policy on durable storage, recovering the former temporary-file alias.
+/// Trace: FR-011-AC-7. Provenance: SWM-444.
+pub(crate) fn durable_policy(path: &Path, state: &Path) -> Result<PathBuf> {
+    let temporary = state.join("policy.json");
+    let is_link = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
+    let mut migrated = false;
+    if path.try_exists()? {
+        if is_link {
+            // Resolve relative paths before moving the file's directory.
+            publish_file(path, &relocated_policy(&path.canonicalize()?)?, true)?;
+            migrated = true;
+        } else {
+            crate::config::Config::read(path)?;
+        }
+    } else if temporary.try_exists()? {
+        publish_file(
+            path,
+            &relocated_policy(&temporary.canonicalize()?)?,
+            is_link,
+        )?;
+        migrated = true;
+    } else if is_link {
+        // The old /tmp target can disappear at reboot. Allow first-use policy
+        // creation to publish a durable regular file in its place.
+        fs::remove_file(path)?;
+    }
+    if migrated && let Some(parent) = path.parent() {
+        // Persist the file entry and the HOME/.ix/config directory entries
+        // before publishing an alias that already-running callers will follow.
+        for directory in parent.ancestors().take(3) {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+    }
+    let same_directory = path
+        .parent()
+        .and_then(|parent| parent.canonicalize().ok())
+        .zip(state.canonicalize().ok())
+        .is_some_and(|(parent, shared)| parent == shared);
+    let same_file = temporary
+        .canonicalize()
+        .ok()
+        .zip(path.canonicalize().ok())
+        .is_some_and(|(old, durable)| old == durable);
+    if state.is_dir() && !same_directory && !same_file {
+        // Already-running schedulers may retain the old temporary config path.
+        // Keep their next admission read on the same durable policy.
+        if !migrated && temporary.try_exists()? && fs::read(&temporary)? != fs::read(path)? {
+            publish_file(
+                &state.join("policy.before-host-migration.json"),
+                &fs::read(&temporary)?,
+                false,
+            )?;
+        }
+        let next = state.join(format!(".policy-alias-{}.next", crate::store::random_id()?));
+        std::os::unix::fs::symlink(std::path::absolute(path)?, &next)?;
+        let result = fs::rename(&next, &temporary);
+        let _ = fs::remove_file(next);
+        result?;
+        std::fs::File::open(state)?.sync_all()?;
+    }
+    Ok(path.to_owned())
+}
+
+/// Preserve configured fields for legacy readers; only relative paths need rewriting.
+/// Trace: FR-011-AC-7. Provenance: SWM-436, SWM-444.
+fn relocated_policy(source: &Path) -> Result<Vec<u8>> {
+    let bytes = fs::read(source)?;
+    let config = crate::config::Config::from_slice(source, &bytes)?;
+    let resolved = serde_json::to_value(config)?;
+    let mut raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let mut changed = false;
+    // The omitted default is '.', whose meaning also moves with the policy.
+    if raw.get("disk_path").is_none() {
+        raw["disk_path"] = resolved["disk_path"].clone();
+        changed = true;
+    }
+    for key in ["disk_path", "sample_file", "target_root", "real_cargo"] {
+        if raw
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| Path::new(value).is_relative())
+        {
+            raw[key] = resolved[key].clone();
+            changed = true;
+        }
+    }
+    if let Some(cache) = raw.get_mut("cache") {
+        for key in ["executable", "remote_report_file", "remote_status_file"] {
+            if cache
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| Path::new(value).is_relative())
+            {
+                cache[key] = resolved["cache"][key].clone();
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Ok(serde_json::to_vec_pretty(&raw)?)
+    } else {
+        Ok(bytes)
+    }
+}
+
 // Until install-tools publishes the new alias, use the existing namespace.
 // Never open a second queue or lose the recorded rollout owner during upgrade.
 fn existing_root(new: PathBuf, old: PathBuf) -> PathBuf {
@@ -98,6 +203,14 @@ fn existing_root(new: PathBuf, old: PathBuf) -> PathBuf {
 
 pub(crate) fn publish_file(path: &Path, bytes: &[u8], force: bool) -> Result<bool> {
     use std::io::Write;
+    publish_file_with(path, force, |file| file.write_all(bytes))
+}
+
+fn publish_file_with(
+    path: &Path,
+    force: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::new(ErrorCode::Configuration, "policy path has no parent"))?;
@@ -112,7 +225,7 @@ pub(crate) fn publish_file(path: &Path, bytes: &[u8], force: bool) -> Result<boo
             .create_new(true)
             .mode(0o600)
             .open(&next)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         if force {
             fs::rename(&next, path)?;
@@ -125,6 +238,9 @@ pub(crate) fn publish_file(path: &Path, bytes: &[u8], force: bool) -> Result<boo
         }
     })();
     let _ = fs::remove_file(next);
+    if matches!(result, Ok(true)) {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
     result
 }
 
@@ -455,6 +571,108 @@ mod tests {
             std::os::unix::fs::symlink(outside, alias)?;
             assert!(state_path_at(Some(alias), &new, &legacy).is_err());
             assert!(state_path_at(Some(real), &new, &legacy).is_err());
+        }
+        Ok(())
+    }
+
+    /// Trace: FR-011-AC-7. Provenance: SWM-444.
+    #[test]
+    fn policy_publication_keeps_complete_old_or_new_bytes_after_write_failure() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::MetadataExt;
+        for existing in [false, true] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("policy.json");
+            let mut previous = if existing {
+                fs::write(&path, b"complete old policy")?;
+                Some(std::fs::File::open(&path)?)
+            } else {
+                None
+            };
+            let result = publish_file_with(&path, true, |file| {
+                file.write_all(b"partial new")?;
+                Err(std::io::Error::other("injected write failure"))
+            });
+            assert!(result.is_err());
+            if existing {
+                assert_eq!(fs::read(&path)?, b"complete old policy");
+            } else {
+                assert!(!path.exists());
+            }
+            assert_eq!(fs::read_dir(root.path())?.count(), usize::from(existing));
+            publish_file(&path, b"complete new policy", true)?;
+            assert_eq!(fs::read(&path)?, b"complete new policy");
+            if let Some(file) = &mut previous {
+                assert_ne!(file.metadata()?.ino(), fs::metadata(&path)?.ino());
+                let mut old_bytes = Vec::new();
+                file.read_to_end(&mut old_bytes)?;
+                assert_eq!(old_bytes, b"complete old policy");
+            }
+            assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        }
+        Ok(())
+    }
+
+    /// Trace: FR-011-AC-7. Provenance: SWM-444.
+    #[test]
+    fn policy_publication_rename_failure_preserves_destination_and_removes_staging() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("policy.json");
+        fs::create_dir(&path)?;
+        fs::write(path.join("sentinel"), b"preserved")?;
+        assert!(publish_file(&path, b"complete policy", true).is_err());
+        assert_eq!(fs::read(path.join("sentinel"))?, b"preserved");
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+        assert_eq!(fs::read_dir(&path)?.count(), 1);
+        Ok(())
+    }
+
+    /// Trace: FR-011-AC-7. Provenance: SWM-444.
+    #[test]
+    fn policy_migration_with_state_in_the_config_directory_keeps_a_regular_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("old.json");
+        fs::write(&source, br#"{"host":"operator"}"#)?;
+        let directory = root.path().join(".ix/ix-build");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join("policy.json");
+        std::os::unix::fs::symlink(&source, &path)?;
+        durable_policy(&path, &directory)?;
+        assert!(!fs::symlink_metadata(&path)?.is_symlink());
+        assert_eq!(crate::config::Config::read(&path)?.host, "operator");
+        Ok(())
+    }
+
+    /// Trace: FR-011-AC-7. Provenance: SWM-436, SWM-444.
+    #[test]
+    fn durable_sparse_policy_preserves_legacy_keys_paths_and_live_edits() -> Result<()> {
+        for bytes in [
+            br#"{"host":"operator"}"#.as_slice(),
+            br#"{"host":"operator","disk_path":".","target_root":"targets","sample_file":"sample.json","real_cargo":"bin/cargo","cache":{"enabled":false,"executable":"bin/kache","remote_report_file":"report.json","remote_status_file":"status.json"}}"#,
+            br#"{"host":"operator","disk_path":"/tmp","memory_budget_bytes":16000000000}"#,
+        ] {
+            let root = tempfile::tempdir()?;
+            let state = private_directory(&root.path().join("shared"))?;
+            let temporary = state.join("policy.json");
+            fs::write(&temporary, bytes)?;
+            let before = crate::config::Config::read(&temporary)?;
+            let path = root.path().join("home/.ix/ix-build/policy.json");
+            durable_policy(&path, &state)?;
+            assert!(!fs::symlink_metadata(&path)?.is_symlink());
+            assert_eq!(temporary.canonicalize()?, path.canonicalize()?);
+            for reader in [&path, &temporary] {
+                assert_eq!(serde_json::to_value(crate::config::Config::read(reader)?)?, serde_json::to_value(&before)?);
+            }
+            let mut migrated: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            let mut expected: serde_json::Value = serde_json::from_slice(bytes)?;
+            if expected.get("disk_path").is_none() { expected["disk_path"] = serde_json::to_value(&before.disk_path)?; }
+            assert_eq!(migrated.as_object().map(|v| v.keys().collect::<Vec<_>>()), expected.as_object().map(|v| v.keys().collect::<Vec<_>>()));
+            migrated["memory_budget_bytes"] = 15_000_000_000_u64.into();
+            publish_file(&path, &serde_json::to_vec_pretty(&migrated)?, true)?;
+            assert_eq!(crate::config::Config::read(&temporary)?.memory_budget_bytes, Some(15_000_000_000));
+            fs::remove_file(&temporary)?;
+            fs::remove_dir(&state)?;
+            assert_eq!(crate::config::Config::read(&path)?.memory_budget_bytes, Some(15_000_000_000));
         }
         Ok(())
     }

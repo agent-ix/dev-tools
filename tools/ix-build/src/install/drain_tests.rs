@@ -190,11 +190,12 @@ fn busy_rename_with_real_legacy_binary() -> Result<()> {
 fn real_legacy_roundtrip(legacy: &Path) -> Result<()> {
     let candidate = std::env::var_os("IX_BUILD_CANDIDATE_BIN")
         .ok_or_else(|| Error::new(ErrorCode::State, "candidate fixture executable required"))?;
-    let fixture = Fixture::new()?;
+    let mut fixture = Fixture::new()?;
+    fixture.store.config_path = fixture.store.path.join("policy.json");
     std::fs::copy(candidate, &fixture.artifact)?;
     let old = fixture.home.join(".local/bin/locked-build");
     std::fs::copy(legacy, &old)?;
-    let policy = br#"{"host":"coexistence-fixture","capacity_units":4,"maximum_units":4,"maximum_load":100000,"disk_reserve_bytes":0,"memory_reserve_bytes":0,"hold_ms":30000,"termination_grace_ms":100,"memory_budget_bytes":16000000000,"memory_reserve_per_job_bytes":1000000,"memory_limit_per_job_bytes":1000000000}"#;
+    let policy = br#"{"host":"coexistence-fixture","capacity_units":4,"maximum_units":4,"maximum_load":100000,"disk_path":"/tmp","disk_reserve_bytes":0,"memory_reserve_bytes":0,"hold_ms":30000,"termination_grace_ms":100,"memory_budget_bytes":16000000000,"memory_reserve_per_job_bytes":1000000,"memory_limit_per_job_bytes":1000000000}"#;
     std::fs::write(&fixture.store.config_path, policy)?;
     let output = std::fs::File::create(fixture._root.path().join("legacy-output"))?;
     let mut caller = Command::new(&old)
@@ -212,7 +213,7 @@ fn real_legacy_roundtrip(legacy: &Path) -> Result<()> {
             "must-fix",
             "--",
             "/usr/bin/sleep",
-            "6",
+            "10",
         ])
         .stdout(output.try_clone()?)
         .stderr(output)
@@ -249,11 +250,58 @@ fn real_legacy_roundtrip(legacy: &Path) -> Result<()> {
         },
     )?;
     let new = fixture.home.join(".local/bin/ix-build");
+    let durable_policy =
+        crate::writable::validated_host_root(Some(&fixture.home))?.join("policy.json");
+    assert!(!std::fs::symlink_metadata(&durable_policy)?.is_symlink());
+    assert_eq!(
+        fixture.store.config_path.canonicalize()?,
+        durable_policy.canonicalize()?
+    );
+    assert_eq!(std::fs::read(&durable_policy)?, policy);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let edited = Command::new(&new)
+            .arg("--state")
+            .arg(&fixture.store.path)
+            .arg("--config")
+            .arg(&durable_policy)
+            .args(["policy", "set", "memory_budget_bytes", "15000000000"])
+            .output()?;
+        if edited.status.success() {
+            break;
+        }
+        // The CLI deliberately uses a nonblocking writer; a live legacy
+        // heartbeat can own the short state lock. Retry only that stable code.
+        assert_eq!(edited.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&edited.stderr)
+                .contains(ix_build::wire::Code::InvalidTransition.as_str()),
+            "{}",
+            String::from_utf8_lossy(&edited.stderr)
+        );
+        assert!(
+            Instant::now() < deadline,
+            "policy writer did not become available"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        caller.try_wait()?.is_none(),
+        "legacy caller must survive the live policy edit"
+    );
+    let edited_bytes = std::fs::read(&durable_policy)?;
+    let edited_json: serde_json::Value = serde_json::from_slice(&edited_bytes)?;
+    let original_json: serde_json::Value = serde_json::from_slice(policy)?;
+    assert_eq!(
+        edited_json.as_object().map(|v| v.len()),
+        original_json.as_object().map(|v| v.len())
+    );
+    assert_eq!(edited_json["memory_budget_bytes"], 15_000_000_000_u64);
     let result = Command::new(&new)
         .arg("--state")
         .arg(&fixture.store.path)
         .arg("--config")
-        .arg(&fixture.store.config_path)
+        .arg(&durable_policy)
         .args([
             "run",
             "--owner",
@@ -291,7 +339,7 @@ fn real_legacy_roundtrip(legacy: &Path) -> Result<()> {
             .iter()
             .any(|r| r.owner == "new-fixture" && r.phase == Phase::Failed)
     );
-    assert_eq!(std::fs::read(&fixture.store.config_path)?, policy);
+    assert_eq!(std::fs::read(&fixture.store.config_path)?, edited_bytes);
     let durable: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.store.path.join("state.json"))?)?;
     // A surviving legacy writer may republish its own supported schema (bc3

@@ -23,6 +23,7 @@ struct Inner {
     timeout: Option<Duration>,
     hold: Option<InstallHold>,
     journal: Option<Journal>,
+    live_policy: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -244,6 +245,7 @@ impl Checked {
                 timeout,
                 hold: Some(hold),
                 journal: None,
+                live_policy: false,
             }),
             stage: PhantomData,
         })
@@ -282,6 +284,7 @@ impl Checked {
                     started,
                 }),
                 journal: None,
+                live_policy: true,
             }),
             stage: PhantomData,
         })
@@ -336,6 +339,16 @@ impl Transaction<Idle> {
             inner.home.join(".local/lib/ix-build/shims/cargo"),
             inner.home.join(".local/share/dev-tools/installed.json"),
         ];
+        if inner.live_policy {
+            // Additive policy relocation is visible before swap. A live edit
+            // after installer death must survive later command rollback.
+            paths.retain(|path| {
+                !matches!(
+                    path.file_name().and_then(OsStr::to_str),
+                    Some("policy.json" | "policy-ledger.json")
+                )
+            });
+        }
         for profile in [".profile", ".bashrc", ".zshrc"] {
             paths.push(inner.home.join(profile));
         }
@@ -752,6 +765,9 @@ mod tests {
                 config_path: root.join("policy.json"),
             }
             .begin_coexistence()?;
+            let config_dir = root.join("home/.ix/ix-build");
+            create_private_dir(&config_dir)?;
+            crate::writable::durable_policy(&config_dir.join("policy.json"), &root.join("shared"))?;
             let _swapped = ready.swap(
                 &root.join("artifact"),
                 &root.join("home/.local/bin/ix-build"),
@@ -820,7 +836,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let policy = root.path().join("policy.json");
         std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
-        let store = crate::store::Store::open(&root.path().join("shared"), &policy)?;
+        let mut store = crate::store::Store::open(&root.path().join("shared"), &policy)?;
+        std::os::unix::fs::symlink(&policy, store.path.join("policy.json"))?;
         let id = crate::runtime::enqueue(
             &store,
             "live-crash",
@@ -848,7 +865,14 @@ mod tests {
         assert_eq!(status.code(), Some(80));
         assert!(store.queue_hold()?.is_none());
         assert!(store.try_admission_lock()?.is_some());
+        store.config_path = store.path.join("policy.json");
+        let durable = home.join(".ix/ix-build/policy.json");
+        let mut live: serde_json::Value = serde_json::from_slice(&std::fs::read(&durable)?)?;
+        live["memory_budget_bytes"] = 50_000_000_000_u64.into();
+        let edited = serde_json::to_vec_pretty(&live)?;
+        crate::writable::publish_file(&durable, &edited, true)?;
         store.transaction(|state, config| {
+            assert_eq!(config.memory_budget_bytes, Some(50_000_000_000));
             state.finish(
                 &id,
                 crate::model::Completion {
@@ -866,6 +890,13 @@ mod tests {
         recover(&store)?;
         assert_eq!(std::fs::read(home.join(".local/bin/ix-build"))?, b"old");
         assert!(store.coexisting()?);
+        assert!(!std::fs::symlink_metadata(&durable)?.is_symlink());
+        assert_eq!(std::fs::read(&durable)?, edited);
+        assert_eq!(
+            store.path.join("policy.json").canonicalize()?,
+            durable.canonicalize()?
+        );
+        assert_eq!(std::fs::read(store.path.join("policy.json"))?, edited);
         assert_eq!(std::fs::read(store.path.join("state.json"))?, state);
         assert_eq!(std::fs::read(store.path.join("state-v2.json"))?, extra);
         assert_eq!(std::fs::read(store.path.join("metrics-v2.json"))?, metrics);
