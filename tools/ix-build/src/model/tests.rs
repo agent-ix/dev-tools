@@ -138,7 +138,7 @@ fn stable_boot_identity_and_timestamp_jitter_never_expire_healthy_leases() {
 
 /// Trace: FR-005-AC-1, FR-005-AC-8
 #[test]
-fn titan_memory_backfill_is_bounded_and_never_overcommits() -> Result<()> {
+fn host_c_memory_backfill_is_bounded_and_never_overcommits() -> Result<()> {
     let mut config = policy();
     config.capacity_units = 8;
     config.memory_admission = MemoryAdmissionMode::LeaseAccounted;
@@ -156,7 +156,7 @@ fn titan_memory_backfill_is_bounded_and_never_overcommits() -> Result<()> {
     requests[1].phase = Phase::Running;
     requests[3].memory_cap_bytes = Some(6_000_000_000);
     let mut state = state(requests);
-    // Literal titan figures: 49.4 - 48 = 1.4 GB, so 6 GB cannot fit.
+    // Literal fixture figures: 49.4 - 48 = 1.4 GB, so 6 GB cannot fit.
     assert_eq!(
         state.admission_reason(&RequestId("r4".into()), &config, Some(&sample()), 500, 10)?,
         Some("fifo_or_priority_reservation")

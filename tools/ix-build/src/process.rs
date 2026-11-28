@@ -968,7 +968,7 @@ mod tests {
         Ok(())
     }
 
-    /// Provenance: SWM-394, terra r244. Trace: FR-005-AC-4
+    /// Provenance: SWM-394. Trace: FR-005-AC-4
     #[test]
     fn empty_smaps_from_an_exiting_child_is_not_lost_supervision() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -997,7 +997,7 @@ mod tests {
         Ok(())
     }
 
-    /// Provenance: SWM-394, terra r244. Trace: FR-005-AC-4
+    /// Provenance: SWM-394. Trace: FR-005-AC-4
     #[test]
     fn esrch_from_a_still_running_task_means_its_address_space_is_gone() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1023,7 +1023,7 @@ mod tests {
         Ok(())
     }
 
-    /// Provenance: SWM-394, terra r244. Trace: FR-005-AC-4
+    /// Provenance: SWM-394. Trace: FR-005-AC-4
     #[test]
     fn task_disappearing_after_a_running_stat_is_rechecked_by_the_kernel_probe() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1038,7 +1038,7 @@ mod tests {
         Ok(())
     }
 
-    /// Provenance: SWM-394, terra r244. Trace: FR-005-AC-4
+    /// Provenance: SWM-394. Trace: FR-005-AC-4
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "native Linux procfs/PID-namespace churn lane"]

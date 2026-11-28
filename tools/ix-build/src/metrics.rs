@@ -471,7 +471,7 @@ pub(crate) mod tests {
             schema_version: 1,
             store_id: "0123456789abcdef0123456789abcdef".to_owned(),
             config_path: "/policy.json".into(),
-            host: "draco".to_owned(),
+            host: "host_a".to_owned(),
             boot_time: 1,
             boot_id: None,
             next_sequence: 100,
@@ -551,7 +551,7 @@ pub(crate) mod tests {
         assert_eq!(
             metric_value(
                 &text,
-                "ix_build_admission_blocked_seconds_total{host=\"draco\",reason=\"memory\"} "
+                "ix_build_admission_blocked_seconds_total{host=\"host_a\",reason=\"memory\"} "
             ),
             Some("0.900")
         );
@@ -572,7 +572,7 @@ pub(crate) mod tests {
         assert_eq!(
             metric_value(
                 &text,
-                "ix_build_admission_blocked_seconds_total{host=\"draco\",reason=\"memory\"} "
+                "ix_build_admission_blocked_seconds_total{host=\"host_a\",reason=\"memory\"} "
             ),
             Some("1.100")
         );
@@ -632,7 +632,7 @@ pub(crate) mod tests {
             pid_namespace: None,
             id: crate::model::RequestId("request-secret-id".to_owned()),
             sequence: 1,
-            owner: "draco:ix-relay:build-metrics".to_owned(),
+            owner: "host_a:ix-relay:build-metrics".to_owned(),
             ticket: "PRIVATE-TICKET".to_owned(),
             units: 1,
             priority: 0,
@@ -719,8 +719,8 @@ pub(crate) mod tests {
             schema_version: 1,
             event_id: format!("store:e{sequence}"),
             request_id: crate::model::RequestId(format!("store:r{sequence}")),
-            host: "draco".to_owned(),
-            owner: "draco:ix-relay:build-metrics".to_owned(),
+            host: "host_a".to_owned(),
+            owner: "host_a:ix-relay:build-metrics".to_owned(),
             ticket: "SWM-242".to_owned(),
             observed_at_ms: sequence,
             state: match phase {

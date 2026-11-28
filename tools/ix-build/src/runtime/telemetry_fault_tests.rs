@@ -11,14 +11,7 @@ impl Drop for OwnedChild {
         let _ = self.0.wait();
     }
 }
-fn draco_only() -> Result<std::ffi::OsString> {
-    assert_eq!(
-        sysinfo::System::host_name()
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-        "draco",
-        "fault lane is restricted to draco"
-    );
+fn reviewed_binary() -> Result<std::ffi::OsString> {
     std::env::var_os("IX_BUILD_IX_BUILD_BIN").ok_or_else(|| {
         Error::new(
             ErrorCode::Configuration,
@@ -88,9 +81,9 @@ fn cli_export(binary: &std::ffi::OsStr, store: &Store, output: &Path) -> Result<
 
 /// Trace: FR-015-AC-5, FR-015-AC-10
 #[test]
-#[ignore = "draco-only isolated fault lane; requires reviewed binary and promtool"]
+#[ignore = "isolated fault lane; requires reviewed binary and promtool"]
 fn telemetry_fault_killed_scheduler_fires_stuck_queue_alert() -> Result<()> {
-    let binary = draco_only()?;
+    let binary = reviewed_binary()?;
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -143,9 +136,9 @@ fn telemetry_fault_killed_scheduler_fires_stuck_queue_alert() -> Result<()> {
 
 /// Trace: FR-015-AC-15
 #[test]
-#[ignore = "draco-only isolated fault lane; requires reviewed binary and promtool"]
+#[ignore = "isolated fault lane; requires reviewed binary and promtool"]
 fn telemetry_fault_orphan_rustc_fires_unleased_process_alert() -> Result<()> {
-    let _binary = draco_only()?;
+    let _binary = reviewed_binary()?;
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -187,9 +180,9 @@ fn telemetry_fault_orphan_rustc_fires_unleased_process_alert() -> Result<()> {
 
 /// Trace: FR-015-AC-5, FR-015-AC-10
 #[test]
-#[ignore = "draco-only isolated fault lane; requires reviewed binary and promtool"]
+#[ignore = "isolated fault lane; requires reviewed binary and promtool"]
 fn telemetry_fault_stopped_timer_and_unavailable_store_keep_previous_samples() -> Result<()> {
-    let binary = draco_only()?;
+    let binary = reviewed_binary()?;
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -264,9 +257,9 @@ fn telemetry_fault_stopped_timer_and_unavailable_store_keep_previous_samples() -
 
 /// Trace: FR-015-AC-10
 #[test]
-#[ignore = "draco-only isolated fault lane; requires reviewed binary and promtool"]
+#[ignore = "isolated fault lane; requires reviewed binary and promtool"]
 fn telemetry_fault_absent_series_fires_while_node_remains_up() -> Result<()> {
-    let binary = draco_only()?;
+    let binary = reviewed_binary()?;
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -305,10 +298,10 @@ impl Drop for MountedVolume {
 /// Trace: FR-015-AC-10
 #[test]
 #[cfg(target_os = "macos")]
-#[ignore = "draco-only isolated ENOSPC fault lane; mounts a disposable 32 MB image"]
+#[ignore = "isolated ENOSPC fault lane; mounts a disposable 32 MB image"]
 fn telemetry_fault_full_state_directory_fires_free_space_alert() -> Result<()> {
     use std::io::Write;
-    let _binary = draco_only()?;
+    let _binary = reviewed_binary()?;
     let root = tempfile::tempdir()?;
     let image = root.path().join("full.dmg");
     let mounted = root.path().join("volume");
@@ -371,9 +364,9 @@ fn telemetry_fault_full_state_directory_fires_free_space_alert() -> Result<()> {
 
 /// Trace: FR-015-AC-5, FR-015-AC-10
 #[test]
-#[ignore = "draco-only isolated FIFO/deadline regression lane; requires reviewed binary"]
+#[ignore = "isolated FIFO/deadline regression lane; requires reviewed binary"]
 fn telemetry_fault_blocked_store_keeps_previous_and_fifo_output_cannot_hang() -> Result<()> {
-    let binary = draco_only()?;
+    let binary = reviewed_binary()?;
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;

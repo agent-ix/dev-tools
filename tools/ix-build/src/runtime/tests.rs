@@ -805,7 +805,7 @@ fn failed_notice_and_snapshot_publication_cannot_undo_a_terminal_commit() -> Res
 
 /// Trace: FR-005-AC-1, FR-005-AC-8
 #[test]
-fn titan_reservations_bound_admission_independently_of_hard_caps() -> Result<()> {
+fn host_c_reservations_bound_admission_independently_of_hard_caps() -> Result<()> {
     for (class_reservation, expected_running) in [(None, 5_u64), (Some(2_500_000_000), 6)] {
         let root = tempfile::tempdir()?;
         let store = lease_accounted_store(root.path(), 24, 49_400_000_000, 0)?;
@@ -823,7 +823,7 @@ fn titan_reservations_bound_admission_independently_of_hard_caps() -> Result<()>
         for sequence in 1..=7 {
             let id = enqueue(
                 &store,
-                "titan-fixture",
+                "host_c-fixture",
                 "SWM-379",
                 1,
                 0,
@@ -891,7 +891,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
     std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
     let id = enqueue(
         &store,
-        "titan-fixture",
+        "host_c-fixture",
         "SWM-379",
         1,
         0,
@@ -926,7 +926,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
     std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
     let error = enqueue(
         &store,
-        "titan-fixture",
+        "host_c-fixture",
         "SWM-379",
         1,
         0,
@@ -962,7 +962,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
 
 /// Trace: FR-005-AC-4
 #[test]
-fn titan_eight_point_three_gb_peak_survives_a_two_job_sixteen_gb_limit() -> Result<()> {
+fn host_c_eight_point_three_gb_peak_survives_a_two_job_sixteen_gb_limit() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -4480,7 +4480,7 @@ mod telemetry_fault_tests;
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 #[test]
-fn granted_memory_admits_titan_head_and_status_explains_budget() -> Result<()> {
+fn granted_memory_admits_host_c_head_and_status_explains_budget() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = lease_accounted_store(root.path(), 8, 49_399_452_672, 0)?;
     let mut policy = store.snapshot()?.1;

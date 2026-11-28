@@ -15,6 +15,7 @@ Use a persistent shared state directory and an installed ix-build. Read the [hos
    On macOS, inspect `launchctl print gui/$(id -u)/com.agent-ix.ix-build-metrics`.
    Both platforms schedule metric refreshes and daily pruning of successfully exported requests.
 4. Merge [prometheus.yml](prometheus.yml) into the server configuration and install [alerts.yml](alerts.yml) beside it.
+   Supply `node-targets.json` through Prometheus file discovery with your exporter targets and `host` labels.
    Preserve `job="node"` and each static `host` label. Import [dashboard.json](dashboard.json) into Grafana.
 5. Run the monitoring checks from `tools/ix-build`:
 
@@ -45,17 +46,17 @@ See [metric semantics](metrics.md) for accounting, label bounds, retention, and 
 After installing a reviewed release, confirm the target host appears in Prometheus with these queries:
 
 ```promql
-up{job="node",host="luna"}
-time() - ix_build_export_timestamp_seconds{host="luna"}
-ix_build_export_error{host="luna"}
-ix_build_cache_policy_info{host="luna"}
-ix_kache_up{host="luna"}
-ix_kache_info{host="luna"}
-sum(increase(ix_build_repo_run_count_total{host="luna"}[15m]))
-sum(increase(ix_kache_hits_total{host="luna"}[15m]) + increase(ix_kache_misses_total{host="luna"}[15m]))
+up{job="node",host="host-a"}
+time() - ix_build_export_timestamp_seconds{host="host-a"}
+ix_build_export_error{host="host-a"}
+ix_build_cache_policy_info{host="host-a"}
+ix_kache_up{host="host-a"}
+ix_kache_info{host="host-a"}
+sum(increase(ix_build_repo_run_count_total{host="host-a"}[15m]))
+sum(increase(ix_kache_hits_total{host="host-a"}[15m]) + increase(ix_kache_misses_total{host="host-a"}[15m]))
 ```
 
-Replace luna with the rolled-out host. Node up should be one, export error zero, and the refresh age should remain near the collection interval.
+Replace host-a with the rolled-out host. Node up should be one, export error zero, and the refresh age should remain near the collection interval.
 Build and cache activity counters advance when compiler work occurs. A Cargo invocation with an already populated target may perform no compiler work.
 Inspect the request's wrapper decision when confirming activation; missing traffic alone does not prove the wrapper was skipped.
 A local-only host has no remote reachability series. A configured remote without recent reachability evidence reports minus one, meaning unknown.

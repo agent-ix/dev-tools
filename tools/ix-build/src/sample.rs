@@ -48,13 +48,13 @@ enum BusySource {
     MacosLockfChildren {
         lock_paths: Vec<PathBuf>,
     },
-    TerraWrapperFdinfo {
+    WrapperFdinfo {
         proc_root: PathBuf,
         owner_uid: u32,
         wrapper_path: PathBuf,
         lane_paths: Vec<PathBuf>,
     },
-    TitanBuildWrappersAndArchLocks {
+    ControllerWrappersAndArchLocks {
         proc_root: PathBuf,
         owner_uid: u32,
         registry_path: PathBuf,
@@ -267,51 +267,21 @@ impl SamplerConfig {
                 "invalid sampler schema version or host label",
             ));
         }
-        let expected = match self.host.as_str() {
-            "draco" => Some(6),
-            "terra" => Some(12),
-            "titan" | "luna" => None,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "sampler source mapping is not defined for this host",
-                ));
-            }
-        };
-        if self.capacity_units != expected {
-            return Err(Error::new(
-                ErrorCode::Configuration,
-                "configured sampler capacity does not match its sourced host value",
-            ));
-        }
-        let source_matches = matches!(
-            (&self.host[..], &self.busy_source),
-            ("draco", BusySource::MacosLockfChildren { .. })
-                | ("terra", BusySource::TerraWrapperFdinfo { .. })
-                | ("titan", BusySource::TitanBuildWrappersAndArchLocks { .. })
-                | ("luna", BusySource::CargoProcessTrees { .. })
-        );
-        if !source_matches {
-            return Err(Error::new(
-                ErrorCode::Configuration,
-                "sampler busy source does not match its host adapter",
-            ));
-        }
         match &self.busy_source {
             BusySource::MacosLockfChildren { lock_paths } => {
-                validate_path_list(lock_paths, 6, "Draco lock paths")?;
+                validate_nonempty_path_list(lock_paths, "lock paths")?;
             }
-            BusySource::TerraWrapperFdinfo {
+            BusySource::WrapperFdinfo {
                 proc_root,
                 wrapper_path,
                 lane_paths,
                 ..
             } => {
                 validate_absolute(proc_root, "proc_root")?;
-                validate_absolute(wrapper_path, "Terra wrapper path")?;
-                validate_path_list(lane_paths, 12, "Terra lane paths")?;
+                validate_absolute(wrapper_path, "wrapper path")?;
+                validate_nonempty_path_list(lane_paths, "lane paths")?;
             }
-            BusySource::TitanBuildWrappersAndArchLocks {
+            BusySource::ControllerWrappersAndArchLocks {
                 proc_root,
                 registry_path,
                 arch_lock_prefix,
@@ -321,88 +291,35 @@ impl SamplerConfig {
             } => {
                 validate_absolute(proc_root, "proc_root")?;
                 validate_absolute(registry_path, "registry_path")?;
-                validate_absolute(arch_lock_prefix, "Titan arch-test lock prefix")?;
-                validate_absolute(arch_wrapper_path, "Titan arch-test wrapper path")?;
-                if arch_wrapper_path.file_name() != Some(OsStr::new("arch-test-run.sh"))
-                    || arch_wrapper_path
-                        .parent()
-                        .map(|home| home.join("dev/worktrees/arch-test-target-"))
-                        != Some(arch_lock_prefix.clone())
-                {
+                validate_absolute(arch_lock_prefix, "Controller arch-test lock prefix")?;
+                validate_absolute(arch_wrapper_path, "Controller arch-test wrapper path")?;
+                if wrapper_sources.is_empty() || wrapper_sources.len() > 128 {
                     return Err(Error::new(
                         ErrorCode::Configuration,
-                        "Titan arch lock source must match arch-test-run.sh's host worktrees",
-                    ));
-                }
-                if arch_lock_prefix.file_name() != Some(OsStr::new("arch-test-target-")) {
-                    return Err(Error::new(
-                        ErrorCode::Configuration,
-                        "Titan arch-test lock prefix must end with arch-test-target-",
-                    ));
-                }
-                if wrapper_sources.len() != 2 {
-                    return Err(Error::new(
-                        ErrorCode::Configuration,
-                        "Titan must configure both observed build wrappers",
+                        "invalid wrapper source count",
                     ));
                 }
                 let mut wrapper_paths = BTreeSet::new();
                 let mut lane_paths = BTreeSet::new();
-                let mut has_ix_build = false;
-                let mut has_cargo_slot = false;
                 for wrapper in wrapper_sources {
-                    validate_absolute(&wrapper.wrapper_path, "Titan wrapper path")?;
+                    validate_absolute(&wrapper.wrapper_path, "Controller wrapper path")?;
                     if !wrapper_paths.insert(&wrapper.wrapper_path)
                         || wrapper.wrapper_path == *arch_wrapper_path
                     {
                         return Err(Error::new(
                             ErrorCode::Configuration,
-                            "Titan wrapper paths must be distinct",
+                            "Controller wrapper paths must be distinct",
                         ));
                     }
-                    let expected_lane_paths =
-                        match wrapper.wrapper_path.file_name().and_then(OsStr::to_str) {
-                            Some("ix-build.sh") => {
-                                has_ix_build = true;
-                                titan_ix_build_lane_paths()
-                            }
-                            Some("cargo-slot.sh") => {
-                                has_cargo_slot = true;
-                                titan_cargo_slot_lane_paths(&wrapper.wrapper_path).ok_or_else(|| {
-                                Error::new(
-                                    ErrorCode::Configuration,
-                                    "Titan cargo-slot.sh must have a parent worktree directory",
-                                )
-                            })?
-                            }
-                            _ => {
-                                return Err(Error::new(
-                                    ErrorCode::Configuration,
-                                    "Titan wrapper path is not one of the observed build wrappers",
-                                ));
-                            }
-                        };
-                    validate_nonempty_path_list(&wrapper.lane_paths, "Titan wrapper lane paths")?;
-                    if wrapper.lane_paths != expected_lane_paths {
-                        return Err(Error::new(
-                            ErrorCode::Configuration,
-                            "Titan wrapper lanes do not match the observed source paths",
-                        ));
-                    }
+                    validate_nonempty_path_list(&wrapper.lane_paths, "wrapper lane paths")?;
                     for lane_path in &wrapper.lane_paths {
                         if !lane_paths.insert(lane_path) {
                             return Err(Error::new(
                                 ErrorCode::Configuration,
-                                "Titan wrapper lane paths must be distinct across sources",
+                                "Controller wrapper lane paths must be distinct across sources",
                             ));
                         }
                     }
-                }
-                if !has_ix_build || !has_cargo_slot {
-                    return Err(Error::new(
-                        ErrorCode::Configuration,
-                        "Titan must configure ix-build.sh and cargo-slot.sh",
-                    ));
                 }
             }
             BusySource::CargoProcessTrees {
@@ -468,16 +385,6 @@ fn validate_absolute(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_path_list(paths: &[PathBuf], expected: usize, name: &str) -> Result<()> {
-    if paths.len() != expected {
-        return Err(Error::new(
-            ErrorCode::Configuration,
-            format!("{name} must contain exactly {expected} entries"),
-        ));
-    }
-    validate_nonempty_path_list(paths, name)
-}
-
 fn validate_nonempty_path_list(paths: &[PathBuf], name: &str) -> Result<()> {
     if paths.is_empty() || paths.len() > 128 {
         return Err(Error::new(
@@ -496,24 +403,6 @@ fn validate_nonempty_path_list(paths: &[PathBuf], name: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn titan_ix_build_lane_paths() -> Vec<PathBuf> {
-    (1..=12)
-        .map(|number| PathBuf::from(format!("/tmp/quire-heavy-check.lane{number}.lock")))
-        .chain(std::iter::once(PathBuf::from(
-            "/tmp/quire-heavy-check.lane-kani.lock",
-        )))
-        .collect()
-}
-
-fn titan_cargo_slot_lane_paths(wrapper_path: &Path) -> Option<Vec<PathBuf>> {
-    let slots = wrapper_path.parent()?.join("cargo-slots");
-    Some(
-        (1..=3)
-            .map(|number| slots.join(format!("slot{number}")))
-            .collect(),
-    )
 }
 
 pub(crate) fn run(config_path: &Path, output_path: &Path) -> Result<i32> {
@@ -629,8 +518,8 @@ fn metric<T: std::fmt::Display>(
 fn busy_source_name(source: &BusySource) -> &'static str {
     match source {
         BusySource::MacosLockfChildren { .. } => "process_table",
-        BusySource::TerraWrapperFdinfo { .. } => "wrapper_lane_ownership",
-        BusySource::TitanBuildWrappersAndArchLocks { .. } => "controller_wrappers_and_arch_lanes",
+        BusySource::WrapperFdinfo { .. } => "wrapper_lane_ownership",
+        BusySource::ControllerWrappersAndArchLocks { .. } => "controller_wrappers_and_arch_lanes",
         BusySource::CargoProcessTrees { .. } => "cargo_processes",
     }
 }
@@ -693,20 +582,20 @@ fn directory_bytes(path: &Path) -> std::result::Result<u64, String> {
 fn busy_count(source: &BusySource) -> std::result::Result<u64, String> {
     match source {
         BusySource::MacosLockfChildren { lock_paths } => macos_lockf_busy(lock_paths),
-        BusySource::TerraWrapperFdinfo {
+        BusySource::WrapperFdinfo {
             proc_root,
             owner_uid,
             wrapper_path,
             lane_paths,
-        } => terra_wrapper_busy(proc_root, *owner_uid, wrapper_path, lane_paths),
-        BusySource::TitanBuildWrappersAndArchLocks {
+        } => wrapper_busy(proc_root, *owner_uid, wrapper_path, lane_paths),
+        BusySource::ControllerWrappersAndArchLocks {
             proc_root,
             owner_uid,
             registry_path,
             arch_lock_prefix,
             arch_wrapper_path,
             wrapper_sources,
-        } => titan_busy(
+        } => controller_busy(
             proc_root,
             *owner_uid,
             registry_path,
@@ -908,7 +797,7 @@ fn lockf_slot_paths(processes: &[ProcessRecord], lock_paths: &[PathBuf]) -> BTre
     held
 }
 
-fn titan_busy(
+fn controller_busy(
     proc_root: &Path,
     owner_uid: u32,
     registry_path: &Path,
@@ -1076,17 +965,17 @@ pub(crate) fn cargo_subcommand<'a>(
     None
 }
 
-fn terra_wrapper_busy(
+fn wrapper_busy(
     proc_root: &Path,
     owner_uid: u32,
     wrapper_path: &Path,
     lock_paths: &[PathBuf],
 ) -> std::result::Result<u64, String> {
-    let lanes = terra_wrapper_lock_paths(proc_root, owner_uid, wrapper_path, lock_paths)?;
+    let lanes = wrapper_lock_paths(proc_root, owner_uid, wrapper_path, lock_paths)?;
     u64::try_from(lanes.len()).map_err(|_| "lock lane count overflow".into())
 }
 
-fn terra_wrapper_lock_paths(
+fn wrapper_lock_paths(
     proc_root: &Path,
     owner_uid: u32,
     wrapper_path: &Path,
@@ -1434,6 +1323,24 @@ fn read_bounded(path: &Path, maximum: u64) -> std::io::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn host_c_ix_build_lane_paths() -> Vec<PathBuf> {
+        (1..=12)
+            .map(|number| PathBuf::from(format!("/tmp/quire-heavy-check.lane{number}.lock")))
+            .chain(std::iter::once(PathBuf::from(
+                "/tmp/quire-heavy-check.lane-kani.lock",
+            )))
+            .collect()
+    }
+
+    fn host_c_cargo_slot_lane_paths(wrapper_path: &Path) -> Option<Vec<PathBuf>> {
+        let slots = wrapper_path.parent()?.join("cargo-slots");
+        Some(
+            (1..=3)
+                .map(|number| slots.join(format!("slot{number}")))
+                .collect(),
+        )
+    }
+
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
     fn process(
@@ -1454,12 +1361,43 @@ mod tests {
         }
     }
 
+    /// Trace: FR-015-AC-13, FR-015-AC-15, FR-015-AC-17.
+    #[test]
+    fn sampler_adapters_accept_generic_labels_and_operator_paths() -> TestResult {
+        let sources = [
+            serde_json::json!({"kind":"macos_lockf_children","lock_paths":["/tmp/custom.lock"]}),
+            serde_json::json!({"kind":"wrapper_fdinfo","proc_root":"/proc","owner_uid":1000,"wrapper_path":"/opt/tools/custom.sh","lane_paths":["/tmp/custom.lock"]}),
+            serde_json::json!({"kind":"controller_wrappers_and_arch_locks","proc_root":"/proc","owner_uid":1000,"registry_path":"/opt/state/jobs.json","arch_lock_prefix":"/opt/locks/repo-","arch_wrapper_path":"/opt/tools/verify.sh","wrapper_sources":[{"wrapper_path":"/opt/tools/compile.sh","lane_paths":["/opt/locks/build.lock"]}]}),
+            serde_json::json!({"kind":"cargo_process_trees","proc_root":"/proc","owner_uid":1000,"cargo_command_name":"cargo","build_test_commands":["check"]}),
+        ];
+        for source in sources {
+            let mut config: SamplerConfig = serde_json::from_value(serde_json::json!({
+                "schema_version":1,"host":"custom-builder","capacity_units":1,"busy_source":source
+            }))?;
+            config.validate()?;
+            config.capacity_units = None;
+            config.validate()?;
+            match &mut config.busy_source {
+                BusySource::MacosLockfChildren { lock_paths } => {
+                    lock_paths.push(lock_paths[0].clone())
+                }
+                BusySource::WrapperFdinfo { lane_paths, .. } => lane_paths.clear(),
+                BusySource::ControllerWrappersAndArchLocks {
+                    wrapper_sources, ..
+                } => wrapper_sources.push(wrapper_sources[0].clone()),
+                BusySource::CargoProcessTrees { proc_root, .. } => *proc_root = "relative".into(),
+            }
+            assert!(config.validate().is_err());
+        }
+        Ok(())
+    }
+
     /// Trace: FR-015-AC-15, FR-015-AC-17
     #[test]
     fn uncapped_host_omits_configured_slots_when_busy_source_is_unavailable() {
         let config = SamplerConfig {
             schema_version: 1,
-            host: "luna".into(),
+            host: "host_b".into(),
             cache: crate::config::CachePolicy::default(),
             capacity_units: None,
             busy_source: BusySource::CargoProcessTrees {
@@ -1526,10 +1464,10 @@ mod tests {
             &config_path,
             serde_json::to_vec(&serde_json::json!({
                 "schema_version": 1,
-                "host": "terra",
+                "host": "host_d",
                 "capacity_units": 12,
                 "busy_source": {
-                    "kind": "terra_wrapper_fdinfo",
+                    "kind": "wrapper_fdinfo",
                     "proc_root": root.path().join("missing-proc"),
                     "owner_uid": 1000,
                     "wrapper_path": "/home/builder/dev/worktrees/ix-build.sh",
@@ -1540,7 +1478,7 @@ mod tests {
 
         assert_eq!(run_with_kache(&config_path, &output_path, None)?, 0);
         let exposition = fs::read_to_string(&output_path)?;
-        assert!(exposition.contains("ix_build_units_capacity{host=\"terra\"} 12"));
+        assert!(exposition.contains("ix_build_units_capacity{host=\"host_d\"} 12"));
         assert!(!exposition.contains("ix_build_units_used"));
         assert!(exposition.contains("ix_build_probe_unavailable"));
         let mut files = fs::read_dir(root.path())?
@@ -1624,7 +1562,7 @@ mod tests {
 
     /// Trace: FR-015-AC-15
     #[test]
-    fn draco_lockf_counts_distinct_paths_only_when_process_has_child() {
+    fn host_a_lockf_counts_distinct_paths_only_when_process_has_child() {
         let lane_one = PathBuf::from("/tmp/qsl-slot-1.lock");
         let lane_two = PathBuf::from("/tmp/qsl-slot-2.lock");
         let processes = vec![
@@ -1675,7 +1613,7 @@ mod tests {
 
     /// Trace: FR-015-AC-15
     #[test]
-    fn terra_counts_admitted_paths_but_not_queued_or_unrelated_wrappers() -> TestResult {
+    fn host_d_counts_admitted_paths_but_not_queued_or_unrelated_wrappers() -> TestResult {
         let root = tempfile::tempdir()?;
         let wrapper = PathBuf::from("/home/builder/dev/worktrees/ix-build.sh");
         let lane_one = PathBuf::from("/tmp/quire-heavy-check.lane1.lock");
@@ -1741,7 +1679,7 @@ mod tests {
         std::os::unix::fs::symlink(&lane_three, unrelated.join("fd/8"))?;
 
         let owner_uid = fs::metadata(root.path())?.uid();
-        let active = terra_wrapper_lock_paths(
+        let active = wrapper_lock_paths(
             root.path(),
             owner_uid,
             &wrapper,
@@ -1749,7 +1687,7 @@ mod tests {
         )?;
         assert_eq!(active, BTreeSet::from([lane_one, lane_two]));
         assert!(
-            terra_wrapper_lock_paths(
+            wrapper_lock_paths(
                 root.path(),
                 owner_uid.wrapping_add(1),
                 &wrapper,
@@ -1762,7 +1700,7 @@ mod tests {
 
     /// Trace: FR-015-AC-15
     #[test]
-    fn titan_counts_controller_wrapper_and_arch_sources_once_per_process_group() -> TestResult {
+    fn host_c_counts_controller_wrapper_and_arch_sources_once_per_process_group() -> TestResult {
         let root = tempfile::tempdir()?;
         let prefix = PathBuf::from("/home/builder/dev/worktrees/arch-test-target-");
         let arch_wrapper = PathBuf::from("/home/builder/arch-test-run.sh");
@@ -1869,20 +1807,20 @@ mod tests {
         let wrapper_sources = vec![
             WrapperLaneSource {
                 wrapper_path: build_wrapper,
-                lane_paths: titan_ix_build_lane_paths(),
+                lane_paths: host_c_ix_build_lane_paths(),
             },
             WrapperLaneSource {
-                lane_paths: titan_cargo_slot_lane_paths(&cargo_slot_wrapper)
-                    .ok_or("Titan cargo-slot fixture must have a worktree parent")?,
+                lane_paths: host_c_cargo_slot_lane_paths(&cargo_slot_wrapper)
+                    .ok_or("Controller cargo-slot fixture must have a worktree parent")?,
                 wrapper_path: cargo_slot_wrapper,
             },
         ];
         let config = SamplerConfig {
             schema_version: 1,
-            host: "titan".into(),
+            host: "host_c".into(),
             cache: crate::config::CachePolicy::default(),
             capacity_units: None,
-            busy_source: BusySource::TitanBuildWrappersAndArchLocks {
+            busy_source: BusySource::ControllerWrappersAndArchLocks {
                 proc_root: root.path().to_path_buf(),
                 owner_uid,
                 registry_path: registry,
@@ -1897,7 +1835,7 @@ mod tests {
         assert!(
             sampled
                 .exposition
-                .contains("ix_build_units_used{host=\"titan\"} 3")
+                .contains("ix_build_units_used{host=\"host_c\"} 3")
         );
         assert!(!sampled.exposition.contains("ix_build_units_capacity"));
         Ok(())
@@ -1905,7 +1843,7 @@ mod tests {
 
     /// Trace: FR-015-AC-15
     #[test]
-    fn luna_cargo_build_and_test_trees_count_only_top_level_commands() -> TestResult {
+    fn host_b_cargo_build_and_test_trees_count_only_top_level_commands() -> TestResult {
         let root = tempfile::tempdir()?;
         proc_entry(
             root.path(),
@@ -2039,10 +1977,10 @@ mod tests {
         fs::write(target.join("artifact"), [0_u8; 13])?;
         let config = SamplerConfig {
             schema_version: 1,
-            host: "terra".into(),
+            host: "host_d".into(),
             cache: crate::config::CachePolicy::default(),
             capacity_units: Some(12),
-            busy_source: BusySource::TerraWrapperFdinfo {
+            busy_source: BusySource::WrapperFdinfo {
                 proc_root: root.path().join("missing-proc"),
                 owner_uid: 1000,
                 wrapper_path: PathBuf::from("/home/builder/dev/worktrees/ix-build.sh"),
@@ -2059,15 +1997,15 @@ mod tests {
         assert!(
             result
                 .exposition
-                .contains("ix_build_units_capacity{host=\"terra\"} 12")
+                .contains("ix_build_units_capacity{host=\"host_d\"} 12")
         );
         assert!(
             result
                 .exposition
-                .contains("ix_build_target_dir_bytes{host=\"terra\",repo=\"sample\"} 13")
+                .contains("ix_build_target_dir_bytes{host=\"host_d\",repo=\"sample\"} 13")
         );
         assert!(result.exposition.contains(
-            "ix_build_probe_unavailable{host=\"terra\",probe=\"wrapper_lane_ownership\"} 1"
+            "ix_build_probe_unavailable{host=\"host_d\",probe=\"wrapper_lane_ownership\"} 1"
         ));
         assert!(!result.exposition.contains("ix_build_units_used"));
         assert_eq!(result.failures.len(), 1);
@@ -2083,7 +2021,7 @@ mod lease_tests {
     /// Trace: FR-015-AC-15
     #[test]
     fn telemetry_unleased_compilers_exclude_verified_lease_descendants_and_reused_pids() {
-        let mut running = request(1, "draco:tooling:one".into(), Phase::Running);
+        let mut running = request(1, "host_a:tooling:one".into(), Phase::Running);
         running.lease_record = Some(LeaseRecord {
             command: Some(ProcessIdentity {
                 pid: 10,
@@ -2091,7 +2029,7 @@ mod lease_tests {
             }),
             ..Default::default()
         });
-        let mut missing = request(2, "draco:tooling:two".into(), Phase::Running);
+        let mut missing = request(2, "host_a:tooling:two".into(), Phase::Running);
         missing.worker = Some(ProcessIdentity {
             pid: 40,
             started_seconds: 8,
@@ -2120,7 +2058,7 @@ mod lease_tests {
     /// Trace: FR-015-AC-15
     #[test]
     fn telemetry_foreign_or_unknown_namespace_is_not_reported_as_local_process_health() {
-        let mut running = request(1, "draco:tooling:one".into(), Phase::Running);
+        let mut running = request(1, "host_a:tooling:one".into(), Phase::Running);
         running.pid_namespace = Some("pid:[11]".into());
         running.worker = Some(ProcessIdentity {
             pid: 10,
@@ -2164,7 +2102,7 @@ mod cache_path_tests {
             fs::write(
                 &path,
                 serde_json::to_vec(
-                    &serde_json::json!({"schema_version":1,"host":"luna","busy_source":{"kind":"cargo_process_trees","proc_root":"/proc","owner_uid":1000,"cargo_command_name":"cargo","build_test_commands":["build"]},"cache":{(key):"relative.json"}}),
+                    &serde_json::json!({"schema_version":1,"host":"host_b","busy_source":{"kind":"cargo_process_trees","proc_root":"/proc","owner_uid":1000,"cargo_command_name":"cargo","build_test_commands":["build"]},"cache":{(key):"relative.json"}}),
                 )?,
             )?;
             let error = SamplerConfig::read(&path)

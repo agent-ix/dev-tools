@@ -306,7 +306,9 @@ impl Default for Config {
 }
 
 fn memory_budget_after_reserve(total_memory: u64, memory_reserve: u64) -> Option<u64> {
-    (total_memory > 0 && memory_reserve < total_memory).then_some(total_memory - memory_reserve)
+    total_memory
+        .checked_sub(memory_reserve)
+        .filter(|budget| *budget > 0)
 }
 
 impl Config {
@@ -332,18 +334,7 @@ impl Config {
                 "host core count exceeds policy range",
             )
         })?;
-        let cores = cores.max(1);
-        config.capacity_units = cores;
-        config.maximum_units = cores;
-        config.maximum_load = f64::from(cores) * 2.0;
-        let memory_budget = config.memory_budget_bytes.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Configuration,
-                "cannot measure host memory for `memory_budget_bytes`",
-            )
-        })?;
-        let safe_jobs = (memory_budget / config.memory_reserve_per_job_bytes).max(1);
-        config.cargo_build_jobs = Some(cores.min(u32::try_from(safe_jobs).unwrap_or(u32::MAX)));
+        config.apply_hardware(cores, memory_system().total_memory())?;
 
         let disks = Disks::new_with_refreshed_list();
         let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -364,6 +355,27 @@ impl Config {
         config.disk_reserve_bytes = disk.available_space() / 10;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Apply generic hardware defaults before any operator overrides.
+    /// Trace: FR-005-AC-4, FR-011-AC-7.
+    fn apply_hardware(&mut self, cores: u32, total_memory: u64) -> Result<()> {
+        let cores = cores.max(1);
+        self.capacity_units = cores;
+        self.maximum_units = cores;
+        self.maximum_load = f64::from(cores) * 2.0;
+        self.memory_reserve_bytes = total_memory / 4;
+        let budget = memory_budget_after_reserve(total_memory, self.memory_reserve_bytes)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Configuration,
+                    "cannot measure host memory for `memory_budget_bytes`",
+                )
+            })?;
+        self.memory_budget_bytes = Some(budget);
+        let safe_jobs = (budget / self.memory_reserve_per_job_bytes).max(1);
+        self.cargo_build_jobs = Some(cores.min(u32::try_from(safe_jobs).unwrap_or(u32::MAX)));
+        Ok(())
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self> {
@@ -775,6 +787,44 @@ pub(crate) fn normalize_memory_fields(policy: &mut serde_json::Value) -> Result<
 
 #[cfg(test)]
 mod tests {
+    /// Trace: FR-005-AC-4, FR-011-AC-7.
+    #[test]
+    fn hardware_defaults_use_literal_formula_oracles() -> Result<()> {
+        for (cores, ram, units, reserve, budget, jobs, load) in [
+            (
+                16,
+                64_000_000_000,
+                16,
+                16_000_000_000,
+                48_000_000_000,
+                16,
+                32.0,
+            ),
+            (
+                32,
+                20_000_000_000,
+                32,
+                5_000_000_000,
+                15_000_000_000,
+                5,
+                64.0,
+            ),
+            (2, 7_000_000_003, 2, 1_750_000_000, 5_250_000_003, 1, 4.0),
+            (0, 1_000_000_000, 1, 250_000_000, 750_000_000, 1, 2.0),
+        ] {
+            let mut policy = Config::default();
+            policy.apply_hardware(cores, ram)?;
+            assert_eq!(policy.capacity_units, units);
+            assert_eq!(policy.maximum_units, units);
+            assert_eq!(policy.memory_reserve_bytes, reserve);
+            assert_eq!(policy.memory_budget_bytes, Some(budget));
+            assert_eq!(policy.cargo_build_jobs, Some(jobs));
+            assert_eq!(policy.maximum_load, load);
+        }
+        assert!(Config::default().apply_hardware(4, 0).is_err());
+        Ok(())
+    }
+
     /// Provenance: SWM-401. Trace: FR-005-AC-1
     #[test]
     fn owner_cap_scales_from_maximum_not_enabled_capacity() {
@@ -797,7 +847,8 @@ mod tests {
     #[test]
     fn generated_policy_separates_reservation_from_cap_and_sizes_jobs_within_budget() -> Result<()>
     {
-        let policy = Config::measured_default()?;
+        let mut policy = Config::default();
+        policy.apply_hardware(16, 64_000_000_000)?;
         assert_eq!(policy.memory_limit_per_job_bytes, 8_000_000_000);
         assert_eq!(policy.memory_reserve_per_job_bytes, 3_000_000_000);
         assert_eq!(

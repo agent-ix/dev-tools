@@ -1,16 +1,10 @@
-# Merge these entries into the Prometheus server's existing configuration.
+# Merge into the Prometheus server configuration. The operator supplies node-targets.json
+# using file discovery entries with targets and host labels for their own infrastructure.
 rule_files:
   - alerts.yml
 scrape_configs:
   - job_name: node
     scrape_interval: 15s
     honor_labels: true
-    static_configs:
-      - targets: ['draco:9100']
-        labels: {host: draco}
-      - targets: ['luna:9100']
-        labels: {host: luna}
-      - targets: ['terra:9100']
-        labels: {host: terra}
-      - targets: ['titan:9100']
-        labels: {host: titan}
+    file_sd_configs:
+      - files: ['node-targets.json']

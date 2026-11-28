@@ -576,7 +576,7 @@ fn namespace_recovery_fixture() -> TestResult {
     Ok(())
 }
 
-/// Provenance: SWM-394, terra r244. Trace: FR-005-AC-4
+/// Provenance: SWM-394. Trace: FR-005-AC-4
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "explicit native Linux unshare --pid/no-user-bus regression"]
@@ -796,7 +796,7 @@ fn scope_probe_failure_uses_rss_fallback_and_enforces_the_cap() -> TestResult {
     Ok(())
 }
 
-/// Provenance: SWM-394, terra r244. Trace: FR-005-AC-4
+/// Provenance: SWM-394. Trace: FR-005-AC-4
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "native Linux PID namespace/no-user-bus churn lane"]
@@ -1622,13 +1622,13 @@ fn running_cancel_returns_cancelled_after_group_cleanup() -> TestResult {
     Ok(())
 }
 
-/// Provenance: SWM-394, luna r196. Trace: FR-005-AC-4
+/// Provenance: SWM-394. Trace: FR-005-AC-4
 #[test]
 fn cancel_after_watchdog_loss_unlocks_a_moved_build_group_and_retains_its_record() -> TestResult {
     cancel_build_lock_scenario(false)
 }
 
-/// Provenance: SWM-394, luna r196. Trace: FR-005-AC-4
+/// Provenance: SWM-394. Trace: FR-005-AC-4
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "native Linux user-systemd-bus nested-scope cancellation lane"]
@@ -1751,7 +1751,7 @@ fn cancel_build_lock_scenario(nested_scope: bool) -> TestResult {
         assert_eq!(
             group.as_raw(),
             launch_pid,
-            "timeout must create the moved command group observed in luna's command"
+            "timeout must create the moved command group in the fixture"
         );
         assert_ne!(u64::try_from(group.as_raw())?, watchdog);
     }
@@ -1959,7 +1959,7 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
                 && event["message"] == request["message"])
     );
     // A later request must compile in the same target instead of waiting on
-    // the cancelled Cargo/rustc build-directory lock (luna r196/r197).
+    // the cancelled Cargo/rustc build-directory lock (fixture regression).
     let mut next = harness
         .cli()
         .args([

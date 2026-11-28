@@ -26,7 +26,7 @@ pub(super) fn sample(text: &str, name: &str, labels: &[(&str, &str)]) -> f64 {
 #[test]
 fn telemetry_replay_is_exactly_once_after_restore_and_pruning() -> Result<()> {
     let mut e = event(1, "failed", 2, 2500);
-    e.owner = "draco:tooling:telemetry2".into();
+    e.owner = "host_a:tooling:telemetry2".into();
     e.ticket = "NEVER-LABEL-ME".into();
     e.units = 2;
     e.hold_ms = Some(4000);
@@ -86,10 +86,10 @@ fn telemetry_replay_is_exactly_once_after_restore_and_pruning() -> Result<()> {
 /// Trace: FR-015-AC-1, FR-015-AC-3
 #[test]
 fn telemetry_current_queue_age_is_per_class_and_keeps_reboot_age() -> Result<()> {
-    let mut running = request(1, "draco:tooling:one".into(), Phase::Running);
+    let mut running = request(1, "host_a:tooling:one".into(), Phase::Running);
     running.started_clock_ms = Some(1000);
     running.units = 2;
-    let mut queued = request(2, "draco:tooling:one".into(), Phase::Queued);
+    let mut queued = request(2, "host_a:tooling:one".into(), Phase::Queued);
     queued.class = "point".into();
     queued.enqueued_clock_ms = 2000;
     queued.active_blocked_reasons = vec!["memory_budget".into(), "units".into()];
@@ -190,7 +190,7 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
                 e.class = PriorityClass::ALL[usize::try_from(sequence % 6).unwrap_or(0)]
                     .label()
                     .into();
-                e.owner = format!("draco:tooling:lane-{}", sequence % 64);
+                e.owner = format!("host_a:tooling:lane-{}", sequence % 64);
                 e.telemetry.repo = format!("repo-{repo}");
                 e.telemetry.subcommand = subcommand.into();
                 e.hold_ms = Some(4000);
@@ -234,7 +234,7 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
         for phase in [Phase::Queued, Phase::Running] {
             let mut row = request(
                 u64::try_from(active.len()).unwrap_or(0) + 1,
-                "draco:tooling:active".into(),
+                "host_a:tooling:active".into(),
                 phase,
             );
             row.class = class.label().into();
@@ -326,7 +326,7 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
     // Overflow routes to one permanent other lane; ticket never affects attribution.
     sequence += 1;
     let mut overflow = event(sequence, "succeeded", 0, 0);
-    overflow.owner = "draco:tooling:overflow".into();
+    overflow.owner = "host_a:tooling:overflow".into();
     overflow.hold_ms = Some(1000);
     overflow.telemetry.repo = "repo-overflow".into();
     metrics.reconcile_events(&[overflow], sequence + 1)?;
@@ -345,7 +345,7 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
 /// Trace: FR-015-AC-3, FR-015-AC-10
 #[test]
 fn telemetry_upgrades_stored_totals_without_reexporting_legacy_labels() -> Result<()> {
-    let previous = serde_json::json!({"telemetry":{"families":[{"name":"ix_build_identity_total","help":"old","kind":"counter","samples":[{"suffix":"","labels":{"class":"point","outcome":"cancelled","lane":"draco:tooling:one","ticket":"PRIVATE","repo":"dev-tools","subcommand":"test"},"value":3}]}],"identities":["old tuple"],"lanes":["draco:tooling:one"]},"store_id":"store","last_event_sequence":1});
+    let previous = serde_json::json!({"telemetry":{"families":[{"name":"ix_build_identity_total","help":"old","kind":"counter","samples":[{"suffix":"","labels":{"class":"point","outcome":"cancelled","lane":"host_a:tooling:one","ticket":"PRIVATE","repo":"dev-tools","subcommand":"test"},"value":3}]}],"identities":["old tuple"],"lanes":["host_a:tooling:one"]},"store_id":"store","last_event_sequence":1});
     let metrics: MetricsState = serde_json::from_value(previous)?;
     let text = metrics.exposition(&state(vec![]), &policy()?, 0, 0)?;
     assert_eq!(

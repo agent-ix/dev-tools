@@ -219,7 +219,7 @@ mod tests {
     fn nvme_wins_over_root_sata_ssd_without_a_throughput_benchmark() {
         let candidates = [
             Candidate {
-                root: "/home/peter/.ix/ix-build".into(),
+                root: "/home/builder/.ix/ix-build".into(),
                 available: 550_000_000_000,
                 speed: 2,
                 home: true,
@@ -237,13 +237,13 @@ mod tests {
         );
         assert_eq!(
             select(&candidates, |path| !path.starts_with("/mnt/build")),
-            Some(PathBuf::from("/home/peter/.ix/ix-build"))
+            Some(PathBuf::from("/home/builder/.ix/ix-build"))
         );
         let mut full = candidates.clone();
         full[1].available = 90_000_000_000;
         assert_eq!(
             select(&full, |_| true),
-            Some(PathBuf::from("/home/peter/.ix/ix-build"))
+            Some(PathBuf::from("/home/builder/.ix/ix-build"))
         );
     }
 }
