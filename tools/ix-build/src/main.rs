@@ -1002,9 +1002,18 @@ fn emit_error(error: &error::Error, explicit_state: Option<&std::path::Path>) {
     let path = error_state_path(
         explicit_state,
         |name| std::env::var_os(name).map(PathBuf::from),
-        writable::shared_path,
+        writable::state_path,
     );
-    let _ = failure.emit(&path);
+    match path {
+        Ok(path) => {
+            let _ = failure.emit(&path);
+        }
+        Err(_) => {
+            if let Some(message) = failure.diagnostic.message {
+                eprintln!("{message}");
+            }
+        }
+    }
 }
 
 // Error reporting must never run path initialization or policy migration.
@@ -1012,12 +1021,12 @@ fn emit_error(error: &error::Error, explicit_state: Option<&std::path::Path>) {
 fn error_state_path(
     explicit_state: Option<&std::path::Path>,
     mut env: impl FnMut(&str) -> Option<PathBuf>,
-    shared: impl FnOnce() -> PathBuf,
-) -> PathBuf {
-    explicit_state
+    resolve: impl FnOnce(Option<&std::path::Path>) -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    let selected = explicit_state
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env))
-        .unwrap_or_else(shared)
+        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env));
+    resolve(selected.as_deref())
 }
 
 #[cfg(test)]
@@ -1038,15 +1047,19 @@ mod tests {
         let selected = error_state_path(
             None,
             |key| (key == "HOME").then(|| home.clone()),
-            || shared.clone(),
-        );
+            |path| Ok(path.unwrap_or(&shared).to_owned()),
+        )?;
         assert_eq!(selected, shared);
         assert_eq!(std::fs::read_link(&policy)?, original);
         assert_eq!(std::fs::read(&policy)?, b"original policy bytes");
         assert!(!home.exists());
         let explicit = root.path().join("explicit-state");
         assert_eq!(
-            error_state_path(Some(&explicit), |_| None, || shared.clone()),
+            error_state_path(
+                Some(&explicit),
+                |_| None,
+                |path| Ok(path.unwrap_or(&shared).to_owned())
+            )?,
             explicit
         );
         let configured = root.path().join("configured-state");
@@ -1054,12 +1067,50 @@ mod tests {
             error_state_path(
                 None,
                 |key| (key == "IX_BUILD_STATE").then(|| configured.clone()),
-                || shared.clone()
-            ),
+                |path| Ok(path.unwrap_or(&shared).to_owned())
+            )?,
             configured
         );
         assert!(!explicit.exists());
         assert!(!configured.exists());
+        assert!(
+            error_state_path(
+                None,
+                |_| None,
+                |_| Err(error::Error::new(
+                    error::ErrorCode::State,
+                    "invalid fixture namespace alias"
+                ))
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// Provenance: SWM-452. Refused namespace aliases cannot redirect error ledgers.
+    #[test]
+    fn error_path_selection_validates_explicit_and_environment_namespace_aliases() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let shared = root.path().join("shared");
+        let legacy = root.path().join("legacy");
+        let outside = writable::private_directory(&root.path().join("outside"))?;
+        std::fs::write(outside.join("sentinel"), b"unchanged")?;
+        std::os::unix::fs::symlink(&outside, &shared)?;
+        for explicit in [true, false] {
+            let selected = error_state_path(
+                explicit.then_some(shared.as_path()),
+                |key| (key == "IX_BUILD_STATE").then(|| shared.clone()),
+                |path| {
+                    assert_eq!(path, Some(shared.as_path()));
+                    writable::shared_path_at(&shared, &legacy)
+                },
+            );
+            assert!(selected.is_err());
+            assert_eq!(std::fs::read_link(&shared)?, outside);
+            assert_eq!(std::fs::read(outside.join("sentinel"))?, b"unchanged");
+            assert!(!outside.join("failures.jsonl").exists());
+            assert!(!legacy.exists());
+        }
         Ok(())
     }
 

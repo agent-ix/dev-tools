@@ -618,7 +618,7 @@ pub(crate) fn doctor(home: &Path, cwd: &Path, overrides: &[String]) -> Result<i3
     let mut linker_source = "compiler default C driver".to_owned();
     if let Some(target) = &target {
         for (source, document) in &configs {
-            if let Some(value) = setting(document, &["target", &target, "linker"]) {
+            if let Some(value) = setting(document, &["target", target, "linker"]) {
                 linker = value;
                 linker_source = source.clone();
             }
@@ -633,7 +633,7 @@ pub(crate) fn doctor(home: &Path, cwd: &Path, overrides: &[String]) -> Result<i3
         }
         // CLI target linker settings outrank the environment too.
         for (source, document) in configs.iter().filter(|(source, _)| source == "--config") {
-            if let Some(value) = setting(document, &["target", &target, "linker"]) {
+            if let Some(value) = setting(document, &["target", target, "linker"]) {
                 linker = value;
                 linker_source = source.clone();
             }
