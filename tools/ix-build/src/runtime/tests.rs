@@ -4711,6 +4711,9 @@ fn grant_recomputes_class_reservations_and_explicit_jobs_keep_four() -> Result<(
         let id = enqueue(&store, "block", "SWM-437", 1, 1, Some("block"), &command)?;
         let other = enqueue(&store, "other", "SWM-437", 3, 0, None, &["true".into()])?;
         store.transaction(|state, config| {
+            // Exercise an implicit request even when the test runner is leased
+            // with CARGO_BUILD_JOBS set; the explicit case uses its -j4 argument.
+            state.find_mut(&id)?.caller_cargo_build_jobs = None;
             grant_memory_fixture(state, config, &id, 100, 100)?;
             assert_eq!(state.find(&id)?.memory_cargo_jobs, Some(4));
             assert_eq!(
@@ -5070,6 +5073,7 @@ fn bounded_memory_backfill_admits_granted_jobs_without_overcommitting() -> Resul
     let fence = claim_worker(&store, &small, &Processes::self_identity()?)?
         .ok_or_else(|| Error::new(ErrorCode::State, "missing backfill worker"))?;
     let (clock, sample) = store.transaction(|state, config| {
+        state.find_mut(&small)?.caller_cargo_build_jobs = None;
         grant_memory_fixture(state, config, &running, 100, 100)?;
         let clock = state.find(&head)?.enqueued_clock_ms;
         let sample = HostSample {

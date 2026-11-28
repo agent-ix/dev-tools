@@ -173,7 +173,7 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
             after: before_hash.clone(),
         });
     }
-    let current: Config = serde_json::from_slice(&before)?;
+    let current = Config::from_slice(&store.config_path, &before)?;
     let mut encoded = serde_json::to_value(current)?;
     let fields = encoded
         .as_object_mut()
@@ -192,7 +192,15 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
     fields.insert(key.into(), value.clone());
     let next: Config = serde_json::from_value(encoded)?;
     next.validate()?;
-    let after = serde_json::to_vec_pretty(&next)?;
+    let after = if store.coexisting()? {
+        // Editing a known legacy key must not inject unrelated new defaults
+        // that a surviving strict reader cannot decode.
+        let mut configured: serde_json::Value = serde_json::from_slice(&before)?;
+        configured[key] = value.clone();
+        serde_json::to_vec_pretty(&configured)?
+    } else {
+        serde_json::to_vec_pretty(&next)?
+    };
     let backup = store.path.join(format!("policy-backup-{before_hash}.json"));
     crate::writable::publish_file(&backup, &before, false)?;
     std::fs::File::open(&backup)?.sync_all()?;
