@@ -3378,6 +3378,228 @@ fn hanging_systemd_probe_is_killed_at_its_timeout() {
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
 }
 
+/// Provenance: SWM-446
+#[test]
+fn target_key_has_a_stable_hand_written_digest() -> Result<()> {
+    // SHA-256("/") starts with 8a5edab282632443. Keep this oracle literal.
+    assert_eq!(
+        worktree_target_key("", Path::new("/"))?,
+        "owner-cbf29ce484222325-8a5edab282632443"
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-446
+#[test]
+fn target_key_uses_canonical_cwd_without_a_git_executable() -> Result<()> {
+    const CHILD: &str = "IX_BUILD_TEST_TARGET_WITHOUT_GIT";
+    if std::env::var_os(CHILD).is_some() {
+        assert_eq!(
+            worktree_target_key("", Path::new("/"))?,
+            "owner-cbf29ce484222325-8a5edab282632443"
+        );
+        return Ok(());
+    }
+    let empty_path = tempfile::tempdir()?;
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "runtime::tests::target_key_uses_canonical_cwd_without_a_git_executable",
+            "--test-threads=4",
+        ])
+        .env(CHILD, "1")
+        .env("PATH", empty_path.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-446
+#[test]
+fn target_directory_is_distinct_per_worktree_and_reused_from_subdirectories() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let repo = root.path().join("repo");
+    std::fs::create_dir(&repo)?;
+    let git = |args: &[&std::ffi::OsStr]| -> Result<()> {
+        let output = Command::new("git").current_dir(&repo).args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    git(&["init".as_ref()])?;
+    git(&[
+        "-c".as_ref(),
+        "user.name=Test".as_ref(),
+        "-c".as_ref(),
+        "user.email=test@example.com".as_ref(),
+        "-c".as_ref(),
+        "commit.gpgsign=false".as_ref(),
+        "commit".as_ref(),
+        "--allow-empty".as_ref(),
+        "-m".as_ref(),
+        "fixture".as_ref(),
+    ])?;
+    let other = root.path().join("other");
+    git(&[
+        "worktree".as_ref(),
+        "add".as_ref(),
+        "--detach".as_ref(),
+        other.as_os_str(),
+    ])?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let mut request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
+    let policy = Config {
+        target_root: Some(root.path().join("targets")),
+        ..Config::default()
+    };
+    request.cwd = repo.clone();
+    let first = target_directory(&policy, &request, true)?;
+    assert!(first.as_ref().is_some_and(|path| path.is_dir()));
+    assert_eq!(target_directory(&policy, &request, true)?, first);
+    let nested = repo.join("nested");
+    std::fs::create_dir(&nested)?;
+    request.cwd = nested;
+    assert_eq!(target_directory(&policy, &request, true)?, first);
+    request.cwd = other;
+    let second = target_directory(&policy, &request, true)?;
+    assert!(second.as_ref().is_some_and(|path| path.is_dir()));
+    assert_ne!(first, second);
+    let alias = root.path().join("alias");
+    std::os::unix::fs::symlink(&repo, &alias)?;
+    request.cwd = alias;
+    assert_eq!(target_directory(&policy, &request, true)?, first);
+    request.cwd = root.path().to_path_buf();
+    let outside = target_directory(&policy, &request, true)?;
+    request.cwd = root.path().canonicalize()?;
+    assert_eq!(target_directory(&policy, &request, true)?, outside);
+    assert_ne!(outside, first);
+    request.owner = "another:team:lead".into();
+    assert_ne!(target_directory(&policy, &request, true)?, outside);
+    Ok(())
+}
+
+/// Provenance: SWM-446
+#[test]
+fn target_cleanup_uses_the_recorded_assignment_after_cwd_is_removed() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let mut policy: Config = serde_json::from_slice(&std::fs::read(&store.config_path)?)?;
+    policy.target_root = Some(root.path().join("targets"));
+    policy.max_bytes = Some(1);
+    std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
+    let id = queued(&store)?;
+    let cwd = root.path().join("removed-worktree");
+    std::fs::create_dir(&cwd)?;
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.cwd = cwd.clone();
+        request.caller_cargo_target_dir = None;
+        Ok(())
+    })?;
+    let request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
+    let target = target_directory(&policy, &request, true)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing fixture target"))?;
+    std::fs::write(target.join("artifact"), b"oversized")?;
+    store.transaction(|state, _| {
+        state.find_mut(&id)?.lease_record = Some(LeaseRecord {
+            cargo_target_dir: Some(target.clone()),
+            ..LeaseRecord::default()
+        });
+        Ok(())
+    })?;
+    finish_started_request(&store, &id)?;
+    std::fs::remove_dir(&cwd)?;
+    cleanup_target(&store, &id)?;
+    assert!(!target.exists());
+    Ok(())
+}
+
+/// Provenance: SWM-446
+#[test]
+fn target_cleanup_is_blocked_only_by_a_lease_using_the_same_target() -> Result<()> {
+    // The admitted runner sets TMPDIR inside its Git worktree. These fixtures
+    // must be outside Git so each cwd is a distinct target identity.
+    let root = tempfile::tempdir_in("/tmp")?;
+    let store = store(root.path())?;
+    let mut policy: Config = serde_json::from_slice(&std::fs::read(&store.config_path)?)?;
+    policy.target_root = Some(root.path().join("targets"));
+    policy.max_bytes = Some(1);
+    std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
+    let first = queued(&store)?;
+    let second = queued(&store)?;
+    let cwd = root.path().join("first");
+    let other = root.path().join("second");
+    std::fs::create_dir(&cwd)?;
+    std::fs::create_dir(&other)?;
+    store.transaction(|state, _| {
+        state.find_mut(&first)?.cwd = cwd.clone();
+        state.find_mut(&first)?.caller_cargo_target_dir = None;
+        let running = state.find_mut(&second)?;
+        running.cwd = cwd.clone();
+        running.caller_cargo_target_dir = None;
+        running.phase = Phase::Running;
+        running.worker = Some(ProcessIdentity {
+            pid: 41,
+            started_seconds: 7,
+        });
+        running.worker_generation = 1;
+        running.started_at_ms = Some(now_ms()?);
+        running.started_clock_ms = Some(clock_ms()?);
+        Ok(())
+    })?;
+    let request = store.transaction(|state, _| Ok(state.find(&first)?.clone()))?;
+    let target = target_directory(&policy, &request, true)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing fixture target"))?;
+    std::fs::write(target.join("artifact"), b"oversized")?;
+    finish_started_request(&store, &first)?;
+    cleanup_target(&store, &first)?;
+    assert!(
+        target.is_dir(),
+        "same-worktree lease must protect its target"
+    );
+    store.transaction(|state, _| {
+        state.find_mut(&second)?.cwd = other;
+        Ok(())
+    })?;
+    cleanup_target(&store, &first)?;
+    assert!(!target.exists(), "another worktree must not defer cleanup");
+    Ok(())
+}
+
+/// Provenance: SWM-446
+#[test]
+fn target_directory_never_reuses_legacy_targets_but_trims_them() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let mut policy: Config = serde_json::from_slice(&std::fs::read(&store.config_path)?)?;
+    let targets = root.path().join("targets");
+    policy.target_root = Some(targets.clone());
+    policy.max_bytes = Some(1);
+    std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
+    let id = queued(&store)?;
+    clear_caller_target_directory(&store, &id)?;
+    let request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
+    let legacy = targets.join(owner_target_key(&request.owner));
+    std::fs::create_dir_all(&legacy)?;
+    std::fs::write(legacy.join("artifact"), b"old")?;
+    let target = target_directory(&policy, &request, true)?;
+    assert_ne!(target.as_deref(), Some(legacy.as_path()));
+    finish_started_request(&store, &id)?;
+    cleanup_target(&store, &id)?;
+    assert!(!legacy.exists());
+    assert!(target.is_some_and(|path| path.is_dir()));
+    Ok(())
+}
+
 #[test]
 fn target_lifecycle_assigns_owner_directory_and_deletes_oversized_target() -> Result<()> {
     let root = tempfile::tempdir()?;

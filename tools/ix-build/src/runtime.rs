@@ -13,6 +13,7 @@ use std::sync::{
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, HostSample};
 use crate::error::{Error, ErrorCode, Result};
@@ -3250,6 +3251,40 @@ fn target_directory(
     request: &Request,
     create: bool,
 ) -> Result<Option<std::path::PathBuf>> {
+    if config.target_root.is_none() {
+        return Ok(None);
+    }
+    let owner_key = owner_target_key(&request.owner);
+    let recorded_key = request
+        .lease_record
+        .as_ref()
+        .and_then(|lease| lease.cargo_target_dir.as_deref())
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|key| {
+            *key == owner_key
+                || key
+                    .strip_prefix(&format!("{owner_key}-"))
+                    .is_some_and(|suffix| {
+                        suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+        });
+    // Cleanup follows the actual assignment even if the command removed its cwd
+    // or changed Git metadata. New leases always derive the modern key.
+    let key = if !create && let Some(key) = recorded_key {
+        key.to_owned()
+    } else {
+        worktree_target_key(&request.owner, &request.cwd)?
+    };
+    target_directory_named(config, request, &key, create)
+}
+
+fn target_directory_named(
+    config: &crate::config::Config,
+    request: &Request,
+    key: &str,
+    create: bool,
+) -> Result<Option<std::path::PathBuf>> {
     let Some(configured_root) = &config.target_root else {
         return Ok(None);
     };
@@ -3283,7 +3318,7 @@ fn target_directory(
         return Ok(None);
     }
     let root = configured_root.canonicalize()?;
-    let target = root.join(owner_target_key(&request.owner));
+    let target = root.join(key);
     if create {
         match std::fs::create_dir(&target) {
             Ok(()) => {}
@@ -3369,22 +3404,65 @@ fn owner_target_key(owner: &str) -> String {
     )
 }
 
+// Hash raw canonical path bytes so non-UTF-8 paths cannot alias via lossy decoding.
+fn worktree_target_key(owner: &str, cwd: &Path) -> Result<String> {
+    let cwd = cwd.canonicalize()?;
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(&cwd)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output();
+    let worktree = match output {
+        Ok(output) if output.status.success() => {
+            use std::os::unix::ffi::OsStringExt;
+            let mut path = output.stdout;
+            // Git terminates the path with one newline; preserve newlines in its name.
+            if path.last() == Some(&b'\n') {
+                path.pop();
+            }
+            std::path::PathBuf::from(std::ffi::OsString::from_vec(path)).canonicalize()?
+        }
+        Ok(_) => cwd,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => cwd,
+        Err(error) => return Err(error.into()),
+    };
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(worktree.as_os_str().as_encoded_bytes())
+    );
+    let short_hash: String = hash.chars().take(16).collect();
+    Ok(format!("{}-{short_hash}", owner_target_key(owner)))
+}
+
 fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
+    // Legacy owner-only targets remain eligible for trimming, but are never reused.
+    for legacy in [false, true] {
+        cleanup_target_kind(store, id, legacy)?;
+    }
+    Ok(())
+}
+
+fn cleanup_target_kind(store: &Store, id: &RequestId, legacy: bool) -> Result<()> {
+    let resolve = |config: &Config, request: &Request| {
+        if legacy {
+            target_directory_named(config, request, &owner_target_key(&request.owner), false)
+        } else {
+            target_directory(config, request, false)
+        }
+    };
     let plan = store.transaction(|state, config| {
         let request = state.find(id)?;
         if request.caller_cargo_target_dir.is_some() {
             return Ok(None);
         }
-        let still_active = state
-            .requests
-            .iter()
-            .any(|candidate| candidate.owner == request.owner && candidate.phase == Phase::Running);
-        if still_active {
-            return Ok(None);
-        }
-        let Some(target) = target_directory(config, request, false)? else {
+        let Some(target) = resolve(config, request)? else {
             return Ok(None);
         };
+        if target_in_use(state, config, &request.owner, &target, legacy)? {
+            return Ok(None);
+        }
         if config.max_bytes.is_none() {
             return Ok(None);
         }
@@ -3407,15 +3485,11 @@ fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
     }
 
     let tombstone = store.transaction(|state, config| {
-        if state
-            .requests
-            .iter()
-            .any(|candidate| candidate.owner == plan.owner && candidate.phase == Phase::Running)
-        {
+        if target_in_use(state, config, &plan.owner, &plan.target, legacy)? {
             return Ok(None);
         }
         let request = state.find(id)?;
-        let Some(confirmed) = target_directory(config, request, false)? else {
+        let Some(confirmed) = resolve(config, request)? else {
             return Ok(None);
         };
         if confirmed != plan.target {
@@ -3441,6 +3515,36 @@ fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
         std::fs::remove_dir_all(tombstone)?;
     }
     Ok(())
+}
+
+fn target_in_use(
+    state: &crate::model::State,
+    config: &Config,
+    owner: &str,
+    target: &Path,
+    legacy: bool,
+) -> Result<bool> {
+    for candidate in state
+        .requests
+        .iter()
+        .filter(|candidate| candidate.owner == owner && candidate.phase == Phase::Running)
+    {
+        // Pre-upgrade leases can share the owner-only directory across worktrees.
+        if legacy {
+            return Ok(true);
+        }
+        let recorded = candidate
+            .lease_record
+            .as_ref()
+            .and_then(|lease| lease.cargo_target_dir.as_deref());
+        if recorded == Some(target)
+            || (recorded.is_none()
+                && target_directory(config, candidate, false)?.as_deref() == Some(target))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct TargetCleanupPlan {
