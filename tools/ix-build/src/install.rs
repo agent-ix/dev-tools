@@ -1211,7 +1211,7 @@ mod tests {
     fn memory_policy_split_migrates_once_and_preserves_host_tuning() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("policy.json");
-        let before = br#"{"host":"titan","cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000,"memory_per_job_bytes":6000000000,"memory_per_job_by_class":{"point":2500000000}}"#;
+        let before = br#"{"host":"host_c","cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000,"memory_per_job_bytes":6000000000,"memory_per_job_by_class":{"point":2500000000}}"#;
         std::fs::write(&path, before)?;
         let interpreted = Config::read(&path)?;
         assert_eq!(interpreted.memory_limit_per_job_bytes, 8_000_000_000);
@@ -1271,7 +1271,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let old = root.path().join("old-policy.json");
         let new = root.path().join("policy.json");
-        let bytes = br#"{"host":"titan","capacity_units":4,"maximum_units":4,"cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000}"#;
+        let bytes = br#"{"host":"host_c","capacity_units":4,"maximum_units":4,"cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000}"#;
         std::fs::write(&old, bytes)?;
         migrate_policy(&old, &new)?;
         assert!(!old.exists());
@@ -1281,7 +1281,7 @@ mod tests {
         assert_eq!(policy.rust_test_threads, Some(4));
         assert_eq!(policy.disk_reserve_bytes, 100_000_000_000);
         assert_eq!(policy.hold_ms, 5_400_000);
-        std::fs::write(&old, b"{\"host\":\"luna\"}")?;
+        std::fs::write(&old, b"{\"host\":\"host_b\"}")?;
         assert!(migrate_policy(&old, &new).is_err());
         assert_eq!(std::fs::read(&new)?, bytes);
         assert!(old.exists());
@@ -1635,48 +1635,6 @@ mod tests {
         assert_eq!(first_modified, second_modified);
         Ok(())
     }
-
-    #[test]
-    fn host_capacity_examples_keep_the_measured_host_values() -> Result<()> {
-        #[derive(Deserialize)]
-        struct CapacityExamples {
-            schema_version: u32,
-            hosts: Vec<HostCapacity>,
-        }
-        #[derive(Deserialize)]
-        struct HostCapacity {
-            host: String,
-            capacity_units: u32,
-            total_memory_bytes: u64,
-            memory_budget_bytes: Option<u64>,
-        }
-
-        let examples: CapacityExamples =
-            serde_json::from_str(include_str!("../host-capacity-examples.json"))?;
-        let actual: Vec<_> = examples
-            .hosts
-            .iter()
-            .map(|host| {
-                (
-                    host.host.as_str(),
-                    host.capacity_units,
-                    host.total_memory_bytes,
-                )
-            })
-            .collect();
-        assert_eq!(examples.schema_version, 1);
-        assert_eq!(examples.hosts[2].memory_budget_bytes, Some(52_000_000_000));
-        assert_eq!(
-            actual,
-            [
-                ("draco", 18, 68_719_476_736),
-                ("luna", 8, 67_383_029_760),
-                ("titan", 32, 65_865_936_896),
-                ("terra", 14, 101_250_785_280),
-            ]
-        );
-        Ok(())
-    }
 }
 
 fn textfile_from_arguments(arguments: &[String]) -> Option<PathBuf> {
@@ -1971,9 +1929,9 @@ mod monitoring_tests {
         assert_eq!(
             textfile_from_arguments(&[
                 "/usr/bin/node_exporter".into(),
-                "--collector.textfile.directory=/home/peter/textfile".into()
+                "--collector.textfile.directory=/home/builder/textfile".into()
             ]),
-            Some(PathBuf::from("/home/peter/textfile"))
+            Some(PathBuf::from("/home/builder/textfile"))
         );
         assert_eq!(
             textfile_from_arguments(&[

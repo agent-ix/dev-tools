@@ -206,18 +206,19 @@ sum active sizes by `{host,class,state}`, where state is queued or running.
 
 ## Wrapper migration map
 
-| Old command or state | New command |
-|---|---|
-| `ix-build.sh` build lane | `ix-build run --class <must-fix\|point\|block\|periodic> --owner <owner> --ticket <ticket> -- cargo ...` |
-| `ix-build.sh` Kani lane | `ix-build run --class kani --owner <owner> --ticket <ticket> -- cargo kani ...` |
-| `lead-reqs-cargo.sh` | `ix-build run --class must-fix --owner lead-reqs --ticket <ticket> -- cargo ...` |
-| `arch-test-run.sh` | `ix-build worktree-run --repository <repo> --slot <n> --ticket <ticket> -- cargo test ...` |
-| cargo-resource-controller jobs registry | `ix-build status` and `ix-build metrics` |
-| per-lane `gate.sh` or raw `timeout ... cargo` | `ix-build run --class <class> --owner <owner> --ticket <ticket> -- cargo ...` |
+Choose the entry point for your wrapper's work, then supply its owner, ticket, and command:
 
-The checked-in host capacity examples record core and RAM measurements for
-draco (18 cores), luna (8), titan (32), and terra (14). Installation uses the
-host's measured cores, RAM, and disk when
-writing its local policy. Terra's Linux verification is run through `ssh cave`.
+```sh
+ix-build run --class point --owner <owner> --ticket <ticket> -- cargo build
+ix-build run --class must-fix --owner <owner> --ticket <ticket> -- cargo build
+ix-build run --class kani --owner <owner> --ticket <ticket> -- cargo kani
+ix-build worktree-run --repository <repo> --slot <n> --ticket <ticket> -- cargo test
+```
+
+Use `ix-build status` and `ix-build metrics` to inspect controller state.
+
+Installation measures local cores, RAM, and disk to write a new policy.
+Capacity equals logical cores; the memory budget reserves 25% of total RAM.
+Existing policy files are preserved. Host owners keep overrides in their local policy.
 Windows is unsupported: the process supervisor uses Unix process and signal
 APIs.

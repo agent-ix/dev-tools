@@ -63,7 +63,7 @@ From the repository root, install ix-build, the Cargo shim, and a measured
 host policy with one command:
 
 ```sh
-make install-tools ROLLOUT_OWNER=draco:tooling:rollout
+make install-tools ROLLOUT_OWNER=host-a:tools:rollout
 ```
 
 The installer builds and copies the binary only when its bytes change. It
@@ -140,10 +140,18 @@ one-line results report `ok` or `mismatch` per tool and it exits 0 when every
 minimum is met and every presence-only executable is available, 1 otherwise.
 Presence-only tools are checked without invoking their help/version commands.
 ix-board 0.12.4 meets a 0.12.3 minimum. Pins live in
-[`tool-versions.json`](tool-versions.json); the host capacity examples in
-[`host-capacity-examples.json`](host-capacity-examples.json) record measured
-cores and RAM for draco (18), luna (8), titan (32), and terra (14). The
-installed policy is generated from each host's own measurements.
+[`tool-versions.json`](tool-versions.json).
+
+Installation derives a new policy from local hardware:
+
+- Capacity and maximum units equal detected logical cores; maximum load is twice that count.
+- Memory reserve is 25% of total RAM, rounded down; the remainder is the lease budget.
+- Cargo jobs are bounded by core count and budget divided by the default per-job reservation, with a minimum of one.
+- Disk reserve is 10% of available space.
+
+RAM detection uses the operating system through `sysinfo` (Linux memory information or macOS `sysctl`).
+Edit `policy.json` or use `policy set` to override generated values.
+Installation preserves an existing policy.
 
 The generated `hold_ms` policy default is 5,400,000 ms (90 minutes), the
 ceiling for any command. Tune `hold_ms` in the host policy for each host.
@@ -162,14 +170,16 @@ the default class is `periodic`. Set `IX_BUILD_OWNER` or
 
 ## Replace the retired build wrappers
 
-| Retired mechanism | Replacement |
-|---|---|
-| `ix-build.sh` ordinary lanes | `ix-build run --class <must-fix\|point\|block\|periodic> --owner <owner> --ticket <ticket> -- cargo ...` |
-| `ix-build.sh` Kani lane | `ix-build run --class kani --owner <owner> --ticket <ticket> -- cargo kani ...` |
-| `lead-reqs-cargo.sh` | `ix-build run --class must-fix --owner lead-reqs --ticket <ticket> -- cargo ...` |
-| `arch-test-run.sh` | `ix-build worktree-run --repository <repo> --slot <n> --ticket <ticket> -- cargo test ...` |
-| `cargo-resource-controller` registry | `ix-build status` and `ix-build metrics` read the durable lease state |
-| per-lane `gate.sh` and raw `timeout ... cargo` | `ix-build run --class <class> --owner <owner> --ticket <ticket> -- cargo ...` |
+Choose the entry point for your wrapper's work, then supply its owner, ticket, and command:
+
+```sh
+ix-build run --class point --owner <owner> --ticket <ticket> -- cargo build
+ix-build run --class must-fix --owner <owner> --ticket <ticket> -- cargo build
+ix-build run --class kani --owner <owner> --ticket <ticket> -- cargo kani
+ix-build worktree-run --repository <repo> --slot <n> --ticket <ticket> -- cargo test
+```
+
+Use `ix-build status` and `ix-build metrics` to inspect controller state.
 
 `worktree-run` serializes each repository slot, assigns it a stable owner, and
 admits the command with the `arch-test` class. Kani uses a separate `kani`

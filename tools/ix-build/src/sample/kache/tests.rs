@@ -3,9 +3,9 @@ use super::*;
 
 fn fixtures() -> Result<(Value, Value, Value)> {
     Ok((
-        serde_json::from_str(include_str!("../fixtures/luna-stats.json"))?,
-        serde_json::from_str(include_str!("../fixtures/luna-config.json"))?,
-        serde_json::from_str(include_str!("../fixtures/luna-explain.json"))?,
+        serde_json::from_str(include_str!("../fixtures/host_b-stats.json"))?,
+        serde_json::from_str(include_str!("../fixtures/host_b-config.json"))?,
+        serde_json::from_str(include_str!("../fixtures/host_b-explain.json"))?,
     ))
 }
 fn value(text: &str, name: &str) -> Result<f64> {
@@ -39,11 +39,11 @@ fn kache_large_explain_preserves_up_storage_and_passthrough_series() -> Result<(
         &stats,
         &config,
         &parsed,
-        "terra",
+        "host_d",
         &mut Ledger::default(),
         &mut text,
     );
-    settle_observation(&mut text, result, "terra", "local");
+    settle_observation(&mut text, result, "host_d", "local");
     assert_eq!(value(&text, "up")?, 1.);
     assert_eq!(value(&text, "scrape_error")?, 0.);
     assert_eq!(value(&text, "store_bytes")?, 76316814781.);
@@ -80,7 +80,7 @@ fn kache_explain_above_eight_mib_fails_closed_with_size_diagnostic() -> Result<(
         "kache output exceeds bound of 8388608 bytes; observed 8388609 bytes"
     );
     let mut text = "partial telemetry\n".to_owned();
-    settle_observation(&mut text, Err(error), "terra", "local");
+    settle_observation(&mut text, Err(error), "host_d", "local");
     assert_eq!(value(&text, "up")?, 0.);
     assert_eq!(value(&text, "scrape_error")?, 1.);
     assert!(!text.contains("partial telemetry"));
@@ -91,13 +91,13 @@ fn kache_explain_above_eight_mib_fails_closed_with_size_diagnostic() -> Result<(
     Ok(())
 }
 
-/// Provenance: SWM-416, real luna 2.4.0 output; independent numeric oracles.
+/// Provenance: SWM-416, real host_b 2.4.0 output; independent numeric oracles.
 #[test]
 fn kache_real_local_fixture_has_hand_written_values_and_bounded_series() -> Result<()> {
     let (stats, config, explain) = fixtures()?;
     let mut ledger = Ledger::default();
     let mut text = String::new();
-    render(&stats, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "store_bytes")?, 76316814781.);
     assert_eq!(value(&text, "store_limit_bytes")?, 85899345920.);
     assert_eq!(value(&text, "entries")?, 498.);
@@ -132,13 +132,13 @@ fn kache_shared_fixture_remote_hits_and_unbounded_reasons_stay_within_budget() -
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut Ledger::default(),
         &mut text,
     )?;
     assert_eq!(value(&text, "remote_hits_total")?, 25.);
     assert_eq!(value(&text, "hits_total")?, 498.);
-    assert!(text.contains("ix_kache_remote_hits_total{host=\"luna\",store=\"shared\"}"));
+    assert!(text.contains("ix_kache_remote_hits_total{host=\"host_b\",store=\"shared\"}"));
     assert!(text.contains("reason=\"other\"} 1000"));
     assert!(!text.contains("unbounded"));
     assert!(text.lines().filter(|s| !s.starts_with('#')).count() <= 60);
@@ -157,13 +157,20 @@ fn kache_counters_survive_serialization_and_source_resets_without_gc_double_coun
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut String::new(),
     )?;
     let mut restored: Ledger = serde_json::from_str(&serde_json::to_string(&ledger)?)?;
     let mut text = String::new();
-    render(&stats, &config, &explain, "luna", &mut restored, &mut text)?;
+    render(
+        &stats,
+        &config,
+        &explain,
+        "host_b",
+        &mut restored,
+        &mut text,
+    )?;
     assert_eq!(value(&text, "hits_total")?, 473.);
     assert_eq!(value(&text, "gc_evicted_entries_total")?, 47.);
     stats["lifetime"]["since"] = "2026-11-27T21:00:00Z".into();
@@ -173,7 +180,14 @@ fn kache_counters_survive_serialization_and_source_resets_without_gc_double_coun
     stats["gc"]["entries_evicted"] = 3.into();
     stats["gc"]["bytes_freed"] = 100.into();
     text.clear();
-    render(&stats, &config, &explain, "luna", &mut restored, &mut text)?;
+    render(
+        &stats,
+        &config,
+        &explain,
+        "host_b",
+        &mut restored,
+        &mut text,
+    )?;
     assert_eq!(value(&text, "hits_total")?, 473.);
     assert_eq!(value(&text, "misses_total")?, 543.);
     assert_eq!(value(&text, "gc_evicted_entries_total")?, 50.);
@@ -201,7 +215,7 @@ fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
                 &bad,
                 &config,
                 &explain,
-                "luna",
+                "host_b",
                 &mut Ledger::default(),
                 &mut String::new()
             )
@@ -216,7 +230,7 @@ fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
             &bad,
             &config,
             &explain,
-            "luna",
+            "host_b",
             &mut Ledger::default(),
             &mut String::new()
         )
@@ -229,7 +243,7 @@ fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
         &no_gc,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut Ledger::default(),
         &mut text,
     )?;
@@ -266,7 +280,7 @@ fn kache_optional_source_is_absent_or_fails_open_without_partial_metrics() -> Re
     let mut text = "existing telemetry\n".to_owned();
     append_for(
         &mut text,
-        "luna",
+        "host_b",
         &ledger,
         None,
         Some(true),
@@ -275,7 +289,7 @@ fn kache_optional_source_is_absent_or_fails_open_without_partial_metrics() -> Re
     assert_eq!(text, "existing telemetry\n");
     append_for(
         &mut text,
-        "luna",
+        "host_b",
         &ledger,
         Some(Path::new("/missing/kache")),
         Some(true),
@@ -347,7 +361,7 @@ fn kache_restart_same_history_does_not_replay_counters() -> Result<()> {
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut String::new(),
     )?;
@@ -356,14 +370,28 @@ fn kache_restart_same_history_does_not_replay_counters() -> Result<()> {
     // Daemon lifetime savings may change independently of retained event history.
     restart["lifetime"]["hit_compile_time_ms"] = 9999999.into();
     let mut text = String::new();
-    render(&restart, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(
+        &restart,
+        &config,
+        &explain,
+        "host_b",
+        &mut ledger,
+        &mut text,
+    )?;
     assert_eq!(ledger.totals, totals);
     assert_eq!(value(&text, "misses_total")?, 543.);
     assert_eq!(value(&text, "hit_compile_seconds_total")?, 2858.574);
     assert_eq!(value(&text, "counter_epoch")?, 1795813200.);
     restart["misses"] = 544.into();
     text.clear();
-    render(&restart, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(
+        &restart,
+        &config,
+        &explain,
+        "host_b",
+        &mut ledger,
+        &mut text,
+    )?;
     assert_eq!(value(&text, "misses_total")?, 544.);
     Ok(())
 }
@@ -377,7 +405,7 @@ fn kache_second_gc_run_counts_only_that_run_and_null_last_run_is_available() -> 
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut String::new(),
     )?;
@@ -385,13 +413,13 @@ fn kache_second_gc_run_counts_only_that_run_and_null_last_run_is_available() -> 
     stats["gc"]["entries_evicted"] = 3.into();
     stats["gc"]["bytes_freed"] = 100.into();
     let mut text = String::new();
-    render(&stats, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "gc_evicted_entries_total")?, 50.);
     assert_eq!(value(&text, "gc_evicted_bytes_total")?, 93358089830.);
     let totals = ledger.totals.clone();
     stats["gc"]["last_run"] = Value::Null;
     text.clear();
-    render(&stats, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "up")?, 1.);
     assert_eq!(value(&text, "scrape_error")?, 0.);
     assert_eq!(value(&text, "gc_last_run_timestamp")?, 0.);
@@ -411,7 +439,7 @@ fn kache_readonly_hits_are_not_double_counted_and_remote_key_is_nested() -> Resu
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut Ledger::default(),
         &mut text,
     )?;
@@ -458,7 +486,7 @@ fn kache_daemon_expectation_requires_history_or_explicit_override() -> Result<()
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut String::new(),
     )?;
@@ -490,13 +518,13 @@ fn kache_expired_collection_budget_does_not_start_another_process() -> Result<()
 fn kache_counter_fields_share_the_same_event_history_window() -> Result<()> {
     let (_, config, explain) = fixtures()?;
     let stats: Value =
-        serde_json::from_str(include_str!("../fixtures/luna-short-window-stats.json"))?;
+        serde_json::from_str(include_str!("../fixtures/host_b-short-window-stats.json"))?;
     let mut text = String::new();
     render(
         &stats,
         &config,
         &explain,
-        "luna",
+        "host_b",
         &mut Ledger::default(),
         &mut text,
     )?;
@@ -538,12 +566,12 @@ fn kache_verified_remote_kinds_and_outage_leave_local_observations_available() -
     };
     let mut text = String::new();
     let mut ledger = Ledger::default();
-    render(&stats, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
     remote::observe(
         Path::new("/missing/kache"),
         &stats,
         &config,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut text,
         Instant::now() + TIMEOUT,
@@ -609,12 +637,12 @@ fn kache_shared_maximum_inventory_budget_and_missing_remote_data_are_fail_open()
     };
     let mut text = String::new();
     let mut ledger = Ledger::default();
-    render(&stats, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
     remote::observe(
         Path::new("/missing/kache"),
         &stats,
         &config,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut text,
         Instant::now(),
@@ -648,7 +676,7 @@ fn kache_remote_epoch_is_exact_and_report_backend_must_match() -> Result<()> {
     remote::render(
         &report,
         &stats,
-        "luna",
+        "host_b",
         "",
         "filesystem",
         &mut ledger,
@@ -661,7 +689,7 @@ fn kache_remote_epoch_is_exact_and_report_backend_must_match() -> Result<()> {
     remote::render(
         &newer,
         &stats,
-        "luna",
+        "host_b",
         "",
         "filesystem",
         &mut ledger,
@@ -672,7 +700,7 @@ fn kache_remote_epoch_is_exact_and_report_backend_must_match() -> Result<()> {
         remote::render(
             &report,
             &stats,
-            "luna",
+            "host_b",
             "",
             "s3",
             &mut ledger,
@@ -687,17 +715,17 @@ fn kache_remote_epoch_is_exact_and_report_backend_must_match() -> Result<()> {
 #[test]
 fn kache_late_source_failure_publishes_only_failure_metrics() -> Result<()> {
     let mut partial = String::new();
-    emit(&mut partial, "up", "gauge", "luna", "local", "", 1);
+    emit(&mut partial, "up", "gauge", "host_b", "local", "", 1);
     emit(
         &mut partial,
         "hits_total",
         "counter",
-        "luna",
+        "host_b",
         "local",
         "",
         999,
     );
-    settle_observation(&mut partial, Err(unavailable()), "luna", "local");
+    settle_observation(&mut partial, Err(unavailable()), "host_b", "local");
     assert_eq!(value(&partial, "up")?, 0.);
     assert_eq!(
         partial
@@ -773,19 +801,19 @@ fn kache_four_stores_and_inferred_remote_emit_metrics_within_budget() -> Result<
     };
     let mut text = String::new();
     let mut ledger = Ledger::default();
-    render(&stats, &config, &explain, "luna", &mut ledger, &mut text)?;
+    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
     remote::observe(
         Path::new("/missing/kache"),
         &stats,
         &config,
-        "luna",
+        "host_b",
         &mut ledger,
         &mut text,
         Instant::now() + TIMEOUT,
         &policy,
     );
-    emit(&mut text, "daemon_expected", "gauge", "luna", "", "", 1);
-    policy.append_info(&mut text, "luna");
+    emit(&mut text, "daemon_expected", "gauge", "host_b", "", "", 1);
+    policy.append_info(&mut text, "host_b");
     assert_eq!(value(&text, "remote_observation_available")?, 1.);
     assert_eq!(value(&text, "remote_push_total")?, 7.);
     assert_eq!(

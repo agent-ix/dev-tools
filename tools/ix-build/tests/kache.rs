@@ -4,10 +4,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
-/// Provenance: SWM-416; run on luna with the real daemon and IX_BUILD_PROMTOOL.
+/// Provenance: SWM-416; run with the real daemon and IX_BUILD_PROMTOOL.
 #[test]
-#[ignore = "live luna cache acceptance and latency; requires kache and promtool"]
-fn kache_luna_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
+#[ignore = "live cache acceptance and latency; requires kache and promtool"]
+fn kache_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let config = root.path().join("policy.json");
     let state = root.path().join("state");
@@ -45,6 +45,10 @@ fn kache_luna_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         String::from_utf8_lossy(&initialized.stderr)
     );
+    // Keep the live acceptance oracle independent of the machine's host label.
+    let mut policy: serde_json::Value = serde_json::from_slice(&std::fs::read(&config)?)?;
+    policy["host"] = "host_b".into();
+    std::fs::write(&config, serde_json::to_vec(&policy)?)?;
     let mut durations = Vec::new();
     let mut text = String::new();
     for _ in 0..40 {
@@ -62,9 +66,9 @@ fn kache_luna_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
         );
         text = std::fs::read_to_string(&output)?;
         assert!(
-            text.contains("ix_kache_up{host=\"luna\",store=\"local\",cache_role=\"client\"} 1")
+            text.contains("ix_kache_up{host=\"host_b\",store=\"local\",cache_role=\"client\"} 1")
         );
-        assert!(text.contains("ix_build_export_error{host=\"luna\"} 0"));
+        assert!(text.contains("ix_build_export_error{host=\"host_b\"} 0"));
         assert_eq!(
             text.lines().filter(|l| l.starts_with("ix_kache_")).count(),
             25
@@ -73,7 +77,7 @@ fn kache_luna_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
     durations.sort_by(f64::total_cmp);
     let p95 = durations.get(37).copied().ok_or("missing p95")?;
     println!(
-        "luna scheduled metrics with kache: n=40 min={:.6}s p50={:.6}s p95={p95:.6}s max={:.6}s",
+        "host_b scheduled metrics with kache: n=40 min={:.6}s p50={:.6}s p95={p95:.6}s max={:.6}s",
         durations[0], durations[19], durations[39]
     );
     assert!(p95 < 0.5, "exporter p95={p95:.6}s exceeds 0.5s");
@@ -109,12 +113,12 @@ fn kache_luna_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
         assert!(scrape.status.success());
         let scrape = String::from_utf8(scrape.stdout)?;
         assert!(scrape.lines().any(|l| l.starts_with("ix_kache_up{")
-            && l.contains("host=\"luna\"")
+            && l.contains("host=\"host_b\"")
             && l.contains("store=\"local\"")
             && l.contains("cache_role=\"client\"")
             && l.ends_with(" 1")));
         println!(
-            "luna node_exporter pilot: real ix_kache_up=1 ingested; temporary pilot file removed"
+            "host_b node_exporter pilot: real ix_kache_up=1 ingested; temporary pilot file removed"
         );
     }
     Ok(())

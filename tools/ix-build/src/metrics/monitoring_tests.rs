@@ -19,7 +19,7 @@ fn replay_series() -> Result<Vec<Value>> {
         ] {
             sequence += 1;
             let mut e = event(sequence, phase, 2, wait);
-            e.owner = "draco:tooling:one".into();
+            e.owner = "host_a:tooling:one".into();
             e.units = 2;
             e.hold_ms = Some(hold);
             e.trace.running_at_ms = Some(1);
@@ -49,7 +49,7 @@ fn replay_series() -> Result<Vec<Value>> {
         let mut restart = event(sequence, "queued", 0, 0);
         restart.kind = "supervisor_restart".into();
         metrics.reconcile_events(&[restart], sequence + 1)?;
-        let mut queued = request(1, "draco:tooling:one".into(), Phase::Queued);
+        let mut queued = request(1, "host_a:tooling:one".into(), Phase::Queued);
         queued.class = "point".into();
         queued.active_blocked_reasons = vec!["units".into(), "memory_budget".into()];
         let mut cfg = policy()?;
@@ -72,15 +72,18 @@ fn replay_series() -> Result<Vec<Value>> {
             ("node_load1", 15.),
         ] {
             let mut gauge = String::new();
-            crate::telemetry::append_gauge(&mut gauge, name, "draco", value);
+            crate::telemetry::append_gauge(&mut gauge, name, "host_a", value);
             for line in gauge.lines().filter(|l| !l.starts_with('#')) {
                 if let Some((name, value)) = line.rsplit_once(' ') {
                     present.insert(name.to_owned(), value.to_owned());
                 }
             }
         }
-        present.insert("ix_build_units_used{host=\"luna\"}".into(), "4".into());
-        present.insert("ix_build_units_capacity{host=\"luna\"}".into(), "8".into());
+        present.insert("ix_build_units_used{host=\"host_b\"}".into(), "4".into());
+        present.insert(
+            "ix_build_units_capacity{host=\"host_b\"}".into(),
+            "8".into(),
+        );
         for (name, values) in &mut samples {
             values.push(present.remove(name).unwrap_or_else(|| "stale".into()));
         }
@@ -108,25 +111,25 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
         (
             "wait_p50_seconds",
             vec![
-                expected("wait_p50_seconds", "class=\"point\",host=\"draco\"", 600.),
-                expected("wait_p50_seconds", "class=\"block\",host=\"draco\"", 0.5),
-                expected("wait_p50_seconds", "class=\"kani\",host=\"draco\"", 0.5),
+                expected("wait_p50_seconds", "class=\"point\",host=\"host_a\"", 600.),
+                expected("wait_p50_seconds", "class=\"block\",host=\"host_a\"", 0.5),
+                expected("wait_p50_seconds", "class=\"kani\",host=\"host_a\"", 0.5),
             ],
         ),
         (
             "wait_p95_seconds",
             vec![
-                expected("wait_p95_seconds", "class=\"point\",host=\"draco\"", 3195.),
-                expected("wait_p95_seconds", "class=\"block\",host=\"draco\"", 0.95),
-                expected("wait_p95_seconds", "class=\"kani\",host=\"draco\"", 0.95),
+                expected("wait_p95_seconds", "class=\"point\",host=\"host_a\"", 3195.),
+                expected("wait_p95_seconds", "class=\"block\",host=\"host_a\"", 0.95),
+                expected("wait_p95_seconds", "class=\"kani\",host=\"host_a\"", 0.95),
             ],
         ),
         (
             "wait_p99_seconds",
             vec![
-                expected("wait_p99_seconds", "class=\"point\",host=\"draco\"", 3519.),
-                expected("wait_p99_seconds", "class=\"block\",host=\"draco\"", 0.99),
-                expected("wait_p99_seconds", "class=\"kani\",host=\"draco\"", 0.99),
+                expected("wait_p99_seconds", "class=\"point\",host=\"host_a\"", 3519.),
+                expected("wait_p99_seconds", "class=\"block\",host=\"host_a\"", 0.99),
+                expected("wait_p99_seconds", "class=\"kani\",host=\"host_a\"", 0.99),
             ],
         ),
         (
@@ -136,7 +139,7 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
                 .map(|c| {
                     expected(
                         "oldest_queued_seconds",
-                        &format!("class=\"{}\",host=\"draco\"", c.label()),
+                        &format!("class=\"{}\",host=\"host_a\"", c.label()),
                         if c == PriorityClass::Point { 1200. } else { 0. },
                     )
                 })
@@ -144,13 +147,13 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
         ),
         (
             "idle_with_queue",
-            vec![expected("idle_with_queue", "host=\"draco\"", 1.)],
+            vec![expected("idle_with_queue", "host=\"host_a\"", 1.)],
         ),
         (
             "reserved_memory_bytes",
             vec![expected(
                 "reserved_memory_bytes",
-                "class=\"point\",host=\"draco\"",
+                "class=\"point\",host=\"host_a\"",
                 200.,
             )],
         ),
@@ -158,7 +161,7 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "peak_memory_bytes",
             vec![expected(
                 "peak_memory_bytes",
-                "class=\"point\",host=\"draco\"",
+                "class=\"point\",host=\"host_a\"",
                 100.,
             )],
         ),
@@ -166,19 +169,19 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "kills_per_second",
             vec![expected(
                 "kills_per_second",
-                "host=\"draco\",code=\"IB_RSS_CAP\"",
+                "host=\"host_a\",code=\"IB_RSS_CAP\"",
                 0.016666666666666666,
             )],
         ),
         (
             "load_policy_ratio",
-            vec![expected("load_policy_ratio", "host=\"draco\"", 1.5)],
+            vec![expected("load_policy_ratio", "host=\"host_a\"", 1.5)],
         ),
         (
             "restarts_per_second",
             vec![expected(
                 "restarts_per_second",
-                "host=\"draco\"",
+                "host=\"host_a\"",
                 0.016666666666666666,
             )],
         ),
@@ -186,19 +189,19 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "supervision_lost_per_second",
             vec![expected(
                 "supervision_lost_per_second",
-                "host=\"draco\"",
+                "host=\"host_a\"",
                 0.016666666666666666,
             )],
         ),
         (
             "queue_stuck",
-            vec![expected("queue_stuck", "host=\"draco\"", 1.)],
+            vec![expected("queue_stuck", "host=\"host_a\"", 1.)],
         ),
         (
             "lane_unit_seconds_per_second",
             vec![expected(
                 "lane_unit_seconds_per_second",
-                "host=\"draco\",lane=\"draco:tooling:one\"",
+                "host=\"host_a\",lane=\"host_a:tooling:one\"",
                 29.666666666666668,
             )],
         ),
@@ -206,7 +209,7 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "cancelled_per_second",
             vec![expected(
                 "cancelled_per_second",
-                "host=\"draco\"",
+                "host=\"host_a\"",
                 0.016666666666666666,
             )],
         ),
@@ -214,7 +217,7 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "late_kills_per_second",
             vec![expected(
                 "late_kills_per_second",
-                "host=\"draco\"",
+                "host=\"host_a\"",
                 0.016666666666666666,
             )],
         ),
@@ -223,12 +226,12 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             vec![
                 expected(
                     "wasted_run_seconds_per_second",
-                    "cause=\"cancelled\",host=\"draco\"",
+                    "cause=\"cancelled\",host=\"host_a\"",
                     1.,
                 ),
                 expected(
                     "wasted_run_seconds_per_second",
-                    "cause=\"late_kill\",host=\"draco\"",
+                    "cause=\"late_kill\",host=\"host_a\"",
                     10.,
                 ),
             ],
@@ -237,7 +240,7 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "lease_overhead_seconds_per_second",
             vec![expected(
                 "lease_overhead_seconds_per_second",
-                "class=\"point\",host=\"draco\"",
+                "class=\"point\",host=\"host_a\"",
                 1.8333333333333333,
             )],
         ),
@@ -245,40 +248,40 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "refusals_per_second",
             vec![expected(
                 "refusals_per_second",
-                "host=\"draco\",code=\"IB_REFUSED_MEMORY_BUDGET\"",
+                "host=\"host_a\",code=\"IB_REFUSED_MEMORY_BUDGET\"",
                 0.016666666666666666,
             )],
         ),
         (
             "policy_epochs",
-            vec![expected("policy_epochs", "host=\"draco\"", 2.)],
+            vec![expected("policy_epochs", "host=\"host_a\"", 2.)],
         ),
         (
             "unit_utilization_ratio",
             vec![
-                expected("unit_utilization_ratio", "host=\"draco\"", 0.),
-                expected("unit_utilization_ratio", "host=\"luna\"", 0.5),
+                expected("unit_utilization_ratio", "host=\"host_a\"", 0.),
+                expected("unit_utilization_ratio", "host=\"host_b\"", 0.5),
             ],
         ),
         (
             "leaked_leases",
-            vec![expected("leaked_leases", "host=\"draco\"", 0.)],
+            vec![expected("leaked_leases", "host=\"host_a\"", 0.)],
         ),
         (
             "unleased_builds",
-            vec![expected("unleased_builds", "host=\"draco\"", 0.)],
+            vec![expected("unleased_builds", "host=\"host_a\"", 0.)],
         ),
         (
             "repo_run_mean_seconds",
             vec![expected(
                 "repo_run_mean_seconds",
-                "host=\"draco\",repo=\"dev-tools\",subcommand=\"test\"",
+                "host=\"host_a\",repo=\"dev-tools\",subcommand=\"test\"",
                 260.,
             )],
         ),
         (
             "memory_measurement_ratio",
-            vec![expected("memory_measurement_ratio", "host=\"draco\"", 0.6)],
+            vec![expected("memory_measurement_ratio", "host=\"host_a\"", 0.6)],
         ),
     ];
     let dashboard: Value = serde_json::from_str(include_str!("../../monitoring/dashboard.json"))?;

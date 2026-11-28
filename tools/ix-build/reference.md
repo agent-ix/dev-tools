@@ -137,7 +137,9 @@ for `block` and `must-fix`, and 750,000,000 bytes per job for `point`.
 A four-job lease therefore reserves 5 GB, 5 GB, or 3 GB respectively.
 Other classes use the 3 GB per-job fallback. Hard limits retain the separate
 8 GB per-job default and existing cgroup/RSS enforcement.
-The titan host example sets `memory_budget_bytes` to 52,000,000,000.
+New policies reserve one quarter of measured RAM, rounded down, and assign the remainder to `memory_budget_bytes`.
+Capacity equals detected logical cores; maximum load is twice that count.
+Host owners can override generated values in `policy.json` or with `policy set`.
 
 Edit the policy JSON directly to change admission. Each admission pass reads
 and validates the file again; queued requests use the new budget and class
@@ -146,7 +148,7 @@ and hard limits. Invalid policy stops admission until corrected.
 For an atomic write with a backup and before/after output, use:
 
 ```sh
-ix-build policy set memory_budget_bytes 52000000000
+ix-build policy set memory_budget_bytes 16000000000
 ix-build policy set memory_reserve_per_job_by_class '{"block":1250000000,"must-fix":1250000000,"point":750000000}'
 ix-build policy set memory_per_job_by_class '{"block":8000000000,"must-fix":8000000000,"point":8000000000}'
 ```
@@ -348,109 +350,40 @@ invokes it at the desired interval.
 
 The sampler configuration uses `schema_version`, `host`, optional `capacity_units`,
 one typed `busy_source`, and optional `target_dirs`. Target entries have `repo` and
-absolute `path` fields. For example, Terra's source configuration is:
+absolute `path` fields. Select the adapter by source behavior, independently of the host label:
+
+- `macos_lockf_children`: configured lock paths whose lockf process has a child.
+- `wrapper_fdinfo`: configured Bash wrapper lanes with a FLOCK WRITE record.
+- `controller_wrappers_and_arch_locks`: controller jobs and configured wrapper locks, deduplicated by process group.
+- `cargo_process_trees`: top-level Cargo build, test, or check process trees.
 
 ```json
 {
   "schema_version": 1,
-  "host": "terra",
-  "capacity_units": 12,
+  "host": "host-a",
+  "capacity_units": 2,
   "busy_source": {
-    "kind": "terra_wrapper_fdinfo",
+    "kind": "wrapper_fdinfo",
     "proc_root": "/proc",
     "owner_uid": 1000,
-    "wrapper_path": "/home/<user>/dev/worktrees/ix-build.sh",
-    "lane_paths": [
-      "/tmp/quire-heavy-check.lane1.lock", "/tmp/quire-heavy-check.lane2.lock",
-      "/tmp/quire-heavy-check.lane3.lock", "/tmp/quire-heavy-check.lane4.lock",
-      "/tmp/quire-heavy-check.lane5.lock", "/tmp/quire-heavy-check.lane6.lock",
-      "/tmp/quire-heavy-check.lane7.lock", "/tmp/quire-heavy-check.lane8.lock",
-      "/tmp/quire-heavy-check.lane9.lock", "/tmp/quire-heavy-check.lane10.lock",
-      "/tmp/quire-heavy-check.lane11.lock", "/tmp/quire-heavy-check.lane12.lock"
-    ]
+    "wrapper_path": "/home/build/bin/build-wrapper.sh",
+    "lane_paths": ["/tmp/build-lane-1.lock", "/tmp/build-lane-2.lock"]
   },
-  "target_dirs": [{"repo": "dev-tools", "path": "/home/build/dev-tools/target"}]
+  "target_dirs": [{"repo": "example", "path": "/home/build/example/target"}]
 }
 ```
 
-The `lane_paths` array must contain all 12 configured ordinary lane paths. Terra
-filters process directories by `owner_uid`, reads `stat` to select `bash`, and then
-matches only cmdlines whose `argv[1]` equals `wrapper_path`. It reads fdinfo only after
-the corresponding fd symlink target matches a configured lane path. A matching lane
-counts only when fdinfo contains a `FLOCK WRITE` record, so queued wrappers with an
-open but unlocked lane descriptor do not count as busy. Host source types and
-capacities are constrained as follows:
+Configure every lane explicitly; paths must be absolute and distinct. The wrapper
+adapter filters by `owner_uid` and the configured Bash script before reading fdinfo.
+Only a configured lane with a `FLOCK WRITE` record counts as busy.
+The controller adapter takes `registry_path`, `arch_lock_prefix`,
+`arch_wrapper_path`, and `wrapper_sources` containing wrapper paths and lane lists.
+The arch prefix identifies repository lane paths. Configure it to match the wrapper's
+lock naming convention. Process groups observed through multiple sources count once.
+Set `capacity_units` only when the configured sources establish a total slot count.
 
-| Host | Busy source | Configured capacity |
-|---|---|---:|
-| Draco | Distinct configured slot paths whose live `/usr/bin/lockf -t 0` process has a child | 6 |
-| Terra | Distinct configured lane paths with a `FLOCK WRITE` record held by the configured wrapper process | 12 |
-| Titan | Live cargo-resource-controller jobs, FLOCK lanes held by the two configured build wrappers, and arch-test FLOCK lanes, deduplicated by process group | omitted |
-| Luna | Top-level `cargo` process trees running build, test, or check commands | omitted |
-
-Titan has three observed lock-backed sources in addition to the controller registry:
-the 13 lanes in `/home/<user>/dev/worktrees/ix-build.sh` (12 ordinary lanes and
-the separate Kani lane), three `cargo-slot.sh` lanes under the QSL handoff worktree,
-and per-repository arch-test lanes held by `/home/<user>/arch-test-run.sh`. Configure
-both build wrappers explicitly in `wrapper_sources`; the validator requires both
-observed wrapper basenames and their sourced lane counts. `arch_lock_prefix` is the
-absolute prefix ending in `arch-test-target-`, such as
-`/home/<user>/dev/worktrees/arch-test-target-`. The arch adapter reads fdinfo only
-for the configured `arch-test-run.sh` process and only when an fd symlink matches a
-valid repository lane path. It never opens or stats lock paths. Wrapper adapters
-similarly filter to the configured Bash script before inspecting descriptors. Active
-process groups are unioned across the controller registry and all lock sources, so an
-inherited descriptor or a build visible through multiple sources counts once.
-
-Titan's mixed, partially uncapped controls do not establish a host-wide configured
-slot count. Omit `capacity_units`; do not derive a total from the per-repository arch
-lanes or from the wrapper ceilings.
-
-The Titan source shape is:
-
-```json
-{
-  "schema_version": 1,
-  "host": "titan",
-  "busy_source": {
-    "kind": "titan_build_wrappers_and_arch_locks",
-    "proc_root": "/proc",
-    "owner_uid": 1000,
-    "registry_path": "/home/<user>/.local/state/cargo-resource-controller/jobs.json",
-    "arch_lock_prefix": "/home/<user>/dev/worktrees/arch-test-target-",
-    "arch_wrapper_path": "/home/<user>/arch-test-run.sh",
-    "wrapper_sources": [
-      {
-        "wrapper_path": "/home/<user>/dev/worktrees/ix-build.sh",
-        "lane_paths": [
-          "/tmp/quire-heavy-check.lane1.lock", "/tmp/quire-heavy-check.lane2.lock",
-          "/tmp/quire-heavy-check.lane3.lock", "/tmp/quire-heavy-check.lane4.lock",
-          "/tmp/quire-heavy-check.lane5.lock", "/tmp/quire-heavy-check.lane6.lock",
-          "/tmp/quire-heavy-check.lane7.lock", "/tmp/quire-heavy-check.lane8.lock",
-          "/tmp/quire-heavy-check.lane9.lock", "/tmp/quire-heavy-check.lane10.lock",
-          "/tmp/quire-heavy-check.lane11.lock", "/tmp/quire-heavy-check.lane12.lock",
-          "/tmp/quire-heavy-check.lane-kani.lock"
-        ]
-      },
-      {
-        "wrapper_path": "/home/<user>/dev/worktrees/QSL-handoff/<worktree>/cargo-slot.sh",
-        "lane_paths": [
-          "/home/<user>/dev/worktrees/QSL-handoff/<worktree>/cargo-slots/slot1",
-          "/home/<user>/dev/worktrees/QSL-handoff/<worktree>/cargo-slots/slot2",
-          "/home/<user>/dev/worktrees/QSL-handoff/<worktree>/cargo-slots/slot3"
-        ]
-      }
-    ]
-  }
-}
-```
-
-Replace `<user>` and `<worktree>` with the host's actual account and QSL handoff
-worktree. The validator rejects a config missing either observed wrapper or any
-configured lane.
-
-The sampler emits `ix_build_slots_busy` when its busy source can be read and emits
-`ix_build_slots_configured` only for Draco and Terra. Queue depth and build/test outcome
+The sampler emits `ix_build_units_used` when its busy source can be read and emits
+`ix_build_units_capacity` when `capacity_units` is configured. Queue depth and build/test outcome
 series are omitted because these sources cannot truthfully count them. Each explicitly
 configured target directory produces `ix_build_target_dir_bytes{host,repo}`. If a
 source cannot be read, its affected metric is omitted; `ix_build_probe_unavailable`
@@ -458,10 +391,7 @@ identifies the bounded probe name and a bounded diagnostic is written to stderr.
 sampler writes metrics from successful sources and returns success after the output
 write; invalid configuration or output-write failures return an error. Process,
 fdinfo, and target-directory enumeration have hard bounds;
-reaching a bound makes the affected measurement unavailable. Terra's waiter ticket
-files are readable, but the current queue-depth metric requires a priority label and
-those tickets do not provide one; the sampler omits queue depth rather than inventing
-an attribution.
+reaching a bound makes the affected measurement unavailable.
 
 ## Transition events
 

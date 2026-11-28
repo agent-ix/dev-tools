@@ -19,13 +19,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let document = match command.as_str() {
         "config" => {
             std::thread::sleep(std::time::Duration::from_secs(4));
-            include_str!("../src/sample/fixtures/luna-config.json")
+            include_str!("../src/sample/fixtures/host_b-config.json")
         }
         "stats" => {
             std::thread::sleep(std::time::Duration::from_secs(30));
-            include_str!("../src/sample/fixtures/luna-stats.json")
+            include_str!("../src/sample/fixtures/host_b-stats.json")
         }
-        "explain" => include_str!("../src/sample/fixtures/luna-explain.json"),
+        "explain" => include_str!("../src/sample/fixtures/host_b-explain.json"),
         _ => return Err("unsupported fixture command".into()),
     };
     print!("{document}");

@@ -9,23 +9,23 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_head_queued_seconds{host=\"titan\"}",
+          "series": "ix_build_head_queued_seconds{host=\"host_c\"}",
           "values": "700+0x12"
         },
         {
-          "series": "ix_build_head_memory_reservation_bytes{host=\"titan\"}",
+          "series": "ix_build_head_memory_reservation_bytes{host=\"host_c\"}",
           "values": "3000000000+0x12"
         },
         {
-          "series": "ix_build_memory_budget_used_bytes{host=\"titan\"}",
+          "series": "ix_build_memory_budget_used_bytes{host=\"host_c\"}",
           "values": "48000000000+0x10 46399452672 46399452673"
         },
         {
-          "series": "ix_build_memory_budget_total_bytes{host=\"titan\"}",
+          "series": "ix_build_memory_budget_total_bytes{host=\"host_c\"}",
           "values": "49399452672+0x12"
         },
         {
-          "series": "node_memory_MemAvailable_bytes{host=\"titan\",instance=\"node\"}",
+          "series": "node_memory_MemAvailable_bytes{host=\"host_c\",instance=\"node\"}",
           "values": "51800000000+0x12"
         }
       ],
@@ -41,11 +41,11 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "titan",
+                "host": "host_c",
                 "severity": "warning"
               },
               "exp_annotations": {
-                "summary": "Build queue head stalled with available memory on titan",
+                "summary": "Build queue head stalled with available memory on host_c",
                 "description": "Head waited over ten minutes despite sufficient free admission budget and MemAvailable above its effective reservation. Inspect status for the blocking reason."
               }
             }
@@ -63,23 +63,23 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_head_queued_seconds{host=\"titan\"}",
+          "series": "ix_build_head_queued_seconds{host=\"host_c\"}",
           "values": "0+60x12"
         },
         {
-          "series": "ix_build_head_memory_reservation_bytes{host=\"titan\"}",
+          "series": "ix_build_head_memory_reservation_bytes{host=\"host_c\"}",
           "values": "3000000000+0x12"
         },
         {
-          "series": "ix_build_memory_budget_used_bytes{host=\"titan\"}",
+          "series": "ix_build_memory_budget_used_bytes{host=\"host_c\"}",
           "values": "21000000000+0x12"
         },
         {
-          "series": "ix_build_memory_budget_total_bytes{host=\"titan\"}",
+          "series": "ix_build_memory_budget_total_bytes{host=\"host_c\"}",
           "values": "49399452672+0x12"
         },
         {
-          "series": "node_memory_MemAvailable_bytes{host=\"titan\",instance=\"node\"}",
+          "series": "node_memory_MemAvailable_bytes{host=\"host_c\",instance=\"node\"}",
           "values": "51800000000+0x11 3000000000"
         }
       ],
@@ -95,11 +95,11 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "titan",
+                "host": "host_c",
                 "severity": "warning"
               },
               "exp_annotations": {
-                "summary": "Build queue head stalled with available memory on titan",
+                "summary": "Build queue head stalled with available memory on host_c",
                 "description": "Head waited over ten minutes despite sufficient free admission budget and MemAvailable above its effective reservation. Inspect status for the blocking reason."
               }
             }
@@ -135,15 +135,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"must-fix\",le=\"60\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"must-fix\",le=\"60\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"must-fix\",le=\"300\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"must-fix\",le=\"300\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"must-fix\",le=\"+Inf\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"must-fix\",le=\"+Inf\"}",
           "values": "0+1x30"
         }
       ],
@@ -153,7 +153,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildMustFixWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"must-fix\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildMustFixWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"must-fix\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -165,15 +165,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"point\",le=\"300\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"point\",le=\"300\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"point\",le=\"900\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"point\",le=\"900\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"point\",le=\"+Inf\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"point\",le=\"+Inf\"}",
           "values": "0+1x30"
         }
       ],
@@ -183,7 +183,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildPointWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"point\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildPointWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"point\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -195,15 +195,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"block\",le=\"900\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"block\",le=\"900\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"block\",le=\"3600\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"block\",le=\"3600\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"block\",le=\"+Inf\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"block\",le=\"+Inf\"}",
           "values": "0+1x30"
         }
       ],
@@ -213,7 +213,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildBlockWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"block\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildBlockWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"block\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -225,15 +225,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"periodic\",le=\"3600\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"periodic\",le=\"3600\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"periodic\",le=\"7200\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"periodic\",le=\"7200\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"periodic\",le=\"+Inf\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"periodic\",le=\"+Inf\"}",
           "values": "0+1x30"
         }
       ],
@@ -243,7 +243,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildBackgroundWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"periodic\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildBackgroundWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"periodic\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -255,15 +255,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"kani\",le=\"3600\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"kani\",le=\"3600\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"kani\",le=\"7200\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"kani\",le=\"7200\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"kani\",le=\"+Inf\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"kani\",le=\"+Inf\"}",
           "values": "0+1x30"
         }
       ],
@@ -273,7 +273,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildBackgroundWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"kani\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildBackgroundWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"kani\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -285,15 +285,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"arch-test\",le=\"3600\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"arch-test\",le=\"3600\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"arch-test\",le=\"7200\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"arch-test\",le=\"7200\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_wait_seconds_bucket{host=\"draco\",class=\"arch-test\",le=\"+Inf\"}",
+          "series": "ix_build_wait_seconds_bucket{host=\"host_a\",class=\"arch-test\",le=\"+Inf\"}",
           "values": "0+1x30"
         }
       ],
@@ -303,7 +303,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildBackgroundWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"arch-test\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildBackgroundWaitHigh\",alertstate=\"firing\",severity=\"warning\",class=\"arch-test\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -315,11 +315,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_queue_depth_by_reason{host=\"draco\",class=\"point\",reason=\"units\"}",
+          "series": "ix_build_queue_depth_by_reason{host=\"host_a\",class=\"point\",reason=\"units\"}",
           "values": "2+0x30"
         },
         {
-          "series": "ix_build_running{host=\"draco\"}",
+          "series": "ix_build_running{host=\"host_a\"}",
           "values": "0+0x30"
         }
       ],
@@ -329,7 +329,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildIdleWithQueue\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildIdleWithQueue\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -341,15 +341,15 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_queue_depth_by_reason{host=\"draco\",class=\"point\",reason=\"units\"}",
+          "series": "ix_build_queue_depth_by_reason{host=\"host_a\",class=\"point\",reason=\"units\"}",
           "values": "2+0x30"
         },
         {
-          "series": "ix_build_running{host=\"draco\"}",
+          "series": "ix_build_running{host=\"host_a\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_oldest_queued_seconds{host=\"draco\",class=\"point\"}",
+          "series": "ix_build_oldest_queued_seconds{host=\"host_a\",class=\"point\"}",
           "values": "1200+0x30"
         }
       ],
@@ -359,7 +359,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildQueueStuck\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildQueueStuck\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -371,11 +371,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_info{host=\"draco\",version=\"0.2.0\",commit=\"1111111111111111111111111111111111111111\",dirty=\"false\"}",
+          "series": "ix_build_info{host=\"host_a\",version=\"0.2.0\",commit=\"1111111111111111111111111111111111111111\",dirty=\"false\"}",
           "values": "1+0x30"
         },
         {
-          "series": "ix_build_info{host=\"luna\",version=\"0.2.0\",commit=\"2222222222222222222222222222222222222222\",dirty=\"false\"}",
+          "series": "ix_build_info{host=\"host_b\",version=\"0.2.0\",commit=\"2222222222222222222222222222222222222222\",dirty=\"false\"}",
           "values": "1+0x30"
         }
       ],
@@ -397,11 +397,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_info{host=\"draco\",policy_hash=\"a\"}",
+          "series": "ix_build_info{host=\"host_a\",policy_hash=\"a\"}",
           "values": "1+0x30"
         },
         {
-          "series": "ix_build_info{host=\"luna\",policy_hash=\"b\"}",
+          "series": "ix_build_info{host=\"host_b\",policy_hash=\"b\"}",
           "values": "1+0x30"
         }
       ],
@@ -423,7 +423,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "up{job=\"node\",host=\"draco\"}",
+          "series": "up{job=\"node\",host=\"host_a\"}",
           "values": "1+0x30"
         }
       ],
@@ -433,7 +433,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildHostNoMetrics\",alertstate=\"firing\",severity=\"warning\",host=\"draco\",job=\"node\"}",
+              "labels": "ALERTS{alertname=\"IxBuildHostNoMetrics\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\",job=\"node\"}",
               "value": 1
             }
           ]
@@ -445,7 +445,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "up{job=\"node\",host=\"draco\"}",
+          "series": "up{job=\"node\",host=\"host_a\"}",
           "values": "0+0x30"
         }
       ],
@@ -455,7 +455,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildNodeDown\",alertstate=\"firing\",severity=\"warning\",host=\"draco\",job=\"node\"}",
+              "labels": "ALERTS{alertname=\"IxBuildNodeDown\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\",job=\"node\"}",
               "value": 1
             }
           ]
@@ -484,7 +484,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_export_timestamp_seconds{host=\"draco\"}",
+          "series": "ix_build_export_timestamp_seconds{host=\"host_a\"}",
           "values": "0+0x30"
         }
       ],
@@ -494,7 +494,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildExportStale\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildExportStale\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -506,7 +506,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_export_error{host=\"draco\"}",
+          "series": "ix_build_export_error{host=\"host_a\"}",
           "values": "1+0x30"
         }
       ],
@@ -516,7 +516,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildExportError\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildExportError\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -528,11 +528,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_memory_peak_bytes_count{host=\"draco\",class=\"point\"}",
+          "series": "ix_build_memory_peak_bytes_count{host=\"host_a\",class=\"point\"}",
           "values": "0+1x30"
         },
         {
-          "series": "ix_build_builds_total{host=\"draco\",class=\"point\",outcome=\"ok\"}",
+          "series": "ix_build_builds_total{host=\"host_a\",class=\"point\",outcome=\"ok\"}",
           "values": "0+2x30"
         }
       ],
@@ -542,7 +542,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildMemoryMeasurementLow\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildMemoryMeasurementLow\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -554,7 +554,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_failures_total{host=\"draco\",class=\"point\",code=\"IB_COMMAND_EXIT\"}",
+          "series": "ix_build_failures_total{host=\"host_a\",class=\"point\",code=\"IB_COMMAND_EXIT\"}",
           "values": "0+1x30"
         }
       ],
@@ -564,7 +564,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildRepeatedFailure\",alertstate=\"firing\",severity=\"warning\",host=\"draco\",code=\"IB_COMMAND_EXIT\"}",
+              "labels": "ALERTS{alertname=\"IxBuildRepeatedFailure\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\",code=\"IB_COMMAND_EXIT\"}",
               "value": 1
             }
           ]
@@ -576,7 +576,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_leases_missing_process{host=\"draco\"}",
+          "series": "ix_build_leases_missing_process{host=\"host_a\"}",
           "values": "1+0x30"
         }
       ],
@@ -586,7 +586,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildLeakedLease\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildLeakedLease\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -598,7 +598,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_unleased_build_processes{host=\"draco\"}",
+          "series": "ix_build_unleased_build_processes{host=\"host_a\"}",
           "values": "1+0x30"
         }
       ],
@@ -608,7 +608,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildUnleasedProcess\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildUnleasedProcess\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -620,7 +620,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_state_dir_free_bytes{host=\"draco\"}",
+          "series": "ix_build_state_dir_free_bytes{host=\"host_a\"}",
           "values": "100+0x30"
         }
       ],
@@ -630,7 +630,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildStateDirFreeLow\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildStateDirFreeLow\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -642,7 +642,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_snapshot_size_bytes{host=\"draco\"}",
+          "series": "ix_build_snapshot_size_bytes{host=\"host_a\"}",
           "values": "52428801+0x30"
         }
       ],
@@ -652,7 +652,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildSnapshotLarge\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildSnapshotLarge\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -664,7 +664,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_running_memory_headroom_ratio{host=\"draco\"}",
+          "series": "ix_build_running_memory_headroom_ratio{host=\"host_a\"}",
           "values": "0.05+0x30"
         }
       ],
@@ -674,7 +674,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildMemoryHeadroomLow\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildMemoryHeadroomLow\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -686,11 +686,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_oldest_running_seconds{host=\"draco\"}",
+          "series": "ix_build_oldest_running_seconds{host=\"host_a\"}",
           "values": "7200+0x30"
         },
         {
-          "series": "ix_build_policy_hold_seconds{host=\"draco\"}",
+          "series": "ix_build_policy_hold_seconds{host=\"host_a\"}",
           "values": "5400+0x30"
         }
       ],
@@ -700,7 +700,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildRunningStuck\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildRunningStuck\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -712,43 +712,43 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "up{job=\"node\",host=\"draco\"}",
+          "series": "up{job=\"node\",host=\"host_a\"}",
           "values": "1+0x30"
         },
         {
-          "series": "ix_build_export_timestamp_seconds{host=\"draco\"}",
+          "series": "ix_build_export_timestamp_seconds{host=\"host_a\"}",
           "values": "0+60x30"
         },
         {
-          "series": "ix_build_running{host=\"draco\"}",
+          "series": "ix_build_running{host=\"host_a\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_queue_depth_by_reason{host=\"draco\",class=\"point\",reason=\"ready\"}",
+          "series": "ix_build_queue_depth_by_reason{host=\"host_a\",class=\"point\",reason=\"ready\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_leases_missing_process{host=\"draco\"}",
+          "series": "ix_build_leases_missing_process{host=\"host_a\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_unleased_build_processes{host=\"draco\"}",
+          "series": "ix_build_unleased_build_processes{host=\"host_a\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_state_dir_free_bytes{host=\"draco\"}",
+          "series": "ix_build_state_dir_free_bytes{host=\"host_a\"}",
           "values": "1073741824+0x30"
         },
         {
-          "series": "ix_build_snapshot_size_bytes{host=\"draco\"}",
+          "series": "ix_build_snapshot_size_bytes{host=\"host_a\"}",
           "values": "52428800+0x30"
         },
         {
-          "series": "ix_build_export_error{host=\"draco\"}",
+          "series": "ix_build_export_error{host=\"host_a\"}",
           "values": "0+0x30"
         },
         {
-          "series": "ix_build_info{host=\"draco\",version=\"v2\",policy_hash=\"same\"}",
+          "series": "ix_build_info{host=\"host_a\",version=\"v2\",policy_hash=\"same\"}",
           "values": "1+0x30"
         }
       ],
@@ -765,7 +765,7 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_builds_total{host=\"draco\",class=\"point\",outcome=\"ok\"}",
+          "series": "ix_build_builds_total{host=\"host_a\",class=\"point\",outcome=\"ok\"}",
           "values": "0+2x30"
         }
       ],
@@ -775,7 +775,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ix_build:memory_measurement_ratio{host=\"draco\"}",
+              "labels": "ix_build:memory_measurement_ratio{host=\"host_a\"}",
               "value": 0
             }
           ]
@@ -785,7 +785,7 @@
           "eval_time": "20m",
           "exp_samples": [
             {
-              "labels": "ALERTS{alertname=\"IxBuildMemoryMeasurementLow\",alertstate=\"firing\",severity=\"warning\",host=\"draco\"}",
+              "labels": "ALERTS{alertname=\"IxBuildMemoryMeasurementLow\",alertstate=\"firing\",severity=\"warning\",host=\"host_a\"}",
               "value": 1
             }
           ]
@@ -797,43 +797,43 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_kache_hits_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_hits_total{host=\"host_b\",store=\"local\"}",
           "values": "0+1x120"
         },
         {
-          "series": "ix_kache_misses_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_misses_total{host=\"host_b\",store=\"local\"}",
           "values": "0+9x120"
         },
         {
-          "series": "ix_kache_store_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_bytes{host=\"host_b\",store=\"local\"}",
           "values": "95+0x120"
         },
         {
-          "series": "ix_kache_store_limit_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_limit_bytes{host=\"host_b\",store=\"local\"}",
           "values": "100+0x120"
         },
         {
-          "series": "ix_kache_gc_evicted_bytes_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_gc_evicted_bytes_total{host=\"host_b\",store=\"local\"}",
           "values": "0+3x120"
         },
         {
-          "series": "ix_kache_permit_wait_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_permit_wait_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+30x120"
         },
         {
-          "series": "ix_kache_miss_compile_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_miss_compile_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+90x120"
         },
         {
-          "series": "ix_kache_hit_elapsed_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_hit_elapsed_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+10x120"
         },
         {
-          "series": "ix_kache_up{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_up{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_daemon_expected{host=\"luna\"}",
+          "series": "ix_kache_daemon_expected{host=\"host_b\"}",
           "values": "1+0x120"
         }
       ],
@@ -849,7 +849,7 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "luna",
+                "host": "host_b",
                 "store": "local",
                 "severity": "warning"
               },
@@ -870,7 +870,7 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "luna",
+                "host": "host_b",
                 "store": "local",
                 "severity": "warning"
               },
@@ -891,7 +891,7 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "luna",
+                "host": "host_b",
                 "store": "local",
                 "severity": "warning"
               },
@@ -912,7 +912,7 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "luna",
+                "host": "host_b",
                 "severity": "warning"
               },
               "exp_annotations": {
@@ -932,7 +932,7 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "luna",
+                "host": "host_b",
                 "store": "local",
                 "severity": "warning"
               },
@@ -949,7 +949,7 @@
           "eval_time": "90m",
           "exp_samples": [
             {
-              "labels": "{__name__=\"ix_kache:hit_ratio\",host=\"luna\",store=\"local\"}",
+              "labels": "{__name__=\"ix_kache:hit_ratio\",host=\"host_b\",store=\"local\"}",
               "value": 0.1
             }
           ]
@@ -959,7 +959,7 @@
           "eval_time": "90m",
           "exp_samples": [
             {
-              "labels": "{__name__=\"ix_kache:permit_wait_share\",host=\"luna\",store=\"local\"}",
+              "labels": "{__name__=\"ix_kache:permit_wait_share\",host=\"host_b\",store=\"local\"}",
               "value": 0.3
             }
           ]
@@ -969,7 +969,7 @@
           "eval_time": "90m",
           "exp_samples": [
             {
-              "labels": "{__name__=\"ix_kache:store_fill_ratio\",host=\"luna\",store=\"local\"}",
+              "labels": "{__name__=\"ix_kache:store_fill_ratio\",host=\"host_b\",store=\"local\"}",
               "value": 0.95
             }
           ]
@@ -979,7 +979,7 @@
           "eval_time": "90m",
           "exp_samples": [
             {
-              "labels": "{__name__=\"ix_kache:evicted_bytes_1h\",host=\"luna\",store=\"local\"}",
+              "labels": "{__name__=\"ix_kache:evicted_bytes_1h\",host=\"host_b\",store=\"local\"}",
               "value": 180
             }
           ]
@@ -989,7 +989,7 @@
           "eval_time": "90m",
           "exp_samples": [
             {
-              "labels": "{__name__=\"ix_kache_up\",host=\"luna\",store=\"local\"}",
+              "labels": "{__name__=\"ix_kache_up\",host=\"host_b\",store=\"local\"}",
               "value": 0
             }
           ]
@@ -1001,43 +1001,43 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_kache_hits_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_hits_total{host=\"host_b\",store=\"local\"}",
           "values": "10+0x120"
         },
         {
-          "series": "ix_kache_misses_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_misses_total{host=\"host_b\",store=\"local\"}",
           "values": "90+0x120"
         },
         {
-          "series": "ix_kache_store_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_bytes{host=\"host_b\",store=\"local\"}",
           "values": "90+0x120"
         },
         {
-          "series": "ix_kache_store_limit_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_limit_bytes{host=\"host_b\",store=\"local\"}",
           "values": "100+0x120"
         },
         {
-          "series": "ix_kache_gc_evicted_bytes_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_gc_evicted_bytes_total{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_permit_wait_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_permit_wait_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_miss_compile_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_miss_compile_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_hit_elapsed_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_hit_elapsed_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_up{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_up{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_daemon_expected{host=\"luna\"}",
+          "series": "ix_kache_daemon_expected{host=\"host_b\"}",
           "values": "0+0x120"
         }
       ],
@@ -1074,39 +1074,39 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_kache_hits_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_hits_total{host=\"host_b\",store=\"local\"}",
           "values": "0+8x120"
         },
         {
-          "series": "ix_kache_misses_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_misses_total{host=\"host_b\",store=\"local\"}",
           "values": "0+2x120"
         },
         {
-          "series": "ix_kache_store_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_bytes{host=\"host_b\",store=\"local\"}",
           "values": "90+0x120"
         },
         {
-          "series": "ix_kache_store_limit_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_limit_bytes{host=\"host_b\",store=\"local\"}",
           "values": "100+0x120"
         },
         {
-          "series": "ix_kache_gc_evicted_bytes_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_gc_evicted_bytes_total{host=\"host_b\",store=\"local\"}",
           "values": "0+0x120"
         },
         {
-          "series": "ix_kache_permit_wait_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_permit_wait_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+1x120"
         },
         {
-          "series": "ix_kache_miss_compile_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_miss_compile_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+9x120"
         },
         {
-          "series": "ix_kache_hit_elapsed_seconds_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_hit_elapsed_seconds_total{host=\"host_b\",store=\"local\"}",
           "values": "0+1x120"
         },
         {
-          "series": "ix_kache_up{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_up{host=\"host_b\",store=\"local\"}",
           "values": "1+0x120"
         }
       ],
@@ -1143,11 +1143,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_kache_gc_evicted_bytes_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_gc_evicted_bytes_total{host=\"host_b\",store=\"local\"}",
           "values": "0+0x9 60+0x9 120+0x50"
         },
         {
-          "series": "ix_kache_store_limit_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_limit_bytes{host=\"host_b\",store=\"local\"}",
           "values": "100+0x70"
         }
       ],
@@ -1163,7 +1163,7 @@
           "exp_alerts": [
             {
               "exp_labels": {
-                "host": "luna",
+                "host": "host_b",
                 "store": "local",
                 "severity": "warning"
               },
@@ -1180,11 +1180,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_kache_gc_evicted_bytes_total{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_gc_evicted_bytes_total{host=\"host_b\",store=\"local\"}",
           "values": "1000+0x19 0+0x9 10+0x40"
         },
         {
-          "series": "ix_kache_store_limit_bytes{host=\"luna\",store=\"local\"}",
+          "series": "ix_kache_store_limit_bytes{host=\"host_b\",store=\"local\"}",
           "values": "5+0x70"
         }
       ],
@@ -1201,11 +1201,11 @@
       "interval": "1m",
       "input_series": [
         {
-          "series": "ix_build_info{host=\"draco\",version=\"0.2.0\",commit=\"1111111111111111111111111111111111111111\",dirty=\"false\"}",
+          "series": "ix_build_info{host=\"host_a\",version=\"0.2.0\",commit=\"1111111111111111111111111111111111111111\",dirty=\"false\"}",
           "values": "1+0x30"
         },
         {
-          "series": "ix_build_info{host=\"luna\",version=\"0.2.0\",commit=\"1111111111111111111111111111111111111111\",dirty=\"false\"}",
+          "series": "ix_build_info{host=\"host_b\",version=\"0.2.0\",commit=\"1111111111111111111111111111111111111111\",dirty=\"false\"}",
           "values": "1+0x30"
         }
       ],
