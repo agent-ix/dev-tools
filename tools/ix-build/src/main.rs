@@ -329,7 +329,7 @@ fn execute(cli: Cli) -> Result<i32> {
             .state
             .clone()
             .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
-            .map(Ok)
+            .map(|state| writable::state_path(Some(&state)))
             .unwrap_or_else(writable::shared_path)?;
         let config = cli
             .config
@@ -367,7 +367,7 @@ fn execute(cli: Cli) -> Result<i32> {
             .state
             .clone()
             .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
-            .map(Ok)
+            .map(|state| writable::state_path(Some(&state)))
             .unwrap_or_else(writable::shared_path)?;
         let config = cli
             .config
@@ -570,7 +570,9 @@ fn resolve_paths(
 ) -> Result<(PathBuf, PathBuf)> {
     let state = state_flag
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env));
+        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env))
+        .map(|state| writable::state_path(Some(&state)))
+        .transpose()?;
     let config = config_flag
         .map(PathBuf::from)
         .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
@@ -593,7 +595,9 @@ fn resolve_paths_with_shared(
 ) -> Result<(PathBuf, PathBuf)> {
     let state = state_flag
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env));
+        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env))
+        .map(|state| writable::state_path(Some(&state)))
+        .transpose()?;
     let config = config_flag
         .map(PathBuf::from)
         .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
@@ -601,7 +605,7 @@ fn resolve_paths_with_shared(
         return Ok((state.clone(), config.clone()));
     }
     let home = env("HOME");
-    let root = writable::host_root(home.as_deref());
+    let root = writable::validated_host_root(home.as_deref())?;
     let state = match state {
         Some(state) => state,
         None => writable::shared_state(&root.join("state"), shared)?,

@@ -77,7 +77,13 @@ pub(crate) fn validated_host_root(home: Option<&Path>) -> Result<PathBuf> {
     if !root.try_exists()? {
         return Ok(std::path::absolute(root.join("ix-build"))?);
     }
-    shared_path_at(&root.join("ix-build"), &root.join("locked-build"))
+    namespace_path_at(
+        &root.join("ix-build"),
+        &root.join("locked-build"),
+        // Host configuration may be readable by others or mounted read-only;
+        // it must remain owned and cannot be writable by group/other users.
+        &[0o500, 0o550, 0o555, 0o700, 0o750, 0o755],
+    )
 }
 
 // Until install-tools publishes the new alias, use the existing namespace.
@@ -128,13 +134,40 @@ pub(crate) fn shared_root() -> Result<PathBuf> {
 
 /// Resolve only the two owned migration namespaces; never create state for a read.
 pub(crate) fn shared_path() -> Result<PathBuf> {
-    shared_path_at(
+    state_path(None)
+}
+
+/// Canonicalize recognized namespace overrides through the same validation as defaults.
+/// Other explicit paths retain the store's strict symlink checks.
+pub(crate) fn state_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    state_path_at(
+        explicit,
         &Path::new("/tmp").join(format!("ix-build-{}", nix::unistd::geteuid())),
         &legacy_shared_path(),
     )
 }
 
+fn state_path_at(explicit: Option<&Path>, new: &Path, legacy: &Path) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        let named_namespace =
+            path.file_name() == new.file_name() || path.file_name() == legacy.file_name();
+        let same_parent = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(new.parent().and_then(|parent| parent.canonicalize().ok()))
+            .is_some_and(|(actual, expected)| actual == expected);
+        if !named_namespace || !same_parent {
+            return Ok(path.to_owned());
+        }
+    }
+    shared_path_at(new, legacy)
+}
+
 pub(crate) fn shared_path_at(new: &Path, legacy: &Path) -> Result<PathBuf> {
+    namespace_path_at(new, legacy, &[0o700])
+}
+
+fn namespace_path_at(new: &Path, legacy: &Path, allowed_modes: &[u32]) -> Result<PathBuf> {
     let invalid = || {
         Error::new(
             ErrorCode::State,
@@ -154,7 +187,9 @@ pub(crate) fn shared_path_at(new: &Path, legacy: &Path) -> Result<PathBuf> {
         }
         if metadata.is_symlink() {
             aliases.push(path);
-        } else if metadata.is_dir() && metadata.permissions().mode() & 0o777 == 0o700 {
+        } else if metadata.is_dir()
+            && allowed_modes.contains(&(metadata.permissions().mode() & 0o777))
+        {
             let canonical = path.canonicalize()?;
             if directory.as_ref().is_some_and(|prior| prior != &canonical) {
                 return Err(Error::new(
@@ -386,6 +421,44 @@ mod tests {
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-436.
+    #[test]
+    fn explicit_namespace_names_resolve_both_directions_and_reject_escapes() -> Result<()> {
+        for reverse in [false, true] {
+            let root = tempfile::tempdir()?;
+            let new = root.path().join("ix-build");
+            let legacy = root.path().join("locked-build");
+            let (real, alias) = if reverse {
+                (&new, &legacy)
+            } else {
+                (&legacy, &new)
+            };
+            let expected = private_directory(real)?;
+            std::os::unix::fs::symlink(real, alias)?;
+            for explicit in [&new, &legacy] {
+                assert_eq!(state_path_at(Some(explicit), &new, &legacy)?, expected);
+            }
+            let parent_alias = root.path().join("parent-alias");
+            std::os::unix::fs::symlink(root.path(), &parent_alias)?;
+            assert_eq!(
+                state_path_at(Some(&parent_alias.join("locked-build")), &new, &legacy)?,
+                expected
+            );
+            let foreign = root.path().join("custom-alias");
+            std::os::unix::fs::symlink(real, &foreign)?;
+            assert_eq!(state_path_at(Some(&foreign), &new, &legacy)?, foreign);
+            assert!(
+                crate::store::Store::open_existing(&foreign, &real.join("policy.json")).is_err()
+            );
+            fs::remove_file(alias)?;
+            let outside = private_directory(&root.path().join("outside"))?;
+            std::os::unix::fs::symlink(outside, alias)?;
+            assert!(state_path_at(Some(alias), &new, &legacy).is_err());
+            assert!(state_path_at(Some(real), &new, &legacy).is_err());
+        }
+        Ok(())
+    }
+
     /// Trace: FR-011-AC-7. Provenance: SWM-431.
     #[test]
     fn private_directory_returns_canonical_tmp_path() -> Result<()> {
@@ -411,6 +484,16 @@ mod tests {
         let resolved = validated_host_root(Some(home.path()))?;
         assert_eq!(resolved, legacy);
         assert_eq!(private_directory(&resolved)?, legacy);
+        for mode in [0o500, 0o550, 0o555, 0o700, 0o750, 0o755] {
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(mode))?;
+            assert_eq!(validated_host_root(Some(home.path()))?, legacy);
+            assert_eq!(shared_path_at(&new, &legacy).is_ok(), mode == 0o700);
+        }
+        for mode in [0o777, 0o770, 0o707] {
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(mode))?;
+            assert!(validated_host_root(Some(home.path())).is_err());
+        }
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o700))?;
         fs::remove_file(&new)?;
         let outside = private_directory(&home.path().join("outside"))?;
         std::os::unix::fs::symlink(outside, new)?;
