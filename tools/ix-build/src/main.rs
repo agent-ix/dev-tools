@@ -4,6 +4,7 @@
 
 mod build_disk;
 mod build_info;
+mod cargo_profile;
 mod config;
 mod diagnostics;
 mod error;
@@ -80,6 +81,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Report build-input facts and profile drift (0 aligned, 1 drift).
+    DoctorBuild {
+        /// Cargo --config assignment or file, in the same order as the build.
+        #[arg(long = "cargo-config")]
+        cargo_config: Vec<String>,
+    },
     #[command(hide = true)]
     ScopeCommand {
         #[arg(long)]
@@ -230,6 +237,12 @@ enum PolicyAction {
 }
 
 fn execute(cli: Cli) -> Result<i32> {
+    if let Action::DoctorBuild { cargo_config } = &cli.command {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| error::Error::new(error::ErrorCode::Configuration, "HOME is not set"))?;
+        return cargo_profile::doctor(&home, &std::env::current_dir()?, cargo_config);
+    }
     if let Action::WorktreeRun {
         repository,
         slot,
@@ -403,6 +416,7 @@ fn execute(cli: Cli) -> Result<i32> {
     ensure_policy(&config)?;
     let store = runtime::open(&state, &config)?;
     match cli.command {
+        Action::DoctorBuild { .. } => Ok(0),
         Action::ErrorCodes { .. } => Ok(0),
         Action::Parking => Ok(0),
         Action::ScopeCommand { .. } => Ok(0),
@@ -928,6 +942,13 @@ fn main() {
         .skip(1)
         .take_while(|arg| arg != "--")
         .any(|arg| arg == "--dry-run" || arg.as_encoded_bytes().starts_with(b"--dry-run="));
+    // Parsing errors must also stay read-only. Do not resolve admission paths
+    // merely to report a malformed diagnostic invocation.
+    let requested_read_only = requested_dry_run
+        || std::env::args_os()
+            .skip(1)
+            .take_while(|arg| arg != "--")
+            .any(|arg| arg == "doctor-build");
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) if error.use_stderr() => {
@@ -935,7 +956,7 @@ fn main() {
                 error::ErrorCode::Request,
                 format!("invalid command line: {:?}", error.kind()),
             );
-            if requested_dry_run {
+            if requested_read_only {
                 eprintln!("{failure}");
             } else {
                 emit_error(&failure, None);
@@ -948,12 +969,15 @@ fn main() {
         }
     };
     let state = cli.state.clone();
-    let read_only = matches!(&cli.command, Action::Recover { dry_run: true, .. });
+    let read_only = matches!(
+        &cli.command,
+        Action::Recover { dry_run: true, .. } | Action::DoctorBuild { .. }
+    );
     let code = match execute(cli) {
         Ok(code) => code,
         Err(error) => {
             if read_only {
-                if let Some(message) = diagnostics::unscoped(&error, "dry-run".into())
+                if let Some(message) = diagnostics::unscoped(&error, "read-only".into())
                     .diagnostic
                     .message
                 {
@@ -975,21 +999,69 @@ fn emit_error(error: &error::Error, explicit_state: Option<&std::path::Path>) {
         runtime::now_ms().unwrap_or(0)
     );
     let failure = diagnostics::unscoped(error, id);
-    let path = explicit_state.map(PathBuf::from).or_else(|| {
-        resolve_paths(None, None, |name| std::env::var_os(name).map(PathBuf::from))
-            .ok()
-            .map(|paths| paths.0)
-    });
-    if let Some(path) = path {
-        let _ = failure.emit(&path);
-    } else if let Some(message) = failure.diagnostic.message {
-        eprintln!("{message}");
-    }
+    let path = error_state_path(
+        explicit_state,
+        |name| std::env::var_os(name).map(PathBuf::from),
+        writable::shared_path,
+    );
+    let _ = failure.emit(&path);
+}
+
+// Error reporting must never run path initialization or policy migration.
+// In particular, a caller's HOME does not select a durable policy here.
+fn error_state_path(
+    explicit_state: Option<&std::path::Path>,
+    mut env: impl FnMut(&str) -> Option<PathBuf>,
+    shared: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    explicit_state
+        .map(PathBuf::from)
+        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env))
+        .unwrap_or_else(shared)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Provenance: SWM-452. Every path, including the shared-root stand-in, is isolated.
+    #[test]
+    fn error_path_selection_never_migrates_a_shared_policy_into_caller_home() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("caller-home");
+        let shared = root.path().join("shared");
+        std::fs::create_dir_all(&shared)?;
+        let original = shared.join("original-policy.json");
+        let policy = shared.join("policy.json");
+        std::fs::write(&original, b"original policy bytes")?;
+        std::os::unix::fs::symlink(&original, &policy)?;
+        let selected = error_state_path(
+            None,
+            |key| (key == "HOME").then(|| home.clone()),
+            || shared.clone(),
+        );
+        assert_eq!(selected, shared);
+        assert_eq!(std::fs::read_link(&policy)?, original);
+        assert_eq!(std::fs::read(&policy)?, b"original policy bytes");
+        assert!(!home.exists());
+        let explicit = root.path().join("explicit-state");
+        assert_eq!(
+            error_state_path(Some(&explicit), |_| None, || shared.clone()),
+            explicit
+        );
+        let configured = root.path().join("configured-state");
+        assert_eq!(
+            error_state_path(
+                None,
+                |key| (key == "IX_BUILD_STATE").then(|| configured.clone()),
+                || shared.clone()
+            ),
+            configured
+        );
+        assert!(!explicit.exists());
+        assert!(!configured.exists());
+        Ok(())
+    }
 
     /// Provenance: SWM-429. Trace: FR-011-AC-7
     #[test]

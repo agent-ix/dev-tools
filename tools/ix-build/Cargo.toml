@@ -19,9 +19,9 @@ sha2 = "0.10"
 signal-hook = "0.3"
 sysinfo = "0.37"
 thiserror = "2"
-
-[dev-dependencies]
+toml_edit = "0.23"
 tempfile = "3"
+
 
 [lints.rust]
 unsafe_code = "forbid"

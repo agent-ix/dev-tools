@@ -57,6 +57,54 @@ Prometheus metric families keep the `ix_build_*` prefix. Installation retires
 the previous monitoring units and renames their collector file, preventing
 duplicate producers. Shell startup files select the new Cargo shim.
 
+## Cargo profile and build diagnostics
+
+`install-tools` maintains `[profile.dev] split-debuginfo = "unpacked"` on Linux.
+Other platforms keep their existing Cargo profile. Override the declaration in
+`~/.ix/ix-build/cargo-profile.json`:
+
+```json
+{"linux":{"dev":{"split-debuginfo":"packed"}}}
+```
+
+Accepted values are `off`, `packed`, `unpacked`, or `null` to disable maintenance.
+`policy show` includes the declaration and its default/configured provenance.
+
+Installation changes only the managed key in `~/.cargo/config.toml`, preserving
+comments, other profile settings, and target/cache paths. Cargo's legacy
+`~/.cargo/config` takes precedence when present and receives the update instead.
+A changed existing file is backed up as `~/.cargo/config.ix-build.bak`.
+Writes use a temporary sibling and atomic rename. Equal values leave the file
+and backup untouched. Symlinked configs require an explicit user edit.
+
+`CARGO_PROFILE_DEV_SPLIT_DEBUGINFO` skips installation of the managed key.
+During builds, Cargo environment variables, repository `.cargo` configuration,
+and Cargo `--config` retain their normal precedence. Repository toolchain pins
+remain in effect. Profile settings in Cargo configuration override manifest
+profiles, as described in the [Cargo reference](https://doc.rust-lang.org/cargo/reference/config.html#profile).
+
+Run diagnostics from the build's working directory with the same environment:
+
+```sh
+ix-build doctor-build
+ix-build doctor-build --cargo-config 'profile.dev.split-debuginfo="off"'
+```
+
+Repeat `--cargo-config` for each Cargo `--config` assignment or file in build order.
+The JSON report includes the declared profile, effective dev overrides, and their sources.
+It reports rustc version, host triple, active toolchain, and repository pin.
+Version probes cover the linker driver, glibc, GCC, and binutils.
+The maintained setting includes Cargo's platform default when absent.
+Unavailable version probes have `available: false`; other profile fields list
+explicit overrides. Rust flags are reported; effective linker flags take precedence over Cargo target
+linker selection. Unsupported config includes and cfg-selected linkers or rustflags
+produce a configuration error before reporting effective values.
+
+Exit status is 0 when the effective managed profile matches the declaration,
+1 for profile drift, and 2 for configuration or I/O errors. Disabled maintenance
+and other platforms have no declared profile to drift from. Diagnostics are
+read-only; native versions and toolchain comparisons are facts for comparison.
+
 ## Install all host admission tools
 
 From the repository root, install ix-build, the Cargo shim, and a measured

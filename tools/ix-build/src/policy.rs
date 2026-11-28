@@ -26,6 +26,7 @@ pub(crate) struct PolicyReport {
     #[serde(flatten)]
     effective: Config,
     provenance: BTreeMap<String, Provenance>,
+    cargo_profile: crate::cargo_profile::PolicyReport,
 }
 
 /// Report effective settings and the policy keys supplying their values.
@@ -80,6 +81,11 @@ pub(crate) fn show(path: &Path) -> Result<PolicyReport> {
     Ok(PolicyReport {
         effective,
         provenance,
+        cargo_profile: crate::cargo_profile::policy(
+            &std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .ok_or_else(|| Error::new(ErrorCode::Configuration, "HOME is not set"))?,
+        )?,
     })
 }
 

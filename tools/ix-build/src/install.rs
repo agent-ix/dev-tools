@@ -271,6 +271,13 @@ fn install_tools_owned(
         crate::writable::publish_file(&policy_path, &serde_json::to_vec_pretty(&policy)?, false)?;
     }
     Config::read(&policy_path)?;
+    crate::cargo_profile::install(
+        home,
+        std::env::consts::OS,
+        std::env::var("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO")
+            .ok()
+            .as_deref(),
+    )?;
     // Old workers still open the shared path; point it at the durable file.
     let shared_policy = shared.join("policy.json");
     if std::fs::read_link(&shared_policy).ok().as_deref() != Some(policy_path.as_path()) {
