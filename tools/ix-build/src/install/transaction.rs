@@ -323,6 +323,9 @@ impl Transaction<Idle> {
         let backup = inner.shared.join("install-backup");
         std::fs::create_dir_all(&backup)?;
         let mut paths = vec![
+            inner.home.join(".cargo/config"),
+            inner.home.join(".cargo/config.toml"),
+            inner.home.join(".cargo/config.ix-build.bak"),
             target.to_owned(),
             inner.home.join(".local/bin/locked-build"),
             inner.home.join(".config/locked-build/policy.json"),
