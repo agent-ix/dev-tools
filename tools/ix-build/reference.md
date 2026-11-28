@@ -221,8 +221,8 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `cargo_build_jobs` | Optional maximum Cargo jobs at one active leased unit. At spawn, divide by the total active leased units and clamp to at least one. |
 | `rust_test_threads` | Optional `RUST_TEST_THREADS` value set for each leased command. |
 | `cargo_incremental` | Optional incremental compilation setting; true sets `CARGO_INCREMENTAL=1`, false sets it to `0`. |
-| `target_root` | Optional root for owner-specific `CARGO_TARGET_DIR` directories, used only when the caller has not set `CARGO_TARGET_DIR`. Relative paths resolve from the policy file. |
-| `max_bytes` | Optional size limit for generated per-owner targets; caller-supplied `CARGO_TARGET_DIR` paths are never trimmed by lease cleanup. |
+| `target_root` | Root for generated owner/worktree targets; relative paths resolve from the policy file. |
+| `max_bytes` | Size limit for generated targets; caller-supplied targets are excluded. |
 | `priority_classes` | Mapping of `must-fix`, `point`, `block`, `periodic`, `arch-test`, and `kani` to numeric priorities. The largest value sets the accepted priority limit. |
 | `real_cargo` | Optional Cargo executable path used when this binary is invoked with `argv[0]` basename `cargo`. Relative paths resolve from the policy file. |
 
@@ -235,9 +235,14 @@ leased units include the command being started. The formula is
 `max(1, floor(configured_cargo_build_jobs / active_leased_units))`; for example,
 a policy value of 8 with 3 active units sets `CARGO_BUILD_JOBS=2`.
 When the caller has not set `CARGO_TARGET_DIR` and target lifecycle is enabled,
-each owner receives one generated directory under `target_root`. After the
-owner's final active lease, cleanup removes that directory when its measured
-size exceeds `max_bytes`. A caller-supplied `CARGO_TARGET_DIR` takes precedence
+each owner/worktree pair receives one generated directory under `target_root`.
+Its name is `<owner-key>-<worktree-hash>`, using the first 16 hexadecimal digits
+of SHA-256 over the canonical Git toplevel path, or canonical cwd outside Git.
+Subdirectories and symlink aliases of a worktree reuse its target for warm builds.
+Separate worktrees use separate targets even with the same owner.
+After a target's final active lease, cleanup removes it when its size exceeds `max_bytes`.
+Legacy owner-only directories remain eligible for cleanup after the owner's final active lease.
+A caller-supplied `CARGO_TARGET_DIR` takes precedence
 and is never trimmed by per-lease cleanup; worktree hygiene owns cleanup of a
 worktree's `target/`. Symlink entries are skipped and never followed. Reaching
 the bounded walk's entry limit marks a generated target oversized and removes
