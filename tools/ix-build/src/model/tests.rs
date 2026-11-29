@@ -712,3 +712,142 @@ fn terminal_status_and_transition_telemetry_preserve_exit_and_signal() -> Result
     assert!(!encoded.contains("/usr/bin/true"));
     Ok(())
 }
+
+/// Provenance: SWM-494. Trace: FR-005-AC-4
+#[test]
+fn owner_share_admits_waiting_owner_before_flood_and_stays_work_conserving() -> Result<()> {
+    let config = policy();
+    let mut flood = request(1, 0, 1, 0);
+    flood.owner = "flood".into();
+    flood.phase = Phase::Running;
+    let mut queued = request(2, 0, 1, 0);
+    queued.owner = "flood".into();
+    let mut other = request(3, 0, 1, 0);
+    other.owner = "other".into();
+    let mut state = state(vec![flood, queued, other]);
+    assert_eq!(state.next(&config, 500).map(|r| r.sequence), Some(3));
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        Some("owner_share")
+    );
+    assert_eq!(
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 500)?,
+        None
+    );
+    assert!(
+        state
+            .block_observations(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?
+            .iter()
+            .any(|r| r.reason == "owner_share")
+    );
+    state.requests.remove(2);
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        None
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-494. Trace: FR-005-AC-4
+#[test]
+fn owner_share_allows_first_large_request_and_respects_configured_share() {
+    let mut config = policy();
+    config.capacity_units = 4;
+    config.owner_running_share = Some(1);
+    let mut one = request(1, 0, 2, 0);
+    one.owner = "one".into();
+    let mut two = request(2, 0, 1, 0);
+    two.owner = "two".into();
+    let mut state = state(vec![one, two]);
+    assert_eq!(state.next(&config, 500).map(|r| r.sequence), Some(1));
+    state.requests[0].phase = Phase::Running;
+    let mut more = request(3, 0, 1, 0);
+    more.owner = "one".into();
+    state.requests.push(more);
+    assert_eq!(state.next(&config, 500).map(|r| r.sequence), Some(2));
+}
+
+/// Provenance: SWM-494. Trace: FR-005-AC-4
+#[test]
+fn owner_share_reserves_capacity_for_large_waiter() -> Result<()> {
+    let config = policy();
+    let mut first = request(1, 0, 1, 0);
+    first.owner = "busy".into();
+    first.phase = Phase::Running;
+    first.started_at_ms = Some(1);
+    first.started_clock_ms = Some(1);
+    let mut more = request(2, 0, 1, 0);
+    more.owner = "busy".into();
+    let mut waiting = request(3, 0, 2, 0);
+    waiting.owner = "waiting".into();
+    let mut state = state(vec![first, more, waiting]);
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        Some("owner_share")
+    );
+    assert_eq!(
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 500)?,
+        Some("capacity_occupied")
+    );
+    state.requests[0].phase = Phase::Succeeded;
+    assert_eq!(
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 500)?,
+        None
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-494. Trace: FR-005-AC-4
+#[test]
+fn owner_turn_uses_grant_time_instead_of_enqueue_order() {
+    let config = policy();
+    let mut old_a = request(1, 0, 1, 0);
+    old_a.owner = "a".into();
+    old_a.phase = Phase::Succeeded;
+    old_a.started_clock_ms = Some(200);
+    old_a.started_at_ms = Some(200);
+    let mut old_b = request(100, 0, 1, 0);
+    old_b.owner = "b".into();
+    old_b.phase = Phase::Succeeded;
+    old_b.started_clock_ms = Some(100);
+    old_b.started_at_ms = Some(100);
+    let mut a = request(2, 0, 1, 0);
+    a.owner = "a".into();
+    let mut b = request(101, 0, 1, 0);
+    b.owner = "b".into();
+    let state = state(vec![old_a, old_b, a, b]);
+    assert_eq!(
+        state.next(&config, 500).map(|r| r.id.0.as_str()),
+        Some("r101")
+    );
+}
+
+/// Provenance: SWM-494. Trace: FR-005-AC-4
+#[test]
+fn owner_turn_uses_ledger_order_across_reboot_and_wall_clock_step() -> Result<()> {
+    let config = policy();
+    let mut old = request(1, 0, 1, 0);
+    old.owner = "a".into();
+    old.phase = Phase::Running;
+    old.started_at_ms = Some(900_000);
+    old.started_clock_ms = Some(800_000);
+    let mut recent = request(2, 0, 1, 0);
+    recent.owner = "b".into();
+    recent.phase = Phase::Running;
+    recent.started_at_ms = Some(100);
+    recent.started_clock_ms = Some(10);
+    let mut a = request(3, 0, 1, 0);
+    a.owner = "a".into();
+    let mut b = request(4, 0, 1, 0);
+    b.owner = "b".into();
+    let mut state = state(vec![old, recent, a, b]);
+    state.event(&RequestId("r1".into()), &config, 900_000, 800_000)?;
+    state.event(&RequestId("r2".into()), &config, 100, 10)?;
+    state.requests[0].phase = Phase::Succeeded;
+    state.requests[1].phase = Phase::Succeeded;
+    assert_eq!(
+        state.next(&config, 500).map(|r| r.id.0.as_str()),
+        Some("r3")
+    );
+    Ok(())
+}

@@ -14,6 +14,8 @@ pub enum ErrorCode {
     Io,
     /// The command's target or temporary directory could not be prepared.
     TargetUnavailable,
+    /// Cargo cache is not writable in this execution context.
+    CargoHomeUnavailable,
     /// A configuration field is invalid.
     Configuration,
     /// Persisted data is malformed or unsupported.

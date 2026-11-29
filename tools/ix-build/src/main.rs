@@ -6,6 +6,7 @@ mod build_disk;
 mod build_info;
 mod build_slice;
 mod cache_publish;
+mod cargo_home;
 mod config;
 mod diagnostics;
 mod error;
@@ -335,7 +336,7 @@ fn execute(cli: Cli) -> Result<i32> {
         .map(|()| 0);
     }
     if let Action::CheckInstall { manifest } = &cli.command {
-        return install::check_install(manifest.as_deref());
+        return install::check_install(manifest.as_deref(), cli.state.as_deref());
     }
     if let Action::Sample { output } = &cli.command {
         let config = cli.config.as_deref().ok_or_else(|| {
@@ -471,6 +472,7 @@ fn execute(cli: Cli) -> Result<i32> {
             memory,
             command,
         } => {
+            crate::cargo_home::check_command(&command)?;
             let owner = owner.unwrap_or_else(default_owner);
             let ticket = ticket.unwrap_or_else(default_ticket);
             let class_name = class.as_deref().unwrap_or("periodic");
@@ -923,6 +925,7 @@ fn cargo_shim_command(invocation: CargoShimInvocation<'_>) -> Result<Command> {
 }
 
 fn cargo_shim(arguments: &[OsString]) -> Result<i32> {
+    crate::cargo_home::check_command(&["cargo".to_owned()])?;
     if inside_admitted_run(|name| std::env::var(name).ok()) {
         // No state resolution, creation, probing or policy initialization here.
         // The outer runner already owns admission and target configuration.

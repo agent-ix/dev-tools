@@ -82,6 +82,9 @@ includes `schema_version`, `store_id`, `host`, `observed_at_ms`, `state_path`,
 `events`, `sample`, `metrics`, `next_event_sequence` and `pruned_events`.
 `requests` includes retained terminal work as well as queued and running work.
 `queued_by_owner` counts only queued requests; it excludes running work.
+`running_by_owner` includes admitted leases, and `oldest_queued_seconds_by_owner` reports each owner's longest wait.
+Request `blocked_reasons` includes `owner_share` alongside memory, load, and capacity blockers.
+Owner gauges `ix_build_owner_running` and `ix_build_owner_queued` emit both values for every active owner.
 
 These fields select and explain individual requests:
 
@@ -233,14 +236,21 @@ APFS Data firmlinks beneath the sealed root mount. The selected base holds
 `targets/` and is also `disk_path`, so admission measures the build filesystem.
 Existing policies are not regenerated during installation.
 
-`TMPDIR` is set to the effective target's `.tmp` directory, overriding an
-inherited root-disk temp path. Caller targets remain authoritative and relative
-targets resolve against the recorded command cwd. `.tmp` symlinks are refused.
+Jobs use a short per-owner `TMPDIR` under `disk_path`, outside Git worktrees.
+Paths use `/tmp` when the build disk path is inside Git or too long for sockets.
+The default path is under 70 bytes. Policy `tmpdir` overrides it; relative paths resolve from command cwd.
+Temporary directories must be private and cannot be symlinks. Caller targets remain authoritative.
+Use `ix-build run --class point -- env TMPDIR=/tmp cargo test -j 4 -- --test-threads=4` for a per-command override.
 
 `make install-tools ROLLOUT_OWNER=<owner>` builds and copies the ix-build executable only when it
 changes, generates a measured policy on first install, installs the `cargo`
 shim, and writes `~/.local/share/dev-tools/installed.json`. It places the shim
 directory before `~/.local/bin` in `.profile`, `.bashrc`, and `.zshrc`.
+`check-install` reads the live store header with its own reader and fails when the store requires a newer reader.
+It lists differing running executable images by PID, version, and hash.
+On macOS, pre-install processes have unverifiable images and explicitly unavailable versions.
+State selection honors `--state` and the current and legacy environment overrides.
+
 `ix-build check-install` compares the checked-in
 [`tool-versions.json`](tool-versions.json) pins with each executable. Entries
 with `version` run `--version` and require the reported SemVer to meet the
@@ -264,6 +274,8 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `capacity_units` | Currently enabled units; zero pauses admission. |
 | `maximum_units` | Largest feasible request; temporary shrink preserves queue age. |
 | `max_queued_per_owner` | Positive queue cap override; absent/null uses ceil(maximum_units/4), minimum one. Running and terminal records are excluded. |
+| `owner_running_share` | Positive concurrent-unit share while another owner waits; absent/null uses ceil(capacity_units/active_owners). |
+| `tmpdir` | Temporary directory override; relative paths resolve from command cwd. Absent/null uses a short per-owner directory outside Git. |
 | `max_request_memory` | Positive explicit request ceiling in bytes; absent/null uses half `memory_budget_bytes`. `run --memory 16GiB` sets both reservation and hard cap without changing jobs or class defaults. Requires lease accounting and respects total budget and absolute class caps. |
 | `memory_per_unit_bytes` | RAM budget charged per requested unit in `live_available` mode; optional in `lease_accounted` mode. |
 | `memory_reserve_bytes` | RAM retained outside build leases in `live_available` mode; optional in `lease_accounted` mode. |

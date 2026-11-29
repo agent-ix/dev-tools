@@ -275,7 +275,11 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
                 }
                 .into(),
                 "unavailable".into(),
-                "required memory cap backend",
+                request
+                    .lease_record
+                    .as_ref()
+                    .and_then(|r| r.memory_fallback_reason.as_deref())
+                    .unwrap_or("required memory cap backend"),
             );
         }
         Some("supervision_degraded") => {
@@ -352,6 +356,12 @@ pub(crate) fn unscoped(error: &Error, request: String) -> Failure {
                     Code::InvalidTransition
                 },
                 "control.transition_valid",
+                Value::Boolean(true),
+            )
+        } else if error.code == ErrorCode::CargoHomeUnavailable {
+            (
+                Code::CargoHomeUnavailable,
+                "command.cargo_home_writable",
                 Value::Boolean(true),
             )
         } else if error.code == ErrorCode::TargetUnavailable {

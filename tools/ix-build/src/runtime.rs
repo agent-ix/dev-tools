@@ -122,8 +122,15 @@ pub(crate) fn enqueue_with_memory(
         let result = (|| {
             if let Some(bytes) = memory {
                 let cap = config.request_memory_cap().unwrap_or(0);
-                if bytes == 0 || bytes > cap || config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted {
-                    return Err(Error::new(ErrorCode::Request, "explicit memory requires lease accounting and must fit policy.max_request_memory")
+                if config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted {
+                    return Err(Error::new(ErrorCode::Request, "explicit --memory needs policy.memory_admission=lease_accounted")
+                        .with_failure(crate::diagnostics::Failure::refused(ix_build::wire::Code::InvalidRequest, class_name, "policy.memory_admission", "lease_accounted".into(), "live_available".into(), "explicit --memory needs policy.memory_admission=lease_accounted (host has live_available)")));
+                }
+                if bytes == 0 {
+                    return Err(Error::new(ErrorCode::Request, "explicit --memory must be positive"));
+                }
+                if bytes > cap {
+                    return Err(Error::new(ErrorCode::Request, "explicit memory exceeds policy.max_request_memory")
                         .with_failure(crate::diagnostics::Failure::refused(ix_build::wire::Code::RefusedClassCap, class_name, "policy.max_request_memory", cap.into(), bytes.into(), "requested memory bytes")));
                 }
                 if let Some(cap) = config.memory_cap_by_class.get(class_name).filter(|cap| bytes > **cap) {
@@ -865,6 +872,10 @@ pub struct Report {
     pub max_queued_per_owner: u32,
     /// Queued request counts grouped by owner; running and terminal work excluded.
     pub queued_by_owner: std::collections::BTreeMap<String, u32>,
+    /// Running request counts by owner, including admitted commands.
+    pub running_by_owner: std::collections::BTreeMap<String, u32>,
+    /// Oldest queued age in seconds by owner.
+    pub oldest_queued_seconds_by_owner: std::collections::BTreeMap<String, f64>,
     /// Durable counters and current queue timing metrics.
     pub metrics: ix_build::wire::MetricsSnapshot,
     /// Effective shared admission state directory.
@@ -1107,6 +1118,19 @@ fn recover_with_boot(
     })
 }
 
+fn owner_counts(
+    state: &crate::model::State,
+    phase: Phase,
+) -> std::collections::BTreeMap<String, u32> {
+    state.requests.iter().filter(|r| r.phase == phase).fold(
+        std::collections::BTreeMap::new(),
+        |mut counts, r| {
+            *counts.entry(r.owner.clone()).or_default() += 1;
+            counts
+        },
+    )
+}
+
 pub(crate) fn status(store: &Store) -> Result<Report> {
     status_with_clock(store, || Ok((now_ms()?, clock_ms()?)))
 }
@@ -1279,6 +1303,20 @@ fn status_with_clock(
                 *counts.entry(request.owner.clone()).or_insert(0) += 1;
                 counts
             }),
+        running_by_owner: owner_counts(&state, Phase::Running),
+        oldest_queued_seconds_by_owner: state
+            .requests
+            .iter()
+            .filter(|r| r.phase == Phase::Queued)
+            .fold(
+                std::collections::BTreeMap::<String, f64>::new(),
+                |mut ages, r| {
+                    let age = clock.saturating_sub(r.enqueued_clock_ms) as f64 / 1000.0;
+                    let current = ages.entry(r.owner.clone()).or_default();
+                    *current = current.max(age);
+                    ages
+                },
+            ),
         metrics: state
             .metrics
             .snapshot_with_policy(&state, &config, now, clock)?,
@@ -1358,6 +1396,26 @@ fn metrics_with_clock(
     )?;
     let mut text = projection.exposition(&state, &config, now, clock)?;
     let host = crate::metrics::escape_label(&state.host);
+    let owners: std::collections::BTreeSet<_> = state
+        .requests
+        .iter()
+        .filter(|r| !r.phase.terminal())
+        .map(|r| &r.owner)
+        .collect();
+    for (name, phase) in [
+        ("ix_build_owner_running", Phase::Running),
+        ("ix_build_owner_queued", Phase::Queued),
+    ] {
+        text.push_str(&format!("# TYPE {name} gauge\n"));
+        let counts = owner_counts(&state, phase);
+        for owner in &owners {
+            let count = counts.get(*owner).copied().unwrap_or(0);
+            text.push_str(&format!(
+                "{name}{{host=\"{host}\",owner=\"{}\"}} {count}\n",
+                crate::metrics::escape_label(owner)
+            ));
+        }
+    }
     if let Some((missing, unleased)) = crate::sample::lease_health(&state) {
         crate::telemetry::append_gauge(
             &mut text,
@@ -2791,9 +2849,20 @@ fn start_command(
         let mut lease_record = environment.record;
         if enforcement == MemoryEnforcement::SystemdScope {
             let slice_ready = config.memory_budget_bytes.is_some_and(|budget| {
-                crate::build_slice::ensure(&crate::build_slice::name(&state.store_id), budget, |args| run_probe_with_timeout(Duration::from_secs(2), || {
-                    Command::new("systemctl").args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-                }))
+                crate::build_slice::ensure(
+                    &crate::build_slice::name(&state.store_id),
+                    budget,
+                    |args| {
+                        run_probe_with_timeout(Duration::from_secs(2), || {
+                            Command::new("systemctl")
+                                .args(args)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                        })
+                    },
+                )
             });
             if slice_ready {
                 lease_record.memory_slice = Some(crate::build_slice::name(&state.store_id));
@@ -2805,8 +2874,19 @@ fn start_command(
                 };
             }
         }
-        if matches!(enforcement, MemoryEnforcement::RssWatchdog | MemoryEnforcement::Refused) {
-            lease_record.memory_fallback_reason = Some("systemd user scopes or aggregate memory slice unavailable; aggregate slice limit is not enforced".into());
+        if matches!(
+            enforcement,
+            MemoryEnforcement::RssWatchdog | MemoryEnforcement::Refused
+        ) {
+            lease_record.memory_fallback_reason =
+                Some(format!("{}; {}", memory_backend_unavailable_detail(), {
+                    let processes = Processes::read();
+                    if processes.can_sample_memory() {
+                        "command-tree RSS fallback available".to_owned()
+                    } else {
+                        processes.memory_unavailable_detail(None)
+                    }
+                }));
         }
         lease_record.memory_enforcement = enforcement;
         if enforcement == MemoryEnforcement::Refused {
@@ -2893,7 +2973,10 @@ fn start_command(
         if enforcement == MemoryEnforcement::SystemdScope {
             let scope = format!("ix-build-{}.scope", crate::store::random_id()?);
             command.arg(format!("--unit={scope}"));
-            command.arg(format!("--slice={}", crate::build_slice::name(&state.store_id)));
+            command.arg(format!(
+                "--slice={}",
+                crate::build_slice::name(&state.store_id)
+            ));
             lease_record.memory_scope = Some(scope);
         }
         command
@@ -3078,6 +3161,35 @@ fn systemd_scope_properties(
         eprintln!("scope capability cache unavailable: {error}");
         None
     })
+}
+
+/// Provenance: SWM-412. Trace: FR-005-AC-4
+fn memory_backend_unavailable_detail() -> String {
+    if !cfg!(target_os = "linux") {
+        return "systemd cgroup scope is unavailable on this platform".into();
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new("/run/user").join(nix::unistd::geteuid().to_string()));
+    memory_backend_resources(&runtime, Path::new("/sys/fs/cgroup"))
+}
+
+fn memory_backend_resources(runtime: &Path, cgroup: &Path) -> String {
+    let bus = runtime.join("bus");
+    if !bus.exists() {
+        return format!(
+            "systemd user bus unavailable: {} (XDG_RUNTIME_DIR={}, check sandbox access)",
+            bus.display(),
+            runtime.display()
+        );
+    }
+    if let Err(error) = std::fs::read_to_string(cgroup.join("cgroup.controllers")) {
+        return format!(
+            "cgroup controllers unavailable: {}: {error}",
+            cgroup.join("cgroup.controllers").display()
+        );
+    }
+    "systemd user scope or delegated memory controller unavailable: systemd-run --user scope probe failed; inspect user bus and cgroup delegation/sandbox permissions".into()
 }
 
 fn memory_controller_delegated() -> bool {
@@ -3626,36 +3738,79 @@ fn apply_target_environment(
     config: &crate::config::Config,
     request: &Request,
 ) -> Result<(Option<std::path::PathBuf>, bool)> {
+    apply_request_tmp_environment(command, config, request)?;
     if let Some(caller_value) = &request.caller_cargo_target_dir {
         let target = std::path::PathBuf::from(caller_value);
         command.env("CARGO_TARGET_DIR", caller_value);
-        apply_tmp_environment(command, &target, &request.cwd)?;
+
         return Ok((Some(target), false));
     }
     if let Some(target) = target_directory(config, request, true)? {
         command.env("CARGO_TARGET_DIR", &target);
-        apply_tmp_environment(command, &target, &request.cwd)?;
+
         return Ok((Some(target), false));
     }
     command.env_remove("CARGO_TARGET_DIR");
     Ok((None, false))
 }
 
-fn apply_tmp_environment(command: &mut Command, target: &Path, cwd: &Path) -> Result<()> {
-    let target = if target.is_absolute() {
-        target.to_path_buf()
+/// Provenance: SWM-469. Trace: FR-011-AC-7
+fn request_tmp_directory(config: &Config, request: &Request) -> Result<std::path::PathBuf> {
+    if let Some(path) = &config.tmpdir {
+        return Ok(if path.is_absolute() {
+            path.clone()
+        } else {
+            request.cwd.join(path)
+        });
+    }
+    let root = config
+        .disk_path
+        .canonicalize()?
+        .join(format!("ib-tmp-{}", nix::unistd::geteuid()));
+    let hash = Sha256::digest(request.owner.as_bytes());
+    let path = root.join(&format!("{hash:x}")[..12]);
+    // Leave socket filenames room under the native sun_path limit.
+    let path = if path.as_os_str().len() < 70 && !path.ancestors().any(|p| p.join(".git").exists())
+    {
+        path
     } else {
-        cwd.join(target)
+        Path::new("/tmp")
+            .join(format!("ib-tmp-{}", nix::unistd::geteuid()))
+            .join(&format!("{hash:x}")[..12])
     };
-    let tmp = target.join(".tmp");
-    std::fs::create_dir_all(&tmp)?;
-    if std::fs::symlink_metadata(&tmp)?.file_type().is_symlink() {
+    if path.ancestors().any(|p| p.join(".git").exists()) {
         return Err(Error::new(
-            ErrorCode::Configuration,
-            "target temporary directory is a symlink",
+            ErrorCode::TargetUnavailable,
+            "default TMPDIR is inside a Git worktree; configure policy.tmpdir outside Git",
         ));
     }
-    command.env("TMPDIR", &tmp);
+    Ok(path)
+}
+
+/// Provenance: SWM-469. Trace: FR-011-AC-7
+fn apply_request_tmp_environment(
+    command: &mut Command,
+    config: &Config,
+    request: &Request,
+) -> Result<()> {
+    let tmp = request_tmp_directory(config, request)?;
+    let parent = tmp
+        .parent()
+        .ok_or_else(|| Error::new(ErrorCode::TargetUnavailable, "TMPDIR has no parent"))?;
+    if config.tmpdir.is_none() {
+        crate::writable::private_directory(parent)?;
+    } else {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::writable::private_directory(&tmp)?;
+    let actual = tmp.canonicalize()?;
+    if config.tmpdir.is_none() && actual.ancestors().any(|p| p.join(".git").exists()) {
+        return Err(Error::new(
+            ErrorCode::TargetUnavailable,
+            "default TMPDIR resolves inside a Git worktree",
+        ));
+    }
+    command.env("TMPDIR", actual);
     Ok(())
 }
 

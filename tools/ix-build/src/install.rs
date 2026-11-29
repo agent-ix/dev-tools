@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Idempotent host setup and pinned tool-version checks.
 
+mod runtime_check;
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
@@ -810,17 +812,41 @@ fn npm_install_arguments(tools: &[ToolPin]) -> Result<Vec<String>> {
 }
 
 /// Checks executable presence and minimum versions from the manifest.
-pub(crate) fn check_install(manifest_path: Option<&Path>) -> Result<i32> {
+pub(crate) fn check_install(manifest_path: Option<&Path>, state: Option<&Path>) -> Result<i32> {
     let manifest = match manifest_path {
         Some(path) => read_manifest(&std::fs::read_to_string(path)?)?,
         None => read_manifest(TOOL_MANIFEST)?,
     };
     let mut mismatches = 0_u32;
+    let override_state = crate::transition_env::os("IX_BUILD_STATE").map(PathBuf::from);
+    let state = crate::writable::state_path(state.or(override_state.as_deref()))?;
+    match runtime_check::store_header(&state) {
+        Ok(()) => println!(
+            "ok ix-build live-store reader_version={}",
+            crate::store::READER_VERSION
+        ),
+        Err(error) => {
+            println!("mismatch ix-build live-store {error}");
+            mismatches += 1;
+        }
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = &home {
         let root = crate::writable::validated_host_root(Some(home))?;
         if root.join("state").exists() || root.join("policy.json").exists() {
             Config::read(&root.join("policy.json"))?;
+        }
+        match runtime_check::process_images(&home.join(".local/bin/ix-build")) {
+            Ok(lines) => {
+                for line in lines {
+                    println!("{line}");
+                    mismatches += 1;
+                }
+            }
+            Err(error) => {
+                println!("mismatch ix-build process-images {error}");
+                mismatches += 1;
+            }
         }
         match crate::provenance::check(home) {
             Ok((matches, line)) => {

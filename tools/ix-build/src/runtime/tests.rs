@@ -1370,6 +1370,7 @@ fn cancel_at_clock(store: &Store, id: &RequestId, clock: TestClock) -> Result<()
 fn store(root: &Path) -> Result<Store> {
     let mut policy: Config = serde_json::from_str(include_str!("../../policy.example.json"))?;
     policy.capacity_units = 1;
+    policy.disk_path = root.to_owned();
     policy.memory_available_floor_bytes = 0;
     // Scheduler tests deliberately enqueue many requests; quota tests override this.
     policy.max_queued_per_owner = Some(1000);
@@ -2144,6 +2145,7 @@ fn caller_environment_overrides_incremental_and_policy_target_values() -> Result
     let request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
     let mut policy: Config = serde_json::from_str(include_str!("../../policy.example.json"))?;
     policy.cargo_incremental = None;
+    policy.disk_path = root.path().to_owned();
     let policy_target_root = root.path().join("policy-targets");
     policy.target_root = Some(policy_target_root.clone());
     let mut request = request;
@@ -2178,10 +2180,11 @@ fn caller_environment_overrides_incremental_and_policy_target_values() -> Result
     assert_eq!(target.as_deref(), Some(caller_target.as_path()));
     assert!(!target_overwrote);
     assert!(!policy_target_root.exists());
+    let expected_tmp = request_tmp_directory(&policy, &request)?.canonicalize()?;
     assert!(
         environment
             .lines()
-            .any(|line| line == format!("TMPDIR={}", caller_target.join(".tmp").display()))
+            .any(|line| line == format!("TMPDIR={}", expected_tmp.display()))
     );
 
     let mut policy_override = policy;
@@ -2210,7 +2213,7 @@ fn relative_caller_target_gets_an_absolute_temporary_directory_on_its_disk() -> 
         .env("TMPDIR", "/slow-root-tmp");
     let (target, _) = apply_target_environment(&mut command, &policy, &request)?;
     assert_eq!(target.as_deref(), Some(Path::new("relative-target")));
-    let expected = root.path().join("relative-target/.tmp");
+    let expected = request_tmp_directory(&policy, &request)?.canonicalize()?;
     let output = command.output()?;
     assert!(output.status.success());
     assert!(
@@ -2226,14 +2229,22 @@ fn relative_caller_target_gets_an_absolute_temporary_directory_on_its_disk() -> 
 #[test]
 fn temporary_directory_symlink_cannot_redirect_io_to_a_slow_disk() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let target = root.path().join("nvme-target");
-    let slow = root.path().join("slow-root-tmp");
-    std::fs::create_dir_all(&target)?;
-    std::fs::create_dir_all(&slow)?;
-    std::os::unix::fs::symlink(&slow, target.join(".tmp"))?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let (state, policy) = store.snapshot()?;
+    let request = state.find(&id)?;
+    let tmp = request_tmp_directory(&policy, request)?;
+    std::fs::create_dir_all(
+        tmp.parent()
+            .ok_or_else(|| Error::new(ErrorCode::State, "tmp parent"))?,
+    )?;
+    let slow = root.path().join("slow");
+    std::fs::create_dir(&slow)?;
+    std::os::unix::fs::symlink(&slow, &tmp)?;
     let mut command = Command::new("/usr/bin/true");
-    assert!(apply_tmp_environment(&mut command, &target, root.path()).is_err());
+    assert!(apply_request_tmp_environment(&mut command, &policy, request).is_err());
     assert!(!command.get_envs().any(|(key, _)| key == "TMPDIR"));
+
     Ok(())
 }
 
@@ -3576,8 +3587,7 @@ fn target_cleanup_uses_the_recorded_assignment_after_cwd_is_removed() -> Result<
 /// Provenance: SWM-446
 #[test]
 fn target_cleanup_is_blocked_only_by_a_lease_using_the_same_target() -> Result<()> {
-    // The admitted runner sets TMPDIR inside its Git worktree. These fixtures
-    // must be outside Git so each cwd is a distinct target identity.
+    // Fixtures stay outside Git so each cwd is a distinct target identity.
     let root = tempfile::tempdir_in("/tmp")?;
     let store = store(root.path())?;
     let mut policy: Config = serde_json::from_slice(&std::fs::read(&store.config_path)?)?;
@@ -3670,7 +3680,7 @@ fn target_lifecycle_assigns_owner_directory_and_deletes_oversized_target() -> Re
     let mut command = Command::new("/usr/bin/env");
     command.env_remove("CARGO_TARGET_DIR");
     apply_target_environment(&mut command, &policy, &request)?;
-    let expected_tmp = target.join(".tmp");
+    let expected_tmp = request_tmp_directory(&policy, &request)?.canonicalize()?;
     assert!(
         command
             .get_envs()
@@ -5373,5 +5383,185 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
     assert!(metrics(&store)?.contains(
         "ix_build_head_memory_reservation_bytes{host=\"your-build-host\"} 16000000000\n"
     ));
+    Ok(())
+}
+
+/// Provenance: SWM-469. Trace: FR-011-AC-7
+#[test]
+fn temporary_directory_is_short_outside_worktree_and_override_is_honored() -> Result<()> {
+    use std::os::unix::net::UnixListener;
+    let root = tempfile::tempdir_in("/tmp")?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let (state, mut policy) = store.snapshot()?;
+    let mut request = state.find(&id)?.clone();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git"))?;
+    request.cwd = repo.clone();
+    request.caller_cargo_target_dir = Some(repo.join("target").to_string_lossy().into_owned());
+    let mut command = Command::new("/usr/bin/env");
+    apply_target_environment(&mut command, &policy, &request)?;
+    let tmp = request_tmp_directory(&policy, &request)?.canonicalize()?;
+    assert!(!tmp.starts_with(&repo));
+    assert!(tmp.as_os_str().len() < 90);
+    let socket = tmp.join("fixture.sock");
+    let listener = UnixListener::bind(&socket)?;
+    drop(listener);
+    std::fs::remove_file(socket)?;
+    let override_path = root.path().join("override");
+    policy.tmpdir = Some(override_path.clone());
+    apply_target_environment(&mut command, &policy, &request)?;
+    let output = command.output()?;
+    let expected_override = override_path.canonicalize()?;
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == format!("TMPDIR={}", expected_override.display()))
+    );
+
+    Ok(())
+}
+
+/// Provenance: SWM-412. Trace: FR-005-AC-4
+#[test]
+fn supervision_names_missing_bus_and_cgroup_resources() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let runtime = root.path().join("runtime");
+    let cgroup = root.path().join("cgroup");
+    std::fs::create_dir_all(&runtime)?;
+    std::fs::create_dir_all(&cgroup)?;
+    assert!(
+        memory_backend_resources(&runtime, &cgroup)
+            .contains(&runtime.join("bus").display().to_string())
+    );
+    std::fs::write(runtime.join("bus"), b"fixture")?;
+    assert!(
+        memory_backend_resources(&runtime, &cgroup)
+            .contains(&cgroup.join("cgroup.controllers").display().to_string())
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-506. Trace: FR-005-AC-4, FR-015-AC-8
+#[test]
+fn explicit_memory_refusals_name_only_the_failed_condition() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = lease_accounted_store(root.path(), 4, 100_000_000_000, 0)?;
+    let mut config = Config::read(&store.config_path)?;
+    config.max_request_memory = Some(26_000_000_000);
+    config.memory_admission = crate::config::MemoryAdmissionMode::LiveAvailable;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let command = vec!["/usr/bin/true".to_owned()];
+    let error = enqueue_with_memory(
+        &store,
+        "owner",
+        "TEST",
+        1,
+        0,
+        Some("point"),
+        &command,
+        Some(17_179_869_184),
+    )
+    .err()
+    .ok_or_else(|| Error::new(ErrorCode::State, "mode refusal absent"))?;
+    let failure = error
+        .failure
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing diagnostic"))?;
+    assert_eq!(
+        failure.diagnostic.limit_key.as_deref(),
+        Some("policy.memory_admission")
+    );
+    assert!(
+        failure
+            .diagnostic
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("live_available") && !m.contains("max_request_memory"))
+    );
+    config.memory_admission = crate::config::MemoryAdmissionMode::LeaseAccounted;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let id = enqueue_with_memory(
+        &store,
+        "owner",
+        "TEST",
+        1,
+        0,
+        Some("point"),
+        &command,
+        Some(18_253_611_008),
+    )?;
+    assert_eq!(
+        store.snapshot()?.0.find(&id)?.memory_cap_bytes,
+        Some(18_253_611_008)
+    );
+    let fence = claim_worker(&store, &id, &Processes::self_identity()?)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
+    assert!(matches!(
+        admit_at(&store, &id, &fence, TestClock::new()?)?,
+        Admission::Granted
+    ));
+    assert_eq!(store.snapshot()?.0.find(&id)?.phase, Phase::Running);
+    let error = enqueue_with_memory(
+        &store,
+        "owner",
+        "TEST",
+        1,
+        0,
+        Some("point"),
+        &command,
+        Some(27_000_000_000),
+    )
+    .err()
+    .ok_or_else(|| Error::new(ErrorCode::State, "cap refusal absent"))?;
+    let failure = error
+        .failure
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing diagnostic"))?;
+    assert_eq!(
+        failure.diagnostic.limit_key.as_deref(),
+        Some("policy.max_request_memory")
+    );
+    assert_eq!(
+        failure.diagnostic.limit_value,
+        Some(26_000_000_000_u64.into())
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-494. Trace: FR-005-AC-4
+#[test]
+fn owner_status_and_metrics_expose_counts_ages_and_zero_samples() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let command = vec!["/usr/bin/true".to_owned()];
+    let a = enqueue(&store, "owner-a", "TEST", 1, 0, None, &command)?;
+    let b = enqueue(&store, "owner-b", "TEST", 1, 0, None, &command)?;
+    store.transaction(|state, _| {
+        state.find_mut(&a)?.phase = Phase::Running;
+        state.find_mut(&a)?.worker = Some(ProcessIdentity {
+            pid: u32::MAX - 2,
+            started_seconds: 1,
+        });
+        state.find_mut(&a)?.started_at_ms = Some(100);
+        state.find_mut(&a)?.worker_generation = 1;
+        state.find_mut(&a)?.started_clock_ms = Some(100);
+        state.find_mut(&b)?.enqueued_clock_ms = 100;
+        Ok(())
+    })?;
+    let report = status_at(&store, now_ms()?, 2100)?;
+    assert_eq!(report.running_by_owner.get("owner-a"), Some(&1));
+    assert_eq!(report.queued_by_owner.get("owner-b"), Some(&1));
+    assert_eq!(
+        report.oldest_queued_seconds_by_owner.get("owner-b"),
+        Some(&2.0)
+    );
+    let text = metrics_at(&store, now_ms()?, 2100)?;
+    for line in [
+        "ix_build_owner_running{host=\"your-build-host\",owner=\"owner-a\"} 1",
+        "ix_build_owner_running{host=\"your-build-host\",owner=\"owner-b\"} 0",
+        "ix_build_owner_queued{host=\"your-build-host\",owner=\"owner-a\"} 0",
+        "ix_build_owner_queued{host=\"your-build-host\",owner=\"owner-b\"} 1",
+    ] {
+        assert!(text.lines().any(|actual| actual == line), "missing {line}");
+    }
     Ok(())
 }

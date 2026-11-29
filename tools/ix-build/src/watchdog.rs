@@ -253,7 +253,12 @@ fn observe_with_clock(
                 } else if processes.group_has_live_members(watchdog.pid, Some(watchdog.pid)) {
                     return Err(Error::new(
                         ErrorCode::State,
-                        "command-tree memory supervision unavailable",
+                        processes.memory_unavailable_detail(
+                            request
+                                .lease_record
+                                .as_ref()
+                                .and_then(|r| r.command.as_ref()),
+                        ),
                     ));
                 }
             }

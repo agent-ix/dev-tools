@@ -339,6 +339,23 @@ impl Processes {
         })
     }
 
+    /// Provenance: SWM-412. Trace: FR-005-AC-4
+    pub(crate) fn memory_unavailable_detail(&self, root: Option<&ProcessIdentity>) -> String {
+        if !self.complete {
+            return "process table unavailable: cannot enumerate command descendants (check sandbox visibility)".into();
+        }
+        let pid = root.map_or(std::process::id(), |r| r.pid);
+        if cfg!(target_os = "linux") {
+            format!(
+                "command-tree memory resource /proc/{pid}/smaps_rollup or a descendant smaps_rollup unavailable: unreadable or missing Pss_Anon (check sandbox/procfs access)"
+            )
+        } else {
+            format!(
+                "process RSS interface unavailable for command pid={pid} or its descendants (check sandbox visibility)"
+            )
+        }
+    }
+
     pub(crate) fn can_sample_memory(&self) -> bool {
         self.complete
             && (!cfg!(target_os = "linux")
