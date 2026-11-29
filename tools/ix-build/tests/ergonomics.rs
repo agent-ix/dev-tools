@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! End-to-end defaults for the first policy-backed invocation.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -59,7 +59,10 @@ fn policy_show_reports_effective_values_with_default_and_configured_provenance()
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let path = home.join(".ix/ix-build/policy.json");
-    std::fs::create_dir_all(path.parent().ok_or("policy parent")?)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().ok_or("policy parent")?)?;
     let bytes = br#"{"host":"manual","memory_budget_bytes":52000000000,"memory_limit_per_job_bytes":6000000000,"memory_reserve_per_job_by_class":{"point":1000000000},"cache":{"enabled":false}}"#;
     std::fs::write(&path, bytes)?;
     let output = invoke(&home, root.path(), &["policy", "show"])?;
@@ -133,7 +136,10 @@ fn handwritten_partial_policy_reports_every_missing_key_as_default()
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let path = home.join(".ix/ix-build/policy.json");
-    std::fs::create_dir_all(path.parent().ok_or("policy parent")?)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().ok_or("policy parent")?)?;
     let partial = br#"{ "host": "operator", "memory_budget_bytes": 41000000000 }"#;
     std::fs::write(&path, partial)?;
     let output = invoke(&home, root.path(), &["policy", "show"])?;
