@@ -33,6 +33,10 @@ pub(crate) fn policy() -> Config {
     config.termination_grace_ms = 100;
     config.memory_admission = crate::config::MemoryAdmissionMode::LiveAvailable;
     config.memory_budget_bytes = None;
+    config.total_memory_bytes = 128_000_000_000;
+    config.max_request_memory = Some(u64::MAX);
+    config.memory_limit_per_job_bytes = 100;
+    config.memory_reserve_per_job_bytes = 100;
     config
 }
 
@@ -76,7 +80,7 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         units,
         priority,
         class: "periodic".to_owned(),
-        memory_cap_bytes: None,
+        memory_cap_bytes: Some(100),
         memory_reservation_bytes: None,
         memory_limit_key: None,
         memory_cargo_jobs: None,
@@ -851,5 +855,174 @@ fn owner_turn_uses_ledger_order_across_reboot_and_wall_clock_step() -> Result<()
         state.next(&config, 500).map(|r| r.id.0.as_str()),
         Some("r3")
     );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-559.
+#[test]
+fn live_growth_headroom_uses_current_usage_and_preserves_the_reserve() -> Result<()> {
+    let mut config = policy();
+    config.total_memory_bytes = 1000;
+    config.memory_budget_bytes = Some(900);
+    config.memory_reserve_bytes = 100;
+    config.memory_cap_overcommit_percent = 200;
+    let mut running = request(1, 0, 1, 0);
+    running.phase = Phase::Running;
+    running.memory_cap_bytes = Some(400);
+    running.lease_record = Some(LeaseRecord {
+        latest_memory_sample: Some(MemorySample {
+            contributors: Vec::new(),
+            bytes: 100,
+            metric: MemoryMetric::Rss,
+        }),
+        ..Default::default()
+    });
+    let mut queued = request(2, 0, 1, 0);
+    queued.memory_cap_bytes = Some(200);
+    let mut state = state(vec![running, queued]);
+    let mut host = sample();
+    host.memory_available_bytes = Some(600);
+    // (400 - 100) + 200 + 100 = 600: equality admits.
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        None
+    );
+    host.memory_available_bytes = Some(599);
+    let blocks =
+        state.block_observations(&RequestId("r2".into()), &config, Some(&host), 500, 500)?;
+    let growth = blocks
+        .iter()
+        .find(|b| b.reason == "memory_growth_headroom")
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing growth blocker"))?;
+    assert_eq!((growth.value, growth.limit), (600.0, 599.0));
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        Some("memory_growth_headroom")
+    );
+    // Growth uses physical available memory once, rather than charging it twice.
+    state.requests[0]
+        .lease_record
+        .as_mut()
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing lease"))?
+        .latest_memory_sample
+        .as_mut()
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing sample"))?
+        .bytes = 300;
+    host.memory_available_bytes = Some(400);
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        None
+    );
+    // Unreadable/missing samples reserve the entire expected peak.
+    state.requests[0].memory_sample_failures = 1;
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        Some("memory_growth_headroom")
+    );
+    state.requests[0].memory_sample_failures = 0;
+    state.requests[0].lease_record = None;
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        Some("memory_growth_headroom")
+    );
+    // Explicitly opting into a 50% expected peak gives 200 + 100 + 100 = 400.
+    config.memory_expected_peak_percent = 50;
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        None
+    );
+    host.memory_available_bytes = None;
+    host.memory_available_error = Some("unreadable".into());
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+        Some("memory_growth_headroom")
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-559.
+#[test]
+fn live_cap_sum_has_an_independent_numeric_limit_even_after_builds_grow() -> Result<()> {
+    let mut config = policy();
+    config.total_memory_bytes = 1000;
+    config.memory_budget_bytes = Some(900);
+    config.memory_reserve_bytes = 100;
+    config.memory_expected_peak_percent = 1;
+    let mut first = request(1, 0, 1, 0);
+    first.phase = Phase::Running;
+    first.memory_cap_bytes = Some(500);
+    let mut second = request(2, 0, 1, 0);
+    second.memory_cap_bytes = Some(401);
+    let state = state(vec![first, second]);
+    let blocks =
+        state.block_observations(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?;
+    let cap = blocks
+        .iter()
+        .find(|b| b.reason == "memory_cap_sum")
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing cap blocker"))?;
+    assert_eq!((cap.value, cap.limit), (901.0, 900.0));
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        Some("memory_cap_sum")
+    );
+    config.memory_cap_overcommit_percent = 101; // floor(900 * 1.01) = 909.
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        None
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-559.
+#[test]
+fn live_incident_ten_large_caps_cannot_grow_together_on_a_64_gb_host() -> Result<()> {
+    const GB: u64 = 1_000_000_000;
+    let mut config = policy();
+    config.total_memory_bytes = 64 * GB;
+    config.capacity_units = 10;
+    config.maximum_units = 10;
+    config.memory_budget_bytes = Some(52 * GB);
+    config.memory_reserve_bytes = 12 * GB;
+    // An owner explicitly permits a single large build. The default would refuse it.
+    config.max_request_memory = Some(52 * GB);
+    let requests = (1..=10)
+        .map(|n| {
+            let mut r = request(n, 0, 1, 0);
+            r.memory_cap_bytes = Some(52 * GB);
+            r
+        })
+        .collect();
+    let mut state = state(requests);
+    let mut host = sample();
+    host.memory_available_bytes = Some(64 * GB);
+    let mut admitted = 0;
+    for n in 1..=10 {
+        let id = RequestId(format!("r{n}"));
+        if state
+            .admission_reason(&id, &config, Some(&host), 500, 500)?
+            .is_none()
+        {
+            state.find_mut(&id)?.phase = Phase::Running;
+            admitted += 1;
+        }
+    }
+    assert_eq!(admitted, 1);
+    for usage in [0, 20 * GB, 52 * GB] {
+        host.memory_available_bytes = Some(64 * GB - usage);
+        state.requests[0].lease_record = Some(LeaseRecord {
+            latest_memory_sample: Some(MemorySample {
+                contributors: Vec::new(),
+                bytes: usage,
+                metric: MemoryMetric::Rss,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
+            Some("memory_cap_sum")
+        );
+    }
+    config.max_request_memory = None;
+    assert_eq!(config.request_memory_cap(), Some(26 * GB));
     Ok(())
 }

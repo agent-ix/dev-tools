@@ -421,6 +421,7 @@ fn estimate_memory_lease(
             "requested memory lease size overflows the supported range",
         )
     })?;
+    validate_request_memory_cap(config, class, lease_bytes)?;
     if config
         .memory_cap_by_class
         .get(class)
@@ -446,6 +447,52 @@ fn estimate_memory_lease(
     }
     estimate_memory_reservation(config, class, parallelism)?;
     Ok(lease_bytes)
+}
+
+/// Apply the same per-request ceiling to explicit and automatic allocations.
+/// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-559.
+fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Result<()> {
+    let cap = config.request_memory_cap().unwrap_or(0);
+    if bytes > cap {
+        return Err(Error::new(
+            ErrorCode::Request,
+            format!("requested hard cap {bytes} exceeds max_request_memory {cap}"),
+        )
+        .with_failure(crate::diagnostics::Failure::refused(
+            ix_build::wire::Code::RefusedClassCap,
+            class,
+            "policy.max_request_memory",
+            cap.into(),
+            bytes.into(),
+            "requested hard cap bytes; default is half the effective build budget",
+        )));
+    }
+    Ok(())
+}
+
+/// Hard cap that would be frozen by the next grant, including legacy fixed caps.
+/// Implements: FR-005-AC-4. Provenance: SWM-559.
+pub(crate) fn admission_memory_cap(
+    request: &Request,
+    config: &Config,
+    active_units: u32,
+) -> Result<u64> {
+    if (request.memory_parallelism.is_none() && request.memory_cap_bytes.is_some())
+        || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
+    {
+        let cap = request.memory_cap_bytes.unwrap_or(0);
+        validate_request_memory_cap(config, &request.class, cap)?;
+        return Ok(cap);
+    }
+    let (_, _, jobs) = resolve_build_parallelism(
+        config,
+        &request.command,
+        request.caller_cargo_build_jobs.as_deref(),
+        request.caller_rust_test_threads.as_deref(),
+        request.units,
+        active_units,
+    );
+    estimate_memory_lease(config, &request.class, jobs)
 }
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
@@ -1245,14 +1292,15 @@ fn status_with_clock(
         .collect::<Result<Vec<_>>>()?;
     Ok(Report {
         memory_slice: crate::build_slice::name(&state.store_id),
-        memory_slice_limit_bytes: config.memory_budget_bytes,
+        memory_slice_limit_bytes: config.build_memory_limit(),
         memory_slice_status: if state.requests.iter().any(|r| {
             r.phase == Phase::Running
-                && r.lease_record
-                    .as_ref()
-                    .is_some_and(|l| l.memory_fallback_reason.is_some())
+                && r.lease_record.as_ref().is_none_or(|l| {
+                    l.memory_enforcement != MemoryEnforcement::SystemdScope
+                        || l.memory_slice.is_none()
+                })
         }) {
-            "systemd unavailable: aggregate slice not enforced; see lease fallback"
+            "aggregate slice not enforced for every running lease; see lease records"
         } else if state.requests.iter().any(|r| {
             r.phase == Phase::Running
                 && r.lease_record
@@ -1261,7 +1309,7 @@ fn status_with_clock(
         }) {
             "enforced for scoped leases"
         } else if cfg!(target_os = "linux") {
-            "not probed: no scoped lease running"
+            "not enforced: no scoped lease running"
         } else {
             "unavailable on this platform: RSS watchdog fallback"
         },
@@ -1835,11 +1883,6 @@ fn refuse_impossible_request(
     clock: u64,
 ) -> Result<bool> {
     let request = state.find(id)?;
-    if (request.memory_parallelism.is_none() && request.memory_cap_bytes.is_some())
-        || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
-    {
-        return Ok(false);
-    }
     let (_, _, jobs) = resolve_build_parallelism(
         config,
         &request.command,
@@ -1850,12 +1893,19 @@ fn refuse_impossible_request(
     );
     let reservation =
         if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted {
-            measured_reservation(state, config, &request.class, jobs)
-                .and_then(|bytes| validate_memory_reservation(config, &request.class, jobs, bytes))
+            admission_reservation(
+                state,
+                request,
+                config,
+                state.used().saturating_add(request.units),
+            )
+            .and_then(|bytes| validate_memory_reservation(config, &request.class, jobs, bytes))
         } else {
             Ok(())
         };
-    let allocation = reservation.and_then(|()| estimate_memory_lease(config, &request.class, jobs));
+    let allocation = reservation.and_then(|()| {
+        admission_memory_cap(request, config, state.used().saturating_add(request.units))
+    });
     let Err(error) = allocation else {
         return Ok(false);
     };
@@ -2862,7 +2912,7 @@ fn start_command(
         let memory_cap = request.memory_cap_bytes;
         let mut lease_record = environment.record;
         if enforcement == MemoryEnforcement::SystemdScope {
-            let slice_ready = config.memory_budget_bytes.is_some_and(|budget| {
+            let slice_ready = config.build_memory_limit().is_some_and(|budget| {
                 crate::build_slice::ensure(
                     &crate::build_slice::name(&state.store_id),
                     budget,
@@ -2880,7 +2930,7 @@ fn start_command(
             });
             if slice_ready {
                 lease_record.memory_slice = Some(crate::build_slice::name(&state.store_id));
-                lease_record.memory_slice_limit_bytes = config.memory_budget_bytes;
+                lease_record.memory_slice_limit_bytes = config.build_memory_limit();
             } else {
                 enforcement = match config.on_missing_cgroup {
                     crate::config::OnMissingCgroup::Refuse => MemoryEnforcement::Refused,

@@ -66,7 +66,7 @@ pub(crate) fn show(path: &Path) -> Result<PolicyReport> {
             "max_request_memory".into(),
             Provenance {
                 source: Source::Default,
-                key: "memory_budget_bytes/2".into(),
+                key: "min(memory_budget_bytes,total_memory_bytes-memory_reserve_bytes)/2".into(),
             },
         );
     }

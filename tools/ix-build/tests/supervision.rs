@@ -38,7 +38,15 @@ fn cargo_shim_check_succeeds_under_enforced_scope_memory_limit() -> TestResult {
         .ok_or("set IX_BUILD_SMOKE_REAL_CARGO to real cargo")?;
     let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
     policy["memory_admission"] = json!("lease_accounted");
-    policy["memory_budget_bytes"] = json!(4_294_967_296_u64);
+    // A larger configured budget must still leave the requested host reserve.
+    let total = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing()
+            .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
+    )
+    .total_memory();
+    assert!(total > 4_294_967_296);
+    policy["memory_budget_bytes"] = json!(8_589_934_592_u64);
+    policy["memory_reserve_bytes"] = json!(total - 4_294_967_296);
     policy["memory_reserve_per_job_bytes"] = json!(250_000_000);
     policy["memory_limit_per_job_bytes"] = json!(536_870_912);
     policy["cargo_build_jobs"] = json!(4);
@@ -114,6 +122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{row}"
     );
     assert_eq!(row["memory_cap_bytes"], 2_147_483_648_u64);
+    let report = harness.report()?;
+    assert_eq!(report["memory_budget_bytes"], 8_589_934_592_u64);
+    assert_eq!(report["memory_slice_limit_bytes"], 4_294_967_296_u64);
     // This store's unique slice contains only the completed fixture command.
     let slice = row["lease_record"]["memory_slice"]
         .as_str()
@@ -1024,7 +1035,7 @@ impl Harness {
             &sample,
             serde_json::to_vec(&json!({
                 "host": "fixture-host", "observed_at_ms": now,
-                "memory_available_bytes": 1000000, "disk_available_bytes": 1000000, "load_one": 0.0,
+                "memory_available_bytes": 1000000000000_u64, "disk_available_bytes": 1000000, "load_one": 0.0,
                 "memory_pressure": {"full_avg60":0.0,"some_avg10":0.0,"swap_used_fraction":0.0},
             }))?,
         )?;
@@ -1232,7 +1243,7 @@ fn write_sample(sample: &Path) -> Result<(), Box<dyn std::error::Error>> {
         &next,
         serde_json::to_vec(&json!({
             "host": "fixture-host", "observed_at_ms": now,
-            "memory_available_bytes": 1000000, "disk_available_bytes": 1000000, "load_one": 0.0,
+            "memory_available_bytes": 1000000000000_u64, "disk_available_bytes": 1000000, "load_one": 0.0,
                 "memory_pressure": {"full_avg60":0.0,"some_avg10":0.0,"swap_used_fraction":0.0},
         }))?,
     )?;

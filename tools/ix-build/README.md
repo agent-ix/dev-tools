@@ -103,8 +103,9 @@ Status adds `running_by_owner` and `oldest_queued_seconds_by_owner`; request blo
 Metrics `ix_build_owner_running` and `ix_build_owner_queued` include zero values for active owners.
 
 Use `ix-build run --memory 16GiB ... -- cargo test ...` for a total
-per-request reservation and hard cap. `max_request_memory` defaults to half
-`memory_budget_bytes`; a positive policy override may set a different ceiling.
+per-request reservation and hard cap. `max_request_memory` defaults to half the
+smaller of the configured budget and measured RAM minus `memory_reserve_bytes`.
+The ceiling also applies to automatic hard caps; a positive policy override changes it.
 Requests above that ceiling receive `IB_REFUSED_CLASS_CAP`. Absolute class
 caps and the total admission budget still apply. This option requires
 `lease_accounted` mode and leaves class defaults and job counts unchanged.
@@ -240,6 +241,10 @@ Reservations can be overridden per class with `memory_reserve_per_job_by_class`;
 A `-j2` point command reserves 1.5 GB under its 16 GB hard cap.
 Admission never exceeds the sum of
 reserved memory allowed by the measured budget.
+
+Live admission charges running builds' unused expected peaks before admitting another build.
+By default, summed hard caps also fit the build budget.
+See [growth accounting and aggregate confinement](reference.md#aggregate-build-memory-confinement) for limits, reserve behavior, and numeric queue reasons.
 
 Drain queued and running leases before this upgrade. Old binaries reject the
 new strict fields; `install-tools` refuses an active queue and preserves a

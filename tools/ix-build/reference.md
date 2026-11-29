@@ -200,8 +200,9 @@ edits. Initialization has no overwrite flag.
 Generated policies and the policy example reserve 1,250,000,000 bytes per job
 for `block` and `must-fix`, and 750,000,000 bytes per job for `point`.
 A four-job lease therefore reserves 5 GB, 5 GB, or 3 GB respectively.
-Other classes use the 3 GB per-job fallback. Hard limits retain the separate
-8 GB per-job default and existing cgroup/RSS enforcement.
+Other classes use the 3 GB per-job fallback. The default hard limit is 8 GB per job.
+Generated policies reduce per-job limits and reservations when half the build budget is smaller.
+Generated Cargo jobs fit those hard limits within the default request ceiling.
 New policies reserve one quarter of measured RAM, rounded down, and assign the remainder to `memory_budget_bytes`.
 Capacity equals detected logical cores; maximum load is twice that count.
 Host owners can override generated values in `policy.json` or with `policy set`.
@@ -276,9 +277,11 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `max_queued_per_owner` | Positive queue cap override; absent/null uses ceil(maximum_units/4), minimum one. Running and terminal records are excluded. |
 | `owner_running_share` | Positive concurrent-unit share while another owner waits; absent/null uses ceil(capacity_units/active_owners). |
 | `tmpdir` | Temporary directory override; relative paths resolve from command cwd. Absent/null uses a short per-owner directory outside Git. |
-| `max_request_memory` | Positive explicit request ceiling in bytes; absent/null uses half `memory_budget_bytes`. `run --memory 16GiB` sets both reservation and hard cap without changing jobs or class defaults. Requires lease accounting and respects total budget and absolute class caps. |
+| `max_request_memory` | Maximum automatic or explicit hard cap; absent/null uses half the effective build budget. Explicit `--memory` requires lease accounting. |
+| `memory_expected_peak_percent` | Expected peak percentage of each hard cap in live admission; 1–100, default 100. |
+| `memory_cap_overcommit_percent` | Maximum summed caps relative to the effective build budget in live admission; 100–200, default 100. |
 | `memory_per_unit_bytes` | RAM budget charged per requested unit in `live_available` mode; optional in `lease_accounted` mode. |
-| `memory_reserve_bytes` | RAM retained outside build leases in `live_available` mode; optional in `lease_accounted` mode. |
+| `memory_reserve_bytes` | RAM retained outside builds by live admission and the aggregate slice ceiling; defaults to one quarter of RAM. |
 | `memory_admission` | `lease_accounted` (default) checks reservations against `memory_budget_bytes`; `live_available` checks measured available RAM. |
 | `memory_budget_bytes` | Total memory available to concurrent leases in `lease_accounted` mode. |
 | `memory_reserve_per_job_bytes` | Admission reservation per effective worker; default 3 GB. |
@@ -752,7 +755,9 @@ per-job hard limits keep their configured values.
 ## Aggregate build memory confinement
 
 Linux leases use a common user systemd slice for their durable state store.
-The slice has `MemoryMax=memory_budget_bytes`. Each lease's scope retains its
+The slice ceiling is the smaller of `memory_budget_bytes` and measured RAM minus
+`memory_reserve_bytes`. An absent budget uses RAM minus the reserve.
+Each lease's scope retains its
 own `MemoryMax` and `MemorySwapMax=0`. Slice names include the store identity,
 so an isolated state store cannot change a live store's ceiling.
 The runner updates the slice budget before launching each scoped command.
@@ -772,6 +777,29 @@ Native state requires reader version 3 after a write. The legacy coexistence
 projection preserves RSS history and slice metadata in its identity-bound
 sidecar. Drain older runners before upgrading outside that migration mode.
 Existing policies retain their values, with the new keys defaulted.
+
+### Live admission and build growth
+
+Live admission reserves each running build's unused expected peak before admitting another build.
+Expected peak is the hard cap multiplied by `memory_expected_peak_percent`, rounded up.
+Unused headroom is expected peak minus the latest measured usage, clamped at zero.
+Missing or failed measurements charge the entire expected peak.
+Admission requires available RAM to cover that headroom, the candidate's expected peak,
+and the larger of `memory_reserve_bytes` and `memory_available_floor_bytes`.
+The existing per-unit reserve check also applies.
+
+Summed running and candidate caps must fit the effective build budget multiplied by
+`memory_cap_overcommit_percent`, rounded down. Both percentages default to 100.
+Lower expected peaks or higher overcommit explicitly permit simultaneous growth beyond the budget;
+the enforced slice ceiling remains the final aggregate limit.
+Automatic and explicit requests above `max_request_memory` are refused with the requested and permitted bytes.
+
+Queue reasons `memory_growth_headroom` and `memory_cap_sum` report required bytes as `value`
+and available bytes or the cap-sum ceiling as `limit`. Equality passes.
+An impossible request waiting behind another request reports `memory_request_invalid` with its refusal numbers.
+Pressure gates keep requests queued and report PSI or paging measurements while pressure persists.
+Running builds keep their grants. Select `on_missing_cgroup=refuse` to require aggregate confinement;
+with watchdog fallback, `memory_slice_status` and each affected lease explicitly report missing aggregate enforcement.
 
 ### Protecting other services
 

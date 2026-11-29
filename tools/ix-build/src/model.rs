@@ -727,6 +727,87 @@ impl State {
             })
     }
 
+    /// Charge future growth against live RAM and bound aggregate hard-cap exposure.
+    /// Implements: FR-005-AC-4. Provenance: SWM-559.
+    fn live_memory_blocks(
+        &self,
+        request: &Request,
+        config: &Config,
+        sample: &HostSample,
+    ) -> Result<Vec<ix_build::wire::BlockObservation>> {
+        let cap = match crate::runtime::admission_memory_cap(
+            request,
+            config,
+            self.used().saturating_add(request.units),
+        ) {
+            Ok(cap) => cap,
+            Err(error) if error.code == ErrorCode::Request => {
+                // An impossible non-head request must not abort the queue's
+                // transaction while its head is temporarily blocked.
+                let diagnostic = error.failure.as_ref().map(|f| &f.diagnostic);
+                let number = |value: Option<&ix_build::wire::Value>, fallback| match value {
+                    Some(ix_build::wire::Value::Integer(bytes)) => *bytes as f64,
+                    Some(ix_build::wire::Value::Number(value)) => *value,
+                    _ => fallback,
+                };
+                return Ok(vec![ix_build::wire::BlockObservation {
+                    reason: "memory_request_invalid".into(),
+                    value: number(
+                        diagnostic.and_then(|d| d.measured_value.as_ref()),
+                        u64::MAX as f64,
+                    ),
+                    limit: number(diagnostic.and_then(|d| d.limit_value.as_ref()), 0.0),
+                    seconds: 0.0,
+                }]);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut caps = u128::from(cap);
+        let mut headroom = 0_u128;
+        for running in self.requests.iter().filter(|r| r.phase == Phase::Running) {
+            // An old uncapped grant cannot be treated as a zero-byte build.
+            let cap = running
+                .memory_cap_bytes
+                .unwrap_or(config.build_memory_limit().unwrap_or(u64::MAX));
+            caps += u128::from(cap);
+            let usage = if running.memory_sample_failures == 0 {
+                running
+                    .lease_record
+                    .as_ref()
+                    .and_then(|r| r.latest_memory_sample.as_ref())
+                    .map_or(0, |sample| sample.bytes)
+            } else {
+                0
+            };
+            headroom += u128::from(config.expected_memory_peak(cap).saturating_sub(usage));
+        }
+        let mut blocks = Vec::new();
+        let cap_limit = config.memory_cap_sum_limit();
+        if caps > u128::from(cap_limit) {
+            blocks.push(ix_build::wire::BlockObservation {
+                reason: "memory_cap_sum".into(),
+                value: caps as f64,
+                limit: cap_limit as f64,
+                seconds: 0.0,
+            });
+        }
+        let reserve = config
+            .memory_reserve_bytes
+            .max(config.memory_available_floor_bytes);
+        let needed = headroom + u128::from(config.expected_memory_peak(cap)) + u128::from(reserve);
+        // Missing available-memory telemetry must not authorize future growth.
+        let available = sample.memory_available_bytes.unwrap_or(0);
+        if needed > u128::from(available) {
+            blocks.push(ix_build::wire::BlockObservation {
+                reason: "memory_growth_headroom".into(),
+                value: needed as f64,
+                limit: available as f64,
+                seconds: 0.0,
+            });
+        }
+        Ok(blocks)
+    }
+
     pub(crate) fn event(
         &mut self,
         id: &RequestId,
@@ -897,6 +978,12 @@ impl State {
             if self.memory_used(config).saturating_add(cap) > budget {
                 return Ok(Some("memory_budget"));
             }
+        } else if let Some(block) = self.live_memory_blocks(request, config, sample)?.first() {
+            return Ok(Some(match block.reason.as_str() {
+                "memory_cap_sum" => "memory_cap_sum",
+                "memory_request_invalid" => "memory_request_invalid",
+                _ => "memory_growth_headroom",
+            }));
         }
         Ok(None)
     }
@@ -1049,6 +1136,11 @@ impl State {
                 f64::from(self.queue_position(id, config, clock).unwrap_or(1)),
                 1.0,
             );
+        }
+        if config.memory_admission == MemoryAdmissionMode::LiveAvailable
+            && let Some(sample) = sample
+        {
+            reasons.extend(self.live_memory_blocks(request, config, sample)?);
         }
         reasons.sort_by(|a, b| a.reason.cmp(&b.reason));
         Ok(reasons)
