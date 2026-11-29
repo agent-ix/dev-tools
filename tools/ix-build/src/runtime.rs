@@ -209,8 +209,10 @@ pub(crate) fn enqueue_with_memory(
                 )));
             }
             let (memory_cargo_jobs, memory_rust_test_threads, memory_parallelism) =
-                resolve_build_parallelism(
+                resolve_memory_parallelism(
                     config,
+                    class_name,
+                    memory.is_some(),
                     command,
                     caller_cargo_build_jobs.as_deref(),
                     caller_rust_test_threads.as_deref(),
@@ -362,11 +364,16 @@ fn requested_trace(
 ) -> ix_build::wire::RequestTrace {
     let (jobs, threads, _) =
         resolve_build_parallelism(config, command, jobs_env, threads_env, units, active_units);
-    let mut args = command.get(1..).unwrap_or_default().to_vec();
+    let invocation = cargo_invocation(command, jobs_env, threads_env);
+    let jobs_env = invocation.as_ref().map_or(jobs_env, |i| i.jobs);
+    let threads_env = invocation.as_ref().map_or(threads_env, |i| i.threads);
+    let start = invocation.as_ref().map_or(1, |i| i.index + 1);
+    let mut args = command.get(start..).unwrap_or_default().to_vec();
     let requested_jobs = clamp_argument(&mut args, &["--jobs", "-j"], false, None)
         .and_then(|argument| argument.value)
         .and_then(|value| u32::try_from(value).ok())
-        .or_else(|| jobs_env.and_then(|value| value.parse().ok()));
+        .or_else(|| jobs_env.and_then(|value| value.parse().ok()))
+        .or(jobs);
     let requested_threads = clamp_test_threads(&mut args, None)
         .and_then(|argument| argument.value)
         .and_then(|value| u32::try_from(value).ok())
@@ -484,8 +491,10 @@ pub(crate) fn admission_memory_cap(
         validate_request_memory_cap(config, &request.class, cap)?;
         return Ok(cap);
     }
-    let (_, _, jobs) = resolve_build_parallelism(
+    let (_, _, jobs) = resolve_memory_parallelism(
         config,
+        &request.class,
+        request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
         &request.command,
         request.caller_cargo_build_jobs.as_deref(),
         request.caller_rust_test_threads.as_deref(),
@@ -534,6 +543,85 @@ fn validate_memory_reservation(
     Ok(())
 }
 
+/// Child command behind an optional env prefix, retaining effective worker inputs.
+struct CommandInvocation<'a> {
+    index: usize,
+    jobs: Option<&'a str>,
+    threads: Option<&'a str>,
+}
+
+/// Inspect one argument vector consistently for estimation and child rewriting.
+/// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
+fn command_invocation<'a>(
+    command: &'a [String],
+    mut jobs: Option<&'a str>,
+    mut threads: Option<&'a str>,
+) -> Option<CommandInvocation<'a>> {
+    let basename = |value: &str| {
+        Path::new(value)
+            .file_name()
+            .map(|v| v.to_string_lossy().into_owned())
+    };
+    let mut index = 0;
+    if basename(command.first()?).as_deref() == Some("env") {
+        index = 1;
+        let mut options = true;
+        while let Some(argument) = command.get(index) {
+            let unset = if options && (argument == "-u" || argument == "--unset") {
+                index += 1;
+                Some(command.get(index)?.as_str())
+            } else if options {
+                argument
+                    .strip_prefix("--unset=")
+                    .or_else(|| argument.strip_prefix("-u").filter(|v| !v.is_empty()))
+            } else {
+                None
+            };
+            if let Some(key) = unset {
+                match key {
+                    "CARGO_BUILD_JOBS" => jobs = None,
+                    "RUST_TEST_THREADS" => threads = None,
+                    _ => {}
+                }
+            } else if options
+                && (argument == "-i" || argument == "--ignore-environment" || argument == "-")
+            {
+                jobs = None;
+                threads = None;
+            } else if options && argument == "--" {
+                options = false;
+            } else if let Some((key, value)) = argument.split_once('=') {
+                match key {
+                    "CARGO_BUILD_JOBS" => jobs = Some(value),
+                    "RUST_TEST_THREADS" => threads = Some(value),
+                    _ => {}
+                }
+            } else {
+                break;
+            }
+            index += 1;
+        }
+    }
+    command.get(index)?;
+    Some(CommandInvocation {
+        index,
+        jobs,
+        threads,
+    })
+}
+
+fn cargo_invocation<'a>(
+    command: &'a [String],
+    jobs: Option<&'a str>,
+    threads: Option<&'a str>,
+) -> Option<CommandInvocation<'a>> {
+    let invocation = command_invocation(command, jobs, threads)?;
+    Path::new(command.get(invocation.index)?)
+        .file_name()
+        .is_some_and(|name| name == "cargo")
+        .then_some(invocation)
+}
+
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 fn resolve_build_parallelism(
     config: &crate::config::Config,
@@ -543,13 +631,14 @@ fn resolve_build_parallelism(
     units: u32,
     active_units: u32,
 ) -> (Option<u32>, Option<u32>, u32) {
-    let is_cargo = command
-        .first()
-        .and_then(|program| std::path::Path::new(program).file_name())
-        .is_some_and(|name| name == "cargo");
+    let invocation = cargo_invocation(command, caller_cargo_build_jobs, caller_rust_test_threads);
+    let is_cargo = invocation.is_some();
     let mut bounded_config = config.clone();
-    let mut arguments = if is_cargo {
-        command.get(1..).unwrap_or_default().to_vec()
+    let mut arguments = if let Some(invocation) = &invocation {
+        command
+            .get(invocation.index + 1..)
+            .unwrap_or_default()
+            .to_vec()
     } else {
         bounded_config.cargo_build_jobs = Some(units);
         bounded_config.rust_test_threads = Some(units);
@@ -558,8 +647,16 @@ fn resolve_build_parallelism(
     let prepared = prepare_build_environment(
         &bounded_config,
         &mut arguments,
-        caller_cargo_build_jobs,
-        caller_rust_test_threads,
+        invocation.as_ref().and_then(|i| i.jobs).or(if is_cargo {
+            None
+        } else {
+            caller_cargo_build_jobs
+        }),
+        invocation.as_ref().and_then(|i| i.threads).or(if is_cargo {
+            None
+        } else {
+            caller_rust_test_threads
+        }),
         if is_cargo { active_units } else { 1 },
     );
     if is_cargo {
@@ -569,6 +666,45 @@ fn resolve_build_parallelism(
     } else {
         (None, prepared.record.rust_test_threads, units)
     }
+}
+
+/// Fit automatic workers before allocation, preserving explicit total-memory sizing.
+/// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
+#[allow(clippy::too_many_arguments)]
+fn resolve_memory_parallelism(
+    config: &Config,
+    class: &str,
+    explicit_memory: bool,
+    command: &[String],
+    jobs_env: Option<&str>,
+    threads_env: Option<&str>,
+    units: u32,
+    active_units: u32,
+) -> (Option<u32>, Option<u32>, u32) {
+    let (jobs, threads, parallelism) =
+        resolve_build_parallelism(config, command, jobs_env, threads_env, units, active_units);
+    if explicit_memory || jobs.is_none() {
+        return (jobs, threads, parallelism);
+    }
+    let per_job = config
+        .memory_per_job_by_class
+        .get(class)
+        .copied()
+        .unwrap_or(config.memory_limit_per_job_bytes);
+    let ceiling = config.request_memory_cap().unwrap_or(0).min(
+        config
+            .memory_cap_by_class
+            .get(class)
+            .copied()
+            .unwrap_or(u64::MAX),
+    );
+    // Keep one worker so the normal validator reports the precise impossible limit.
+    let maximum = u32::try_from(ceiling / per_job.max(1))
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let jobs = jobs.map(|jobs| jobs.min(maximum));
+    let threads = threads.map(|threads| threads.min(maximum));
+    (jobs, threads, jobs.unwrap_or(1))
 }
 
 /// Reservation evaluated with the jobs that would be granted now, not at enqueue.
@@ -585,8 +721,10 @@ pub(crate) fn admission_reservation(
     {
         return Ok(request.reservation_bytes());
     }
-    let (_, _, jobs) = resolve_build_parallelism(
+    let (_, _, jobs) = resolve_memory_parallelism(
         config,
+        &request.class,
+        request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
         &request.command,
         request.caller_cargo_build_jobs.as_deref(),
         request.caller_rust_test_threads.as_deref(),
@@ -615,10 +753,38 @@ fn validate_parallelism_input(
     cargo_jobs_environment: Option<&str>,
     test_threads_environment: Option<&str>,
 ) -> Result<()> {
-    let is_cargo = command
+    let invocation = cargo_invocation(command, cargo_jobs_environment, test_threads_environment);
+    if command
         .first()
-        .and_then(|program| std::path::Path::new(program).file_name())
-        .is_some_and(|name| name == "cargo");
+        .and_then(|p| Path::new(p).file_name())
+        .is_some_and(|p| p == "env")
+    {
+        let parsed = command_invocation(command, cargo_jobs_environment, test_threads_environment);
+        let cargo_intent = command.iter().skip(1).any(|arg| {
+            arg.split_whitespace().next().is_some_and(|word| {
+                Path::new(word)
+                    .file_name()
+                    .is_some_and(|name| name == "cargo")
+            })
+        });
+        if cargo_intent
+            && parsed
+                .as_ref()
+                .is_none_or(|i| command.get(i.index).is_some_and(|arg| arg.starts_with('-')))
+        {
+            return Err(Error::new(
+                ErrorCode::Request,
+                "unsupported env prefix; use assignments, -u/--unset, -i/--ignore-environment or -- before the command",
+            ));
+        }
+    }
+    let is_cargo = invocation.is_some();
+    let cargo_jobs_environment = invocation
+        .as_ref()
+        .map_or(cargo_jobs_environment, |i| i.jobs);
+    let test_threads_environment = invocation
+        .as_ref()
+        .map_or(test_threads_environment, |i| i.threads);
     let invalid_jobs = || {
         Error::new(
             ErrorCode::Request,
@@ -645,7 +811,9 @@ fn validate_parallelism_input(
     if !is_cargo {
         return Ok(());
     }
-    let arguments = command.get(1..).unwrap_or_default();
+    let arguments = command
+        .get(invocation.as_ref().map_or(1, |i| i.index + 1)..)
+        .unwrap_or_default();
     let end = arguments
         .iter()
         .position(|argument| argument == "--")
@@ -676,9 +844,9 @@ fn validate_parallelism_input(
         }
         index += 1;
     }
-    let separator = arguments.iter().position(|argument| argument == "--");
-    if let Some(separator) = separator {
-        let after = &arguments[separator + 1..];
+    {
+        // nextest consumes this option before --; libtest consumes it after.
+        let after = arguments;
         let mut index = 0;
         while index < after.len() {
             if after[index] == "--test-threads" {
@@ -705,44 +873,63 @@ fn validate_parallelism_input(
 fn prepare_request_environment(
     config: &crate::config::Config,
     request: &Request,
-    arguments: &mut [String],
+    arguments: &mut Vec<String>,
     active_units: u32,
 ) -> PreparedBuildEnvironment {
-    if let Some(parallelism) = request.memory_parallelism {
-        let is_cargo = request
-            .command
-            .first()
-            .and_then(|program| std::path::Path::new(program).file_name())
-            .is_some_and(|name| name == "cargo");
-        let mut reserved_config = config.clone();
+    let invocation = cargo_invocation(
+        &request.command,
+        request.caller_cargo_build_jobs.as_deref(),
+        request.caller_rust_test_threads.as_deref(),
+    );
+    let mut reserved_config = config.clone();
+    let mut no_arguments = Vec::new();
+    let (settings, pressure) = if let Some(parallelism) = request.memory_parallelism {
         reserved_config.cargo_build_jobs = Some(request.memory_cargo_jobs.unwrap_or(parallelism));
-        reserved_config.rust_test_threads = if is_cargo {
+        reserved_config.rust_test_threads = if invocation.is_some() {
             request.memory_rust_test_threads
         } else {
             Some(parallelism)
         };
-        let mut no_arguments = Vec::new();
-        let environment_arguments = if is_cargo {
-            arguments
-        } else {
-            no_arguments.as_mut_slice()
-        };
-        prepare_build_environment(
-            &reserved_config,
-            environment_arguments,
-            request.caller_cargo_build_jobs.as_deref(),
-            request.caller_rust_test_threads.as_deref(),
-            1,
-        )
+        (&reserved_config, 1)
     } else {
-        prepare_build_environment(
-            config,
-            arguments,
-            request.caller_cargo_build_jobs.as_deref(),
-            request.caller_rust_test_threads.as_deref(),
-            active_units,
-        )
+        (config, active_units)
+    };
+    let environment_arguments = if let Some(invocation) = &invocation {
+        &mut arguments[invocation.index..]
+    } else if request.memory_parallelism.is_some() {
+        no_arguments.as_mut_slice()
+    } else {
+        arguments.as_mut_slice()
+    };
+    let prepared = prepare_build_environment(
+        settings,
+        environment_arguments,
+        invocation
+            .as_ref()
+            .map_or(request.caller_cargo_build_jobs.as_deref(), |i| i.jobs),
+        invocation
+            .as_ref()
+            .map_or(request.caller_rust_test_threads.as_deref(), |i| i.threads),
+        pressure,
+    );
+    if let Some(invocation) = invocation
+        && invocation.index > 0
+    {
+        // env applies its assignments after Command::env, so put the frozen
+        // grant last in its prefix, after any caller assignments or unsets.
+        let mut grants = vec!["IX_BUILD_LEASE=1".to_owned()];
+        if let Some(real_cargo) = &config.real_cargo {
+            grants.push(format!("IX_BUILD_REAL_CARGO={}", real_cargo.display()));
+        }
+        if let Some(value) = &prepared.cargo_build_jobs_env {
+            grants.push(format!("CARGO_BUILD_JOBS={value}"));
+        }
+        if let Some(value) = &prepared.rust_test_threads_env {
+            grants.push(format!("RUST_TEST_THREADS={value}"));
+        }
+        arguments.splice(invocation.index - 1..invocation.index - 1, grants);
     }
+    prepared
 }
 
 pub(crate) fn priority_for_class(store: &Store, class: &str) -> Result<u32> {
@@ -888,6 +1075,23 @@ fn launch_worker(
 /// Redacted snapshot suitable for deterministic monitoring consumers.
 #[derive(Serialize)]
 pub struct Report {
+    /// Effective memory admission mode.
+    pub memory_admission: crate::config::MemoryAdmissionMode,
+    /// Whether the reservation sum is bounded by memory_budget_bytes.
+    pub memory_budget_enforced: bool,
+    /// Mode-specific description of the budget and protections.
+    pub memory_budget_status: &'static str,
+    /// Configured budget retained independently of enforcement mode.
+    pub memory_configured_budget_bytes: Option<u64>,
+    /// Allowed aggregate hard-cap exposure as a percentage of the build budget.
+    pub memory_cap_overcommit_percent: u32,
+    /// Expected peak percentage charged for future growth in live mode.
+    pub memory_expected_peak_percent: u32,
+    /// Effective aggregate hard-cap ceiling for live admission.
+    pub memory_cap_sum_limit_bytes: u64,
+    /// Running hard-cap exposure and latest measured usage.
+    #[serde(flatten)]
+    pub active_memory: crate::model::ActiveMemory,
     /// Shared user slice for build scopes.
     pub memory_slice: String,
     /// Configured aggregate slice ceiling.
@@ -904,7 +1108,7 @@ pub struct Report {
     pub memory_reserve_per_job_effective: std::collections::BTreeMap<String, u64>,
     /// Sum of reservations held by active leases.
     pub memory_reserved_bytes: u64,
-    /// Whole host admission budget for comparison with active and head reservations.
+    /// Enforced reservation budget; null in live_available mode.
     pub memory_budget_bytes: Option<u64>,
     /// Durable admission hold; queued identity and ordering remain unchanged.
     pub queue_hold: Option<crate::queue::Hold>,
@@ -1219,9 +1423,14 @@ fn status_with_clock(
     };
     let positions = state.queue_positions(&config, clock);
     let used = state.used();
-    let free_budget = config
-        .memory_budget_bytes
-        .map(|budget| budget.saturating_sub(state.memory_used(&config)));
+    let free_budget = (config.memory_admission
+        == crate::config::MemoryAdmissionMode::LeaseAccounted)
+        .then_some(
+            config
+                .memory_budget_bytes
+                .map(|budget| budget.saturating_sub(state.memory_used(&config))),
+        )
+        .flatten();
     let requests = state
         .requests
         .iter()
@@ -1291,6 +1500,22 @@ fn status_with_clock(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Report {
+        memory_admission: config.memory_admission,
+        memory_budget_enforced: config.memory_admission
+            == crate::config::MemoryAdmissionMode::LeaseAccounted,
+        memory_budget_status: match config.memory_admission {
+            crate::config::MemoryAdmissionMode::LeaseAccounted => {
+                "enforced: active admission reservations plus candidate must fit the budget"
+            }
+            crate::config::MemoryAdmissionMode::LiveAvailable => {
+                "reservation budget not enforced: available RAM, unused expected growth, cap-sum ceiling, reserve, floor and PSI/swap gates protect admission; see memory_slice_status for aggregate enforcement"
+            }
+        },
+        memory_configured_budget_bytes: config.memory_budget_bytes,
+        memory_cap_overcommit_percent: config.memory_cap_overcommit_percent,
+        memory_expected_peak_percent: config.memory_expected_peak_percent,
+        memory_cap_sum_limit_bytes: config.memory_cap_sum_limit(),
+        active_memory: state.active_memory(),
         memory_slice: crate::build_slice::name(&state.store_id),
         memory_slice_limit_bytes: config.build_memory_limit(),
         memory_slice_status: if state.requests.iter().any(|r| {
@@ -1336,7 +1561,10 @@ fn status_with_clock(
             .map(|class| (class.clone(), state.memory_history.per_job(class, &config)))
             .collect(),
         memory_reserved_bytes: state.memory_used(&config),
-        memory_budget_bytes: config.memory_budget_bytes,
+        memory_budget_bytes: (config.memory_admission
+            == crate::config::MemoryAdmissionMode::LeaseAccounted)
+            .then_some(config.memory_budget_bytes)
+            .flatten(),
         queue_hold: store.queue_hold()?,
         queue_hold_age_ms: store.queue_hold()?.map(|h| now.saturating_sub(h.since_ms)),
         queue_hold_waiting_for: if store.queue_hold()?.is_some() {
@@ -1580,6 +1808,7 @@ pub(crate) fn wait(
 ) -> Result<(i32, Option<String>)> {
     let mut last_snapshot = None;
     let mut observed = None;
+    let mut reported_jobs = false;
     loop {
         let mut active = Vec::new();
         for mut worker in workers {
@@ -1598,8 +1827,30 @@ pub(crate) fn wait(
                 })
             });
         if refresh {
-            let (state, _) = store.snapshot()?;
+            let (state, config) = store.snapshot()?;
             let request = state.find(id)?;
+            if !reported_jobs
+                && let Some(granted) = request
+                    .lease_record
+                    .as_ref()
+                    .and_then(|r| r.cargo_build_jobs)
+            {
+                if let Some(requested) = request.trace.requested_jobs
+                    && requested > granted
+                {
+                    eprintln!(
+                        "ix-build: request={} jobs requested={requested} granted={granted} limit=policy.max_request_memory={} class_cap={}",
+                        id.0,
+                        config.request_memory_cap().unwrap_or(0),
+                        config
+                            .memory_cap_by_class
+                            .get(&request.class)
+                            .copied()
+                            .unwrap_or(u64::MAX)
+                    );
+                }
+                reported_jobs = true;
+            }
             let code = match request.phase {
                 Phase::Queued | Phase::Running => None,
                 Phase::TimedOut => Some(124),
@@ -1883,8 +2134,10 @@ fn refuse_impossible_request(
     clock: u64,
 ) -> Result<bool> {
     let request = state.find(id)?;
-    let (_, _, jobs) = resolve_build_parallelism(
+    let (_, _, jobs) = resolve_memory_parallelism(
         config,
+        &request.class,
+        request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
         &request.command,
         request.caller_cargo_build_jobs.as_deref(),
         request.caller_rust_test_threads.as_deref(),
@@ -1946,8 +2199,10 @@ fn allocate_request_memory(
     let measured_per_job = state.memory_history.per_job(&state.find(id)?.class, config);
     let request = state.find_mut(id)?;
     if request.memory_parallelism.is_some() || request.memory_cap_bytes.is_none() {
-        let (jobs, threads, parallelism) = resolve_build_parallelism(
+        let (jobs, threads, parallelism) = resolve_memory_parallelism(
             config,
+            &request.class,
+            request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
             &request.command,
             request.caller_cargo_build_jobs.as_deref(),
             request.caller_rust_test_threads.as_deref(),
@@ -3580,10 +3835,15 @@ fn clamp_argument(
     } else {
         (0, separator.unwrap_or(arguments.len()))
     };
+    let mut found = None;
+    let mut any_clamped = false;
     for index in start..end {
         for option in options {
             if arguments[index] == *option {
-                return Some(clamp_separate_argument(arguments, index, maximum));
+                let value = clamp_separate_argument(arguments, index, maximum);
+                any_clamped |= value.clamped;
+                found = Some(value);
+                break;
             }
             if let Some(raw) = arguments[index].strip_prefix(&format!("{option}=")) {
                 let parsed = raw.parse::<u64>().ok();
@@ -3592,11 +3852,13 @@ fn clamp_argument(
                 if clamped {
                     arguments[index] = format!("{option}={}", maximum.unwrap_or_default());
                 }
-                return Some(ArgumentLimit {
+                any_clamped |= clamped;
+                found = Some(ArgumentLimit {
                     value: parsed
                         .map(|value| maximum.map_or(value, |max| value.min(u64::from(max)))),
-                    clamped,
+                    clamped: any_clamped,
                 });
+                break;
             }
             if *option == "-j"
                 && let Some(raw) = arguments[index].strip_prefix("-j")
@@ -3609,15 +3871,20 @@ fn clamp_argument(
                 if clamped {
                     arguments[index] = format!("-j{}", maximum.unwrap_or_default());
                 }
-                return Some(ArgumentLimit {
+                any_clamped |= clamped;
+                found = Some(ArgumentLimit {
                     value: parsed
                         .map(|value| maximum.map_or(value, |max| value.min(u64::from(max)))),
-                    clamped,
+                    clamped: any_clamped,
                 });
+                break;
             }
         }
     }
-    None
+    found.map(|mut value| {
+        value.clamped = any_clamped;
+        value
+    })
 }
 
 fn clamp_separate_argument(
@@ -3654,27 +3921,18 @@ fn to_u32(value: u64) -> Option<u32> {
     u32::try_from(value).ok()
 }
 
+/// Apply every occurrence on both sides of Cargo's test-binary separator.
+/// Implements: FR-015-AC-8. Provenance: SWM-564.
 fn clamp_test_threads(arguments: &mut [String], maximum: Option<u32>) -> Option<ArgumentLimit> {
-    let separator = arguments.iter().position(|argument| argument == "--");
-    let start = separator.map_or(0, |index| index.saturating_add(1));
-    for index in start..arguments.len() {
-        if arguments[index] == "--test-threads" {
-            return Some(clamp_separate_argument(arguments, index, maximum));
+    let before = clamp_argument(arguments, &["--test-threads"], false, maximum);
+    let after = clamp_argument(arguments, &["--test-threads"], true, maximum);
+    match (before, after) {
+        (Some(before), Some(mut after)) => {
+            after.clamped |= before.clamped;
+            Some(after)
         }
-        if let Some(raw) = arguments[index].strip_prefix("--test-threads=") {
-            let parsed = raw.parse::<u64>().ok();
-            let clamped =
-                parsed.is_some_and(|value| maximum.is_some_and(|max| value > u64::from(max)));
-            if clamped {
-                arguments[index] = format!("--test-threads={}", maximum.unwrap_or_default());
-            }
-            return Some(ArgumentLimit {
-                value: parsed.map(|value| maximum.map_or(value, |max| value.min(u64::from(max)))),
-                clamped,
-            });
-        }
+        (before, after) => after.or(before),
     }
-    None
 }
 
 fn apply_incremental_environment(

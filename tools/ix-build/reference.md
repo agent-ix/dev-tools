@@ -817,3 +817,48 @@ OOMScoreAdjust=-500
 limits. `OOMScoreAdjust` changes the kernel's victim preference. Host owners
 choose values for each service and apply the drop-in through their host
 configuration. ix-build installs neither this snippet nor service changes.
+
+Automatic Cargo jobs from `-j`/`--jobs`, `CARGO_BUILD_JOBS`, or policy defaults
+are reduced to fit the effective per-request and class hard-cap ceilings.
+The fitted count is frozen at grant and applied to Cargo arguments and its
+worker environment, including nextest and test-thread limits. The caller sees
+`jobs requested=N granted=M` with the effective ceiling when jobs are reduced.
+Only a ceiling smaller than one automatic job causes a hard-cap refusal.
+An explicit `--memory` remains a total reservation and cap independent of
+per-job estimates; its existing validation and worker policy still apply.
+
+Status includes `memory_admission`, `memory_budget_enforced`, and
+`memory_budget_status`. In `live_available`, `memory_budget_bytes` and each
+request's `memory_free_budget_bytes` are null: the reservation-sum budget is
+not enforced. `memory_configured_budget_bytes` retains its configured value.
+`memory_reserved_bytes` remains the reservation sum for compatibility;
+`memory_hard_cap_sum_bytes` names the running hard-cap exposure separately.
+
+`memory_current_usage_bytes` sums the latest valid watchdog observations,
+which watchdogs collect at intervals. It is null if any running tree
+has no valid observation. `memory_sampled_usage_bytes` gives the known partial
+sum and `memory_unsampled_running` counts the missing trees. These fields
+never substitute configured caps for unavailable measurements. Linux samples
+use proportional anonymous memory where readable, with resident set size (RSS)
+fallbacks; macOS uses RSS.
+
+Status and metrics expose the effective request ceiling, cap-overcommit and
+expected-peak percentages. The `ix_build_memory_admission_info` gauge and
+memory policy gauges carry `memory_admission`. Reservation-budget used/total
+gauges are emitted only in `lease_accounted`; the configured-budget gauge
+and `ix_build_memory_budget_enforced` make the other mode explicit. Hard-cap,
+measured-usage and unsampled-tree gauges mirror the status fields.
+
+Live admission protects host memory with available-memory reserve and floor,
+pressure stall information (PSI) and swap gates, unused expected-growth accounting, and a bounded hard-cap sum.
+Overcommitted caps or expected peaks below 100% still permit simultaneous
+growth beyond available memory. Aggregate kernel confinement protects the host
+only when the reported slice is enforced; the RSS watchdog fallback enforces
+individual caps and cannot promise aggregate confinement.
+
+The same fitting applies to `env TMPDIR=/tmp cargo test -j 4 --
+--test-threads=4`. The `env` prefix supports assignments, `-u`/`--unset`,
+`-i`/`--ignore-environment`, and `--`. Frozen worker settings are applied after
+caller assignments and unsets. For Cargo commands, unsupported prefix options
+such as `env -S` are rejected explicitly. Arguments after a non-Cargo child are left to that
+child's own parser.

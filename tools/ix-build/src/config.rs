@@ -25,6 +25,15 @@ pub(crate) enum MemoryAdmissionMode {
     LeaseAccounted,
 }
 
+impl MemoryAdmissionMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::LiveAvailable => "live_available",
+            Self::LeaseAccounted => "lease_accounted",
+        }
+    }
+}
+
 /// Action to take when a Linux user systemd scope cannot be started.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

@@ -15,6 +15,19 @@ use crate::metrics::MetricsState;
 #[serde(transparent)]
 pub struct RequestId(pub String);
 
+/// Shared read-only memory totals for status and metric writers.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct ActiveMemory {
+    /// Sum of running hard caps; this is exposure, not measured usage.
+    pub memory_hard_cap_sum_bytes: u64,
+    /// Latest watchdog usage summed only when every running tree has a sample.
+    pub memory_current_usage_bytes: Option<u64>,
+    /// Sum of available latest watchdog samples, possibly incomplete.
+    pub memory_sampled_usage_bytes: u64,
+    /// Running trees without a valid latest watchdog observation.
+    pub memory_unsampled_running: u32,
+}
+
 fn default_request_class() -> String {
     "periodic".to_owned()
 }
@@ -716,6 +729,32 @@ impl State {
             .iter()
             .filter(|request| request.phase == Phase::Running)
             .fold(0_u32, |sum, request| sum.saturating_add(request.units))
+    }
+
+    /// Sum active caps and the latest available watchdog observations separately.
+    /// Implements: FR-005-AC-1. Provenance: SWM-558.
+    pub(crate) fn active_memory(&self) -> ActiveMemory {
+        let mut totals = ActiveMemory::default();
+        for request in self.requests.iter().filter(|r| r.phase == Phase::Running) {
+            totals.memory_hard_cap_sum_bytes = totals
+                .memory_hard_cap_sum_bytes
+                .saturating_add(request.memory_cap_bytes.unwrap_or(0));
+            let sample = request
+                .lease_record
+                .as_ref()
+                .and_then(|r| r.latest_memory_sample.as_ref())
+                .filter(|_| request.memory_sample_failures == 0);
+            if let Some(sample) = sample {
+                totals.memory_sampled_usage_bytes = totals
+                    .memory_sampled_usage_bytes
+                    .saturating_add(sample.bytes);
+            } else {
+                totals.memory_unsampled_running += 1;
+            }
+        }
+        totals.memory_current_usage_bytes =
+            (totals.memory_unsampled_running == 0).then_some(totals.memory_sampled_usage_bytes);
+        totals
     }
 
     pub(crate) fn memory_used(&self, _config: &Config) -> u64 {
