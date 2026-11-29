@@ -68,6 +68,8 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
             .env_remove("IX_BUILD_CONFIG")
             .env_remove("LOCKED_BUILD_CONFIG")
             .env("KACHE_LOCAL_ONLY", "1")
+            .env("CARGO_BUILD_JOBS", "4")
+            .env("RUST_TEST_THREADS", "4")
             .env("RUSTC_WRAPPER", "/missing/inherited-wrapper")
             .output()?;
         assert!(
