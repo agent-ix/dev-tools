@@ -6,6 +6,112 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-580.
+#[test]
+fn status_reports_worker_readiness_until_matching_claim_is_registered() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let worker = ProcessIdentity {
+        pid: 123,
+        started_seconds: 7,
+    };
+    let fence = claim_worker(&store, &id, &worker)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
+    let (state, _) = store.snapshot()?;
+    let mut claim = crate::model::WorkerClaim {
+        protocol: 2,
+        store_id: state.store_id.clone(),
+        request_id: id.clone(),
+        generation: fence.generation,
+        launcher: worker.clone(),
+        pid_namespace: None,
+        worker: Some(worker),
+    };
+    for matching in [None, Some(false), Some(true)] {
+        if let Some(matching) = matching {
+            claim.generation = fence.generation + u64::from(!matching);
+            store.write_claim(&claim)?;
+        }
+        let report = status(&store)?;
+        let request = &report.requests[0];
+        if matching == Some(true) {
+            assert_eq!(request.reason, None);
+            assert!(request.current_blocked_reasons.is_empty());
+        } else {
+            assert_eq!(
+                request.reason.as_deref(),
+                Some("legacy_worker_requires_reattach")
+            );
+            assert!(
+                request
+                    .current_blocked_reasons
+                    .iter()
+                    .any(|r| r.reason == "legacy_worker_requires_reattach")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-580.
+#[test]
+fn status_separates_current_policy_blocks_from_accumulated_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    fixture_available_memory(&store, 15_000_000_000)?;
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.observe_blocks(
+            vec![ix_build::wire::BlockObservation {
+                reason: "memory_reserve".into(),
+                value: 14_000_000_000.0,
+                limit: 20_000_000_000.0,
+                seconds: 70.0,
+            }],
+            clock_ms()?,
+        );
+        request.reason = Some("memory_reserve".into());
+        Ok(())
+    })?;
+    let mut config = Config::read(&store.config_path)?;
+    config.memory_reserve_bytes = 8_000_000_000;
+    config.memory_limit_per_job_bytes = 100;
+    config.memory_reserve_per_job_bytes = 100;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let before = std::fs::read(store.path.join("state.json"))?;
+    let report = status(&store)?;
+    let request = &report.requests[0];
+    assert!(
+        request.current_blocked_reasons.is_empty(),
+        "{:?}",
+        request.current_blocked_reasons
+    );
+    assert_eq!(request.reason, None);
+    assert_eq!(
+        request.historical_blocked_reasons[0].limit,
+        20_000_000_000.0
+    );
+    assert!(request.historical_blocked_reasons[0].seconds >= 70.0);
+    assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
+    config.memory_reserve_bytes = 16_000_000_000;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let report = status(&store)?;
+    let current = report.requests[0]
+        .current_blocked_reasons
+        .iter()
+        .find(|r| r.reason == "memory_reserve")
+        .ok_or_else(|| Error::new(ErrorCode::State, "current reserve blocker missing"))?;
+    assert_eq!(current.limit, 16_000_000_001.0);
+    assert_eq!(current.seconds, 0.0);
+    assert_eq!(
+        report.requests[0].historical_blocked_reasons[0].limit,
+        20_000_000_000.0
+    );
+    Ok(())
+}
+
 /// Provenance: SWM-421. Trace: FR-005-AC-4
 #[test]
 fn scope_probe_and_launch_require_the_same_oom_policy() {

@@ -3,6 +3,40 @@
 
 use super::*;
 
+/// Trace: FR-005-AC-4. Provenance: SWM-580.
+#[test]
+fn aged_owner_share_blocked_head_does_not_reserve_against_other_owners() -> Result<()> {
+    let mut config = policy();
+    config.capacity_units = 16;
+    config.owner_running_share = Some(2);
+    let mut running = request(1, 0, 2, 0);
+    running.owner = "busy".into();
+    running.phase = Phase::Running;
+    running.started_at_ms = Some(100);
+    let mut aged = request(2, 1, 1, 0);
+    aged.owner = "busy".into();
+    let mut other = request(3, 2, 1, 450);
+    other.owner = "other".into();
+    let mut state = state(vec![running, aged, other]);
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        Some("owner_share")
+    );
+    assert_eq!(
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 500)?,
+        None
+    );
+    // Once its owner falls below share, the aged request wins even though
+    // the other owner has never had a grant. It then fits all safety gates.
+    state.requests[0].units = 1;
+    assert_eq!(state.next(&config, 500).map(|r| r.sequence), Some(2));
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        None
+    );
+    Ok(())
+}
+
 /// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-581.
 #[test]
 fn observed_exit_outranks_supervision_loss_diagnostic() -> Result<()> {
@@ -831,16 +865,16 @@ fn owner_share_reserves_capacity_for_large_waiter() -> Result<()> {
     waiting.owner = "waiting".into();
     let mut state = state(vec![first, more, waiting]);
     assert_eq!(
-        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 500)?,
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 300)?,
         Some("owner_share")
     );
     assert_eq!(
-        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 500)?,
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 300)?,
         Some("capacity_occupied")
     );
     state.requests[0].phase = Phase::Succeeded;
     assert_eq!(
-        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 500)?,
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&sample()), 500, 300)?,
         None
     );
     Ok(())
@@ -866,7 +900,7 @@ fn owner_turn_uses_grant_time_instead_of_enqueue_order() {
     b.owner = "b".into();
     let state = state(vec![old_a, old_b, a, b]);
     assert_eq!(
-        state.next(&config, 500).map(|r| r.id.0.as_str()),
+        state.next(&config, 300).map(|r| r.id.0.as_str()),
         Some("r101")
     );
 }

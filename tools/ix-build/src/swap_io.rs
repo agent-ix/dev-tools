@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Bounded swap-activity windows shared by the scheduler and read-only status.
 
-use crate::config::{Config, HostSample, SAMPLE_MAX_AGE_MS};
+use crate::config::{Config, HostSample};
 use crate::error::{Error, ErrorCode, Result};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,7 @@ struct Window {
 }
 
 impl Window {
+    /// Implements: FR-005-AC-4. Provenance: SWM-580.
     fn observe(
         &mut self,
         boot_id: &str,
@@ -62,8 +63,6 @@ impl Window {
         let delta_out = counters.pswpout.checked_sub(self.counters.pswpout);
         if self.boot_id != boot_id
             || now < self.started_ms
-            || self.window_ms != window_ms
-            || elapsed > window_ms.saturating_add(SAMPLE_MAX_AGE_MS)
             || delta_in.is_none()
             || delta_out.is_none()
         {
@@ -81,6 +80,7 @@ impl Window {
             self.started_ms = now;
             self.counters = counters;
         }
+        self.window_ms = window_ms;
         self.rate
     }
 }
@@ -143,6 +143,73 @@ fn supplement(
 mod tests {
     use super::*;
     use crate::memory_pressure::MemoryPressure;
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-580.
+    #[test]
+    fn swap_windows_resolve_after_long_gaps_and_policy_window_changes() {
+        let mut window = Window {
+            boot_id: "boot".into(),
+            window_ms: 10_000,
+            started_ms: 0,
+            counters: Counters {
+                pswpin: 100,
+                pswpout: 200,
+            },
+            rate: None,
+        };
+        // Writers with different policy snapshots must not restart warm-up.
+        assert_eq!(
+            window.observe(
+                "boot",
+                5_000,
+                20_000,
+                Counters {
+                    pswpin: 100,
+                    pswpout: 200
+                }
+            ),
+            None
+        );
+        assert_eq!(window.started_ms, 0);
+        // Titan's 18 pages over a delayed 25s observation is quiet, not pending.
+        assert_eq!(
+            window.observe(
+                "boot",
+                25_000,
+                10_000,
+                Counters {
+                    pswpin: 109,
+                    pswpout: 209
+                }
+            ),
+            Some(0.72)
+        );
+        assert_eq!(
+            window.observe(
+                "boot",
+                95_000,
+                10_000,
+                Counters {
+                    pswpin: 109,
+                    pswpout: 209
+                }
+            ),
+            Some(0.0)
+        );
+        // A delayed window still detects real pressure and never fabricates zero.
+        assert_eq!(
+            window.observe(
+                "boot",
+                120_000,
+                20_000,
+                Counters {
+                    pswpin: 50_109,
+                    pswpout: 209
+                }
+            ),
+            Some(2000.0)
+        );
+    }
 
     /// Trace: FR-005-AC-1, FR-005-AC-4, FR-015-AC-8. Provenance: SWM-502.
     #[test]
@@ -254,14 +321,12 @@ mod tests {
 
     /// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-502.
     #[test]
-    fn swap_windows_reset_on_boot_clock_counter_window_changes_and_long_gaps() {
+    fn swap_windows_reset_on_boot_clock_and_counter_changes() {
         for (boot, now, window_ms, input, output) in [
             ("new-boot", 11_000, 10_000, 100, 200),
             ("boot", 999, 10_000, 100, 200),
-            ("boot", 11_000, 1000, 100, 200),
             ("boot", 11_000, 10_000, 99, 200),
             ("boot", 11_000, 10_000, 100, 199),
-            ("boot", 16_001, 10_000, 100, 200),
         ] {
             let mut window = Window {
                 boot_id: "boot".into(),

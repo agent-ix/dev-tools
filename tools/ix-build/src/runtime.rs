@@ -1270,6 +1270,10 @@ pub struct Report {
 /// One redacted request, including exact wait/hold ages and uncertainty.
 #[derive(Serialize)]
 pub struct RequestReport {
+    /// Blockers recomputed from the current policy and host sample; no history.
+    pub current_blocked_reasons: Vec<ix_build::wire::BlockObservation>,
+    /// Accumulated observations retained for wait-time analysis.
+    pub historical_blocked_reasons: Vec<ix_build::wire::BlockObservation>,
     /// Supervision warning independent of the observed command outcome.
     pub supervision_warning: Option<String>,
     /// Automatic cache-publication outcome, independent of the build result.
@@ -1527,6 +1531,7 @@ fn status_with_clock(
         Err(error) => (None, Some(error.to_string())),
     };
     let positions = state.queue_positions(&config, clock);
+    let queue_hold = store.queue_hold()?;
     let used = state.used();
     let free_budget = (config.memory_admission
         == crate::config::MemoryAdmissionMode::LeaseAccounted)
@@ -1541,12 +1546,44 @@ fn status_with_clock(
         .iter()
         .map(|request| {
             let ended_clock = request.ended_clock_ms.unwrap_or(clock);
+            let worker_unregistered = request.phase == Phase::Queued
+                && request.worker.is_some()
+                && !registered_worker(request, &state.store_id, store.claim(&request.id)?.as_ref());
             let identity = request.worker.as_ref().and_then(|worker| {
                 processes
                     .as_ref()
                     .map(|processes| processes.identity(worker, &request.id))
             });
             Ok(RequestReport {
+                current_blocked_reasons: if request.phase == Phase::Queued {
+                    let mut blocks = state.block_observations(
+                        &request.id,
+                        &config,
+                        sample.as_ref(),
+                        now,
+                        clock,
+                    )?;
+                    if queue_hold.is_some() {
+                        blocks.push(ix_build::wire::BlockObservation {
+                            reason: "install_drain".into(),
+                            value: 1.0,
+                            limit: 0.0,
+                            seconds: 0.0,
+                        });
+                    }
+                    if worker_unregistered {
+                        blocks.push(ix_build::wire::BlockObservation {
+                            reason: "legacy_worker_requires_reattach".into(),
+                            value: 1.0,
+                            limit: 0.0,
+                            seconds: 0.0,
+                        });
+                    }
+                    blocks
+                } else {
+                    Vec::new()
+                },
+                historical_blocked_reasons: request.trace_snapshot(clock).blocked_reasons,
                 supervision_warning: (request.reason.as_deref() == Some("supervision_degraded")
                     || (request.reason.as_deref() == Some("command_exit")
                         && request.supervision_detail.is_some()))
@@ -1606,7 +1643,19 @@ fn status_with_clock(
                         || request.heartbeat_at_ms.is_none_or(|heartbeat| {
                             now.saturating_sub(heartbeat) > crate::config::HEARTBEAT_MAX_AGE_MS
                         })),
-                reason: request.reason.clone(),
+                reason: if request.phase == Phase::Queued {
+                    if worker_unregistered {
+                        Some("legacy_worker_requires_reattach".into())
+                    } else if queue_hold.is_some() {
+                        Some("install_drain".into())
+                    } else {
+                        state
+                            .admission_reason(&request.id, &config, sample.as_ref(), now, clock)?
+                            .map(str::to_owned)
+                    }
+                } else {
+                    request.reason.clone()
+                },
                 exit_code: request.exit_code,
                 signal: request.signal,
                 lease_record: request.lease_record.clone(),
@@ -2137,6 +2186,22 @@ impl WorkerFence {
     }
 }
 
+/// Implements: FR-005-AC-4. Provenance: SWM-580.
+fn registered_worker(
+    request: &Request,
+    store_id: &str,
+    claim: Option<&crate::model::WorkerClaim>,
+) -> bool {
+    claim.is_some_and(|claim| {
+        matches!(claim.protocol, 1 | 2)
+            && claim.store_id == store_id
+            && claim.request_id == request.id
+            && claim.generation == request.worker_generation
+            && claim.worker.is_some()
+            && claim.worker.as_ref() == request.worker.as_ref()
+    })
+}
+
 fn claim_worker(
     store: &Store,
     id: &RequestId,
@@ -2244,14 +2309,7 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
                 for (id, _) in ordered {
                     let id = RequestId(id.clone());
                     let request = state.find(&id)?;
-                    let ready = claims.get(&id.0).is_some_and(|claim| {
-                        matches!(claim.protocol, 1 | 2)
-                            && claim.store_id == state.store_id
-                            && claim.request_id == id
-                            && claim.generation == request.worker_generation
-                            && claim.worker.is_some()
-                            && claim.worker.as_ref() == request.worker.as_ref()
-                    });
+                    let ready = registered_worker(request, &state.store_id, claims.get(&id.0));
                     if ready
                         && request.stop.is_none()
                         && state
@@ -2278,15 +2336,8 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
                 .map(|request| request.id.clone())
                 .collect();
             for id in queued {
-                let registered = claims.get(&id.0).is_some_and(|claim| {
-                    state.find(&id).is_ok_and(|request| {
-                        matches!(claim.protocol, 1 | 2)
-                            && claim.store_id == state.store_id
-                            && claim.generation == request.worker_generation
-                            && claim.worker.is_some()
-                            && claim.worker.as_ref() == request.worker.as_ref()
-                    })
-                });
+                let registered =
+                    registered_worker(state.find(&id)?, &state.store_id, claims.get(&id.0));
                 let reason = if admission.is_none() {
                     Some("install_drain")
                 } else {
@@ -2306,7 +2357,7 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
                 let changed = request.observe_blocks(blocks, clock);
                 request.trace.position = positions.get(&id.0).copied();
                 request.reason = reason.map(str::to_owned);
-                if request.worker.is_some() && !claims.contains_key(&id.0) {
+                if request.worker.is_some() && !registered {
                     request.reason = Some("legacy_worker_requires_reattach".to_owned());
                 }
                 if changed {
