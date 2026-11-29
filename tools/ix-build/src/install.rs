@@ -1418,6 +1418,7 @@ mod tests {
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7. Provenance: SWM-596.
     #[test]
     fn checked_in_pins_have_hand_written_version_requirements_and_executable_names() -> Result<()> {
         let manifest = read_manifest(TOOL_MANIFEST)?;
@@ -1426,11 +1427,11 @@ mod tests {
             (
                 "quire",
                 "quire",
-                Some("0.53.4"),
+                Some("0.53.5"),
                 Some("@agent-ix/quire-cli"),
             ),
-            ("quoin", "quoin", Some("0.37.0"), Some("@agent-ix/quoin")),
-            ("ix-board", "ix-board", Some("0.12.3"), None),
+            ("quoin", "quoin", Some("0.38.4"), Some("@agent-ix/quoin")),
+            ("ix-board", "ix-board", Some("0.12.14"), None),
             (
                 "ix-flow",
                 "ix-flow",
@@ -1455,41 +1456,44 @@ mod tests {
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7. Provenance: SWM-596.
     #[test]
     fn npm_install_argv_uses_explicit_public_registry_and_pinned_packages() -> Result<()> {
-        let tools = [
-            ToolPin {
-                name: "quire".to_owned(),
-                executable: "quire".to_owned(),
-                version: Some("0.53.4".to_owned()),
-                npm_package: Some("@agent-ix/quire-cli".to_owned()),
-            },
-            ToolPin {
-                name: "quoin".to_owned(),
-                executable: "quoin".to_owned(),
-                version: Some("0.37.0".to_owned()),
-                npm_package: Some("@agent-ix/quoin".to_owned()),
-            },
-            ToolPin {
-                name: "ix-flow".to_owned(),
-                executable: "ix-flow".to_owned(),
-                version: Some("0.3.5".to_owned()),
-                npm_package: Some("@agent-ix/ix-flow".to_owned()),
-            },
-        ];
+        let manifest = read_manifest(TOOL_MANIFEST)?;
 
         assert_eq!(
-            npm_install_arguments(&tools)?,
+            npm_install_arguments(&manifest.tools)?,
             vec![
                 "install",
                 "--global",
                 "--registry=https://registry.npmjs.org/",
                 "--@agent-ix:registry=https://registry.npmjs.org/",
-                "@agent-ix/quire-cli@0.53.4",
-                "@agent-ix/quoin@0.37.0",
+                "@agent-ix/quire-cli@0.53.5",
+                "@agent-ix/quoin@0.38.4",
                 "@agent-ix/ix-flow@0.3.5",
             ]
         );
+        Ok(())
+    }
+
+    /// Trace: FR-011-AC-7. Provenance: SWM-596.
+    #[test]
+    fn checked_in_pins_reject_stale_releases_and_accept_current_versions() -> Result<()> {
+        let manifest = read_manifest(TOOL_MANIFEST)?;
+        for (name, stale, current) in [
+            ("quire", "0.53.4", "0.53.5"),
+            ("quoin", "0.37.0", "0.38.4"),
+            ("ix-board", "0.12.3", "0.12.14"),
+        ] {
+            let minimum = manifest
+                .tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.version.as_deref())
+                .ok_or_else(|| Error::new(ErrorCode::State, format!("missing pin for {name}")))?;
+            assert!(!version_matches(name, minimum, stale), "{name}: {stale}");
+            assert!(version_matches(name, minimum, current), "{name}: {current}");
+        }
         Ok(())
     }
 
