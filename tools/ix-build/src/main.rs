@@ -13,6 +13,8 @@ mod error;
 mod exporter;
 mod install;
 mod kache_wrapper;
+#[cfg(any(target_os = "macos", test))]
+mod macos_memory;
 mod memory_history;
 #[cfg(test)]
 mod memory_policy_tests;

@@ -126,7 +126,8 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
             let sample = HostSample {
                 host: config.host.clone(),
                 observed_at_ms: 100,
-                memory_available_bytes: 4_000_000_000,
+                memory_available_bytes: Some(4_000_000_000),
+                memory_available_error: None,
                 disk_available_bytes: 200_000_000_000,
                 memory_pressure: crate::memory_pressure::MemoryPressure {
                     full_avg60: Some(0.0),
@@ -428,7 +429,8 @@ fn explicit_memory_is_reserved_enforced_bounded_and_budget_authoritative() -> Re
         let sample = HostSample {
             host: config.host.clone(),
             observed_at_ms: now_ms()?,
-            memory_available_bytes: 1_000_000,
+            memory_available_bytes: Some(1_000_000),
+            memory_available_error: None,
             disk_available_bytes: 1_000_000,
             memory_pressure: crate::memory_pressure::MemoryPressure {
                 full_avg60: Some(0.0),
@@ -624,7 +626,8 @@ fn three_hundred_launches_claim_before_spawn_and_wait_without_the_state_lock() -
     let sample = HostSample {
         host: config.host.clone(),
         observed_at_ms: now_ms()?,
-        memory_available_bytes: 1_000_000,
+        memory_available_bytes: Some(1_000_000),
+        memory_available_error: None,
         disk_available_bytes: 1_000_000,
         memory_pressure: crate::memory_pressure::MemoryPressure {
             full_avg60: Some(0.0),
@@ -1344,7 +1347,8 @@ fn admit_at(
             Some(HostSample {
                 host: config.host.clone(),
                 observed_at_ms: now,
-                memory_available_bytes: 1_000_000,
+                memory_available_bytes: Some(1_000_000),
+                memory_available_error: None,
                 disk_available_bytes: 1_000_000,
                 memory_pressure: crate::memory_pressure::MemoryPressure {
                     full_avg60: Some(0.0),
@@ -1386,7 +1390,8 @@ fn store(root: &Path) -> Result<Store> {
     let sample = crate::config::HostSample {
         host: policy.host.clone(),
         observed_at_ms: now_ms()?,
-        memory_available_bytes: 1_000_000,
+        memory_available_bytes: Some(1_000_000),
+        memory_available_error: None,
         disk_available_bytes: 1_000_000,
         memory_pressure: crate::memory_pressure::MemoryPressure {
             full_avg60: Some(0.0),
@@ -1906,7 +1911,7 @@ fn host_interval_reselects_the_next_queued_reason_after_head_cancellation() -> R
         .ok_or_else(|| Error::new(ErrorCode::Configuration, "sample path missing"))?;
     let mut sample: crate::config::HostSample =
         serde_json::from_slice(&std::fs::read(&sample_path)?)?;
-    sample.memory_available_bytes = 150;
+    sample.memory_available_bytes = Some(150);
     sample.disk_available_bytes = 1_000_000;
     std::fs::write(&sample_path, serde_json::to_vec(&sample)?)?;
     std::fs::write(&config_path, serde_json::to_vec(&policy)?)?;
@@ -4600,7 +4605,8 @@ fn granted_memory_admits_host_c_head_and_status_explains_budget() -> Result<()> 
         let sample = HostSample {
             host: config.host.clone(),
             observed_at_ms: 100,
-            memory_available_bytes: 51_800_000_000,
+            memory_available_bytes: Some(51_800_000_000),
+            memory_available_error: None,
             disk_available_bytes: 1_000_000,
             memory_pressure: crate::memory_pressure::MemoryPressure {
                 full_avg60: Some(0.0),
@@ -4918,7 +4924,8 @@ fn blocked_head_status_uses_current_reservation_and_preserves_bounded_backfill()
         let sample = HostSample {
             host: config.host.clone(),
             observed_at_ms: 100,
-            memory_available_bytes: 51_800_000_000,
+            memory_available_bytes: Some(51_800_000_000),
+            memory_available_error: None,
             disk_available_bytes: 1_000_000,
             memory_pressure: crate::memory_pressure::MemoryPressure {
                 full_avg60: Some(0.0),
@@ -5157,7 +5164,8 @@ fn bounded_memory_backfill_admits_granted_jobs_without_overcommitting() -> Resul
         let sample = HostSample {
             host: config.host.clone(),
             observed_at_ms: 100,
-            memory_available_bytes: 51_800_000_000,
+            memory_available_bytes: Some(51_800_000_000),
+            memory_available_error: None,
             disk_available_bytes: 1_000_000,
             memory_pressure: crate::memory_pressure::MemoryPressure {
                 full_avg60: Some(0.0),

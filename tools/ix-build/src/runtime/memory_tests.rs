@@ -40,7 +40,8 @@ fn sample(config: &Config) -> HostSample {
     HostSample {
         host: config.host.clone(),
         observed_at_ms: 100,
-        memory_available_bytes: 8_000_000_000,
+        memory_available_bytes: Some(8_000_000_000),
+        memory_available_error: None,
         disk_available_bytes: 100_000_000_000,
         load_one: 0.0,
         memory_pressure: crate::memory_pressure::MemoryPressure {
@@ -201,7 +202,7 @@ fn psi_floor_applies_in_both_modes_and_status_reports_observed_pressure() -> Res
         let mut observation = sample(&config);
         observation.memory_pressure = Default::default();
         assert_eq!(observation.block_reason(&config, 100, 0, 1), None);
-        observation.memory_available_bytes = 7_999_999_999;
+        observation.memory_available_bytes = Some(7_999_999_999);
         assert_eq!(
             observation.block_reason(&config, 100, 0, 1),
             Some("memory_available_floor")
@@ -283,7 +284,7 @@ fn swap_full_quiet_admits_with_status_warning_and_each_active_signal_blocks() ->
             observed.memory_pressure.some_avg10 = Some(some);
             observed.memory_pressure.swap_io_rate = Some(rate);
             observed.memory_pressure.swap_used_fraction = Some(1.0);
-            observed.memory_available_bytes = available;
+            observed.memory_available_bytes = Some(available);
             std::fs::write(&path, serde_json::to_vec(&observed)?)?;
             assert!(matches!(
                 admit_worker_at(
@@ -567,5 +568,61 @@ fn psi_recovery_never_retargets_an_already_started_uncapped_command() -> Result<
         assert_eq!(serde_json::to_value(state.find(&id)?)?, before);
         Ok(())
     })?;
+    Ok(())
+}
+
+/// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-529.
+#[test]
+fn unreadable_memory_status_is_explicit_and_admission_retains_other_gates() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = fixture(root.path())?;
+    let mut config = Config::read(&store.config_path)?;
+    let path = root.path().join("sample.json");
+    let mut observation = sample(&config);
+    observation.memory_available_bytes = None;
+    observation.memory_available_error = Some("vm_stat failed: fixture cause".into());
+    observation.memory_pressure.swap_used_fraction = Some(1.0);
+    observation.memory_pressure.swap_io_rate = Some(0.0);
+    config.sample_file = Some(path.clone());
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    std::fs::write(&path, serde_json::to_vec(&observation)?)?;
+    let report = status_at(&store, 100, 100)?;
+    assert!(report.memory_pressure_status.starts_with("unreadable:"));
+    assert!(report.memory_pressure_status.contains("fixture cause"));
+    let json = serde_json::to_value(report)?;
+    assert!(json["memory_available_bytes"].is_null());
+
+    let id = command(&store)?;
+    store.transaction(|state, config| {
+        assert_eq!(
+            state.admission_reason(&id, config, Some(&observation), 100, 100)?,
+            None
+        );
+        assert!(
+            state
+                .block_observations(&id, config, Some(&observation), 100, 100)?
+                .is_empty()
+        );
+        let mut limited = config.clone();
+        limited.memory_budget_bytes = Some(1);
+        assert_eq!(
+            state.admission_reason(&id, &limited, Some(&observation), 100, 100)?,
+            Some("memory_budget")
+        );
+        observation.memory_pressure.swap_io_rate = Some(1025.0);
+        assert_eq!(
+            state.admission_reason(&id, config, Some(&observation), 100, 100)?,
+            Some("swap_io_rate")
+        );
+        let reasons = state.block_observations(&id, config, Some(&observation), 100, 100)?;
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0].reason, "swap_io_rate");
+        Ok(())
+    })?;
+    observation.memory_available_bytes = Some(20_300_005_376);
+    observation.memory_available_error = None;
+    std::fs::write(&path, serde_json::to_vec(&observation)?)?;
+    let json = serde_json::to_value(status_at(&store, 100, 100)?)?;
+    assert_eq!(json["memory_available_bytes"], 20_300_005_376_u64);
     Ok(())
 }
