@@ -190,12 +190,12 @@ pub(crate) enum IdentityState {
 
 impl Processes {
     /// Verify a caller belongs to the live command tree, including its birth identity.
+    /// Implements: FR-005-AC-4. Provenance: SWM-380B.
     pub(crate) fn command_descendant(&self, root: &ProcessIdentity, mut pid: u32) -> bool {
-        if !self.complete
-            || self
-                .rows
-                .get(&root.pid)
-                .is_none_or(|row| row.start != root.started_seconds || row.zombie)
+        if self
+            .rows
+            .get(&root.pid)
+            .is_none_or(|row| row.start != root.started_seconds || row.zombie)
         {
             return false;
         }
@@ -471,12 +471,31 @@ impl Processes {
         self.command_memory_sample_at(root, std::path::Path::new("/proc"))
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-380B.
     fn command_memory_sample_at(
         &self,
         root: &ProcessIdentity,
         proc_root: &std::path::Path,
     ) -> Result<crate::model::MemorySample> {
         use crate::model::MemoryMetric;
+        let Some(root_row) = self.rows.get(&root.pid) else {
+            return Err(Error::new(
+                ErrorCode::State,
+                format!(
+                    "command-tree root missing from process census pid={}",
+                    root.pid
+                ),
+            ));
+        };
+        if root_row.start != root.started_seconds {
+            return Err(Error::new(
+                ErrorCode::State,
+                format!(
+                    "command-tree root birth identity changed pid={} expected={} observed={}",
+                    root.pid, root.started_seconds, root_row.start
+                ),
+            ));
+        }
         let mut measurements = BTreeMap::new();
         let mut failures = Vec::new();
         let mut sample = self
@@ -501,7 +520,7 @@ impl Processes {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::State,
-                    "command-tree process census, birth identity or memory sum unavailable",
+                    format!("command-tree memory sum unavailable root_pid={}", root.pid),
                 )
             })?;
         if measurements.is_empty() && !failures.is_empty() {
@@ -524,19 +543,23 @@ impl Processes {
 
     /// Diagnostic total RSS, independent from anonymous memory enforcement.
     pub(crate) fn command_rss_bytes(&self, root: &ProcessIdentity) -> Option<u64> {
+        if !self.complete {
+            return None;
+        }
         self.command_memory_sample_with(root, crate::model::MemoryMetric::Rss, |_, row| {
             Some(row.memory_bytes)
         })
         .map(|sample| sample.bytes)
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-380B.
     fn command_memory_sample_with(
         &self,
         root: &ProcessIdentity,
         metric: crate::model::MemoryMetric,
         mut memory: impl FnMut(u32, &Row) -> Option<u64>,
     ) -> Option<crate::model::MemorySample> {
-        if !self.complete || self.rows.get(&root.pid)?.start != root.started_seconds {
+        if self.rows.get(&root.pid)?.start != root.started_seconds {
             return None;
         }
         let mut members = BTreeSet::from([root.pid]);
@@ -606,6 +629,9 @@ impl Processes {
     }
 
     pub(crate) fn command_memory_events_files(&self, root: &ProcessIdentity) -> BTreeSet<PathBuf> {
+        if !self.complete {
+            return BTreeSet::new();
+        }
         let inherited = cgroup_memory_events_file(std::process::id());
         self.command_memory_sample_with(root, crate::model::MemoryMetric::Rss, |_, row| {
             Some(row.memory_bytes)
@@ -863,6 +889,62 @@ mod tests {
             files,
             BTreeSet::from([PathBuf::from("/sys/fs/cgroup/run-u123.scope/memory.events")])
         );
+    }
+
+    /// Provenance: SWM-380B. Trace: FR-005-AC-4
+    #[test]
+    fn nested_ix_build_invocation_stays_in_command_tree_when_an_outside_process_is_missing()
+    -> Result<()> {
+        let command = ProcessIdentity {
+            pid: 77,
+            started_seconds: 1,
+        };
+        let nested = ProcessIdentity {
+            pid: 78,
+            started_seconds: 1,
+        };
+        let outside = ProcessIdentity {
+            pid: 88,
+            started_seconds: 1,
+        };
+        let mut processes = Processes::test_snapshot([
+            (command.clone(), 77, vec!["cargo".into()]),
+            (nested.clone(), 77, vec!["ix-build".into(), "run".into()]),
+            (outside, 88, vec!["unrelated".into()]),
+        ]);
+        // Model a global census failure caused by a process outside this tree.
+        processes.complete = false;
+        processes
+            .rows
+            .get_mut(&nested.pid)
+            .ok_or_else(|| Error::new(ErrorCode::State, "nested invocation fixture missing"))?
+            .parent = Some(command.pid);
+        assert!(processes.command_descendant(&command, nested.pid));
+        for identity in [&command, &nested] {
+            processes
+                .rows
+                .get_mut(&identity.pid)
+                .ok_or_else(|| Error::new(ErrorCode::State, "command fixture missing"))?
+                .memory_bytes = 1_048_576;
+        }
+        let proc_root = tempfile::tempdir()?;
+        for identity in [&command, &nested] {
+            let process_dir = proc_root.path().join(identity.pid.to_string());
+            std::fs::create_dir(&process_dir)?;
+            std::fs::write(process_dir.join("smaps_rollup"), "Pss_Anon: 1024 kB\n")?;
+        }
+
+        let sample = processes.command_memory_sample_at(&command, proc_root.path())?;
+        assert_eq!(sample.bytes, 2_097_152);
+        assert_eq!(sample.contributors.len(), 2);
+        assert_eq!(sample.contributors[0].pid, command.pid);
+        assert_eq!(sample.contributors[1].pid, nested.pid);
+
+        let mut request =
+            crate::metrics::tests::request(1, "fixture".into(), crate::model::Phase::Running);
+        crate::watchdog::observe_memory_sample(&mut request, sample, 1_048_576);
+        assert_eq!(request.stop, Some(crate::model::StopReason::MemoryCap));
+        Ok(())
     }
 
     /// Trace: FR-005-AC-4
