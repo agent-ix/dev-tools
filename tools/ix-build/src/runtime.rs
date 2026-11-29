@@ -84,6 +84,9 @@ pub(crate) fn enqueue_with_memory(
         ));
     }
     let cwd = std::env::current_dir()?;
+    let cache_policy = Config::read(&store.config_path).ok();
+    let cache_intent =
+        crate::cache_publish::capture(cache_policy.as_ref().map(|p| &p.cache), &cwd, command);
     let telemetry = crate::telemetry::EventTelemetry::identity(&cwd, command);
     let caller_cargo_build_jobs = std::env::var("CARGO_BUILD_JOBS").ok();
     let caller_rust_test_threads = std::env::var("RUST_TEST_THREADS").ok();
@@ -224,6 +227,7 @@ pub(crate) fn enqueue_with_memory(
                 validate_memory_reservation(config, class_name, memory_parallelism, reservation)?;
             }
             state.requests.push(Request {
+                cache_intent,
                 telemetry: telemetry.clone(),
                 client: Some(Processes::self_identity()?),
                 client_pid_namespace: crate::process::pid_namespace()?,
@@ -888,6 +892,9 @@ pub struct Report {
 /// One redacted request, including exact wait/hold ages and uncertainty.
 #[derive(Serialize)]
 pub struct RequestReport {
+    /// Automatic cache-publication outcome, independent of the build result.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_publication: Option<crate::cache_publish::Publication>,
     /// Shared diagnostic and queue analysis fields.
     #[serde(flatten)]
     pub trace: ix_build::wire::RequestTrace,
@@ -1141,6 +1148,7 @@ fn status_with_clock(
                     .map(|processes| processes.identity(worker, &request.id))
             });
             Ok(RequestReport {
+                cache_publication: crate::cache_publish::observation(&store.path, &request.id.0),
                 trace: {
                     let mut trace = request.trace_snapshot(clock);
                     if request.phase == Phase::Queued {
@@ -2774,6 +2782,45 @@ fn start_command(
             state.find_mut(&request.id)?.lease_record = Some(lease_record);
             return Ok(CommandStart::Refused);
         }
+        let cache_launch = if prepared_cache.enabled_for(&config.cache) {
+            crate::cache_publish::launch(
+                store,
+                &request,
+                config,
+                prepared_cache
+                    .binary()
+                    .ok_or_else(|| Error::new(ErrorCode::State, "selected cache binary missing"))?,
+                std::iter::once(program.clone())
+                    .chain(arguments.iter().cloned())
+                    .collect(),
+            )
+            .unwrap_or_else(|_| {
+                eprintln!("cache_publication status=skipped reason=prepare_unavailable");
+                None
+            })
+        } else {
+            None
+        };
+        if config.cache.publish == crate::config::CachePublish::AutoMain
+            && cache_launch.is_none()
+            && crate::cache_publish::observation(&store.path, &request.id.0).is_none()
+        {
+            crate::cache_publish::record_unavailable(
+                &store.path,
+                &request.id.0,
+                &request.cache_intent,
+                if prepared_cache.enabled_for(&config.cache) {
+                    crate::cache_publish::PublicationReason::ConfigUnavailable
+                } else {
+                    crate::cache_publish::PublicationReason::WrapperUnavailable
+                },
+            );
+        }
+        let (program, arguments) = if let Some((program, arguments)) = cache_launch.as_ref() {
+            (program, arguments.as_slice())
+        } else {
+            (program, arguments.as_slice())
+        };
         let scope_helper;
         let scope_arguments;
         let (launch_program, launch_arguments) = if enforcement == MemoryEnforcement::SystemdScope
@@ -2801,7 +2848,7 @@ fn start_command(
                 scope_arguments.as_slice(),
             )
         } else {
-            (program.as_str(), arguments.as_slice())
+            (program.as_str(), arguments)
         };
         let launch_spec = lease_command_spec_for_enforcement(
             LauncherPlatform::current(),
@@ -2844,8 +2891,32 @@ fn start_command(
         lease_record.cargo_incremental_overwrote_caller = incremental_overwrote_caller;
         lease_record.cargo_target_dir = target_dir;
         lease_record.cargo_target_dir_overwrote_caller = target_overwrote_caller;
-        let (cache_wrapper, cache_wrapper_status) =
+        let (mut cache_wrapper, mut cache_wrapper_status) =
             prepared_cache.apply(&mut command, &config.cache);
+        if config.cache.shared_enabled()
+            && cache_launch.is_none()
+            && cache_wrapper_status == crate::model::CacheWrapperStatus::Enabled
+        {
+            let key = format!(
+                "{:x}",
+                Sha256::digest(request.cwd.as_os_str().as_encoded_bytes())
+            );
+            let runtime = store.path.join("cache-readers").join(&key);
+            if let Ok(socket) = crate::cache_publish::endpoint(&runtime) {
+                command
+                    .env("KACHE_RUNTIME_DIR", runtime)
+                    .env("KACHE_SOCKET_PATH", socket);
+            } else {
+                command
+                    .env("RUSTC_WRAPPER", "")
+                    .env("KACHE_LOCAL_ONLY", "true");
+                cache_wrapper = None;
+                cache_wrapper_status = crate::model::CacheWrapperStatus::ContextUnavailable;
+            }
+        }
+        if request.cache_intent.local_only || !request.cache_intent.recorded {
+            command.env("KACHE_LOCAL_ONLY", "true");
+        }
         lease_record.cache_wrapper = cache_wrapper;
         lease_record.cache_wrapper_status = cache_wrapper_status;
         let child = command.spawn()?;
@@ -3405,7 +3476,8 @@ fn apply_incremental_environment(
         .map(|incremental| if incremental { "1" } else { "0" });
     let effective = policy_value
         .map(str::to_owned)
-        .or_else(|| caller_value.map(str::to_owned));
+        .or_else(|| caller_value.map(str::to_owned))
+        .or_else(|| config.cache.shared_enabled().then(|| "0".to_owned()));
     if let Some(value) = &effective {
         command.env("CARGO_INCREMENTAL", value);
     } else {
@@ -3606,6 +3678,7 @@ fn worktree_target_key(owner: &str, cwd: &Path) -> Result<String> {
 }
 
 fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
+    crate::cache_publish::cleanup_request(&store.path, &id.0);
     // Legacy owner-only targets remain eligible for trimming, but are never reused.
     for legacy in [false, true] {
         cleanup_target_kind(store, id, legacy)?;
@@ -3848,6 +3921,8 @@ pub(crate) fn prune_exported(store: &Store, exported_only: bool) -> Result<usize
             "launch.json",
             "spawn.lock",
             "scope-oom.json",
+            "cache-plan.json",
+            "cache-publication.json",
         ] {
             match std::fs::remove_file(store.path.join(format!("{}.{extension}", id.0))) {
                 Ok(()) => {}

@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Provenance: SWM-409; no host configuration or real compiler/cache is modified.
+/// Provenance: SWM-409, SWM-473 AC6; persisted local-only intent uses canonical true.
 #[test]
 #[ignore = "wrapper acceptance requires IX_BUILD_KACHE_WRAPPER_FIXTURE example binary"]
 fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback()
@@ -68,6 +68,8 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
             .env_remove("IX_BUILD_CONFIG")
             .env_remove("LOCKED_BUILD_CONFIG")
             .env("KACHE_LOCAL_ONLY", "1")
+            .env("CARGO_BUILD_JOBS", "4")
+            .env("RUST_TEST_THREADS", "4")
             .env("RUSTC_WRAPPER", "/missing/inherited-wrapper")
             .output()?;
         assert!(
@@ -83,10 +85,7 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
         let compiled: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join(format!("{id}.stdout")))?)?;
         assert_eq!(compiled["compiled"], true);
-        assert_eq!(
-            compiled["local_only"],
-            if mode == "local" { "1" } else { "false" }
-        );
+        assert_eq!(compiled["local_only"], "true");
         assert_eq!(
             compiled["wrapper"].as_str().is_some_and(|p| !p.is_empty()),
             active

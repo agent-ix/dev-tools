@@ -117,6 +117,8 @@ pub enum CacheWrapperStatus {
     Unhealthy,
     /// Policy changed after preparation; this request runs without a wrapper.
     PolicyChanged,
+    /// A private cache execution context could not be prepared.
+    ContextUnavailable,
 }
 
 /// Effective build limits and memory enforcement selected for a running lease.
@@ -235,6 +237,8 @@ pub enum MemoryEnforcement {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Request {
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub cache_intent: crate::cache_publish::Intent,
     /// Original caller identity, independent of later scheduler launches.
     #[serde(default)]
     pub client: Option<ProcessIdentity>,

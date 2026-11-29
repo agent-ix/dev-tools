@@ -535,6 +535,114 @@ They do not provision a remote endpoint. Existing jobs, test threads, memory lea
 The lease record stores `cache_wrapper` and `cache_wrapper_status` beside duration and memory evidence.
 Old records default to an unrecorded decision. Cache observations remain host-level; activity sessions cannot be joined reliably to individual lease IDs.
 
+## Automatic main cache publication
+
+`cache.publish` selects post-build publication. Its default, `never`, keeps the
+configured remote read-only. Set `cache.mode` to `shared` and `cache.publish` to
+`auto_main` to publish eligible requests to an existing filesystem remote.
+
+Add this cache object to the existing host policy. The publisher host name must
+match that policy's `host` field.
+
+```json
+{
+  "cache": {
+    "mode": "shared",
+    "publish": "auto_main",
+    "publish_config": "kache-publish.toml",
+    "main_ref": "refs/remotes/origin/main",
+    "publisher_hosts": ["main-builder"],
+    "push_timeout_secs": 60
+  }
+}
+```
+
+`publish_config` names a kache profile, relative to the host policy file.
+The profile must use a filesystem remote with an absolute path. Provision and
+mount that shared directory before enabling publication. A profile can contain:
+
+```toml
+[cache]
+local_store = "/var/cache/kache-reader"
+local_only = false
+
+[cache.remote]
+type = "filesystem"
+path = "/mnt/shared/kache"
+prefix = "linux"
+```
+
+Replace the paths with existing locations accessible to the build account.
+Kache retains control of artifact keys, compression, storage format and backend I/O.
+
+### Policy fields
+
+`cache.publish` accepts `never` and `auto_main`. Shared mode alone enables reads.
+`cache.main_ref` defaults to `refs/remotes/origin/main`; it must name an exact,
+existing Git ref. Revision expressions such as `refs/remotes/origin/main~1` are
+invalid. IX-build checks local Git evidence without fetching. Refresh the tracking
+ref through the repository's normal fetch process.
+
+`cache.publisher_hosts` defaults to an empty list, allowing every opted-in host.
+A nonempty list permits publication only from matching configured host names.
+`cache.push_timeout_secs` defaults to 60 and accepts values from 1 through 3600.
+`cache.enabled=false` disables the wrapper and publication.
+
+Explicit `KACHE_LOCAL_ONLY=1` or `true` keeps requests local. Explicit
+`KACHE_REMOTE_READONLY=1` or `true` prevents publication. Explicit
+`CARGO_INCREMENTAL=1` also prevents publication, including when a host policy
+selects another effective incremental setting. Shared mode defaults incremental
+to 0 when both caller and policy omit it.
+
+### Source checks and timing
+
+At submission, IX-build captures the repository root, HEAD, main ref, effective
+Cargo manifest, governing workspace manifest and tracked-file metadata.
+Both manifests must belong to the verified repository. A clean detached checkout
+at the exact configured main commit is eligible. A branch name alone grants no
+permission. Dirty tracked or untracked files prevent publication.
+
+The captured identity and caller restrictions survive queueing and recovery.
+IX-build repeats source checks before execution and after successful completion.
+Missing or changed evidence skips publication. Shell commands, Cargo aliases and
+ambiguous directory or config overrides remain read-only.
+
+Eligible requests collect artifacts in a private store and runtime. Their compiler
+daemon remains remote-readonly. After Cargo succeeds and source checks pass,
+IX-build runs `kache sync --push` from a directory outside every Cargo manifest
+ancestor. This includes captured compiled dependencies and workspace crates.
+Concurrent readers retain separate cache runtimes. Failed, cancelled and
+source-changed requests publish nothing.
+
+Only artifacts captured by that request are candidates. An already-fresh Cargo
+target can produce no new cache entries. Successful sync means completion; it
+does not prove a nonzero upload. A failed partial push can leave valid main objects.
+
+Source checks cover tracked metadata and Git's tracked/untracked status.
+Ignored inputs, external dependencies and ambient compiler configuration need
+normal build discipline. These checks establish local source eligibility;
+kache's compiler keys determine artifact reuse.
+
+### Outcomes and cleanup
+
+Status reports `cache_publication` independently of the build exit code.
+Its `status` is `pending`, `skipped`, `published` or `failed`; `reason` identifies
+the decision. Source checks share a two-second work deadline. After probe-group
+termination, descendant reaping has a one-second cleanup budget. Probe guardians
+also clean up when the supervising parent exits or the lease is cancelled.
+Probe output, managed profiles and optional helper plans have a one-MiB limit.
+Larger accepted commands run directly with a `plan_too_large` skipped outcome.
+Pushes use the smaller of the configured timeout
+and remaining lease budget, with time reserved for cleanup.
+
+Missing wrappers, invalid profiles and optional publication failures preserve the
+underlying Cargo result. Clock failures skip optional publication. Ordinary
+memory, cancellation and hold supervision still apply to the whole request.
+
+Terminal cleanup stops the request's own daemon before removing its store.
+Empty request endpoints are removed on early exits. Unconfirmed daemon shutdown
+retains the store for later cleanup and reports `cleanup=pending` in stderr.
+
 ## Cache and target cleanup
 
 Kache owns its content-addressed store and store garbage collection. IX-build does not delete cache entries or invoke kache clean.
