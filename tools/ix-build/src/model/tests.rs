@@ -3,6 +3,48 @@
 
 use super::*;
 
+/// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-581.
+#[test]
+fn observed_exit_outranks_supervision_loss_diagnostic() -> Result<()> {
+    for code in [0, 75] {
+        let mut running = request(1, 0, 1, 0);
+        running.phase = Phase::Running;
+        running.reason = Some("supervision_lost".into());
+        running.supervision_detail = Some("spawn parking helper: NotFound".into());
+        let mut state = state(vec![running]);
+        state.finish(
+            &RequestId("r1".into()),
+            Completion {
+                code: Some(code),
+                signal: None,
+                reason: None,
+            },
+            &policy(),
+            500,
+            500,
+        )?;
+        let finished = state.find(&RequestId("r1".into()))?;
+        assert_eq!(finished.exit_code, Some(code));
+        assert_eq!(
+            finished.trace.diagnostic.code,
+            if code == 0 {
+                None
+            } else {
+                Some(ix_build::wire::Code::CommandExit)
+            }
+        );
+        if code == 0 {
+            assert_eq!(finished.phase, Phase::Succeeded);
+            assert_eq!(finished.trace.diagnostic.killed, None);
+        }
+        assert_eq!(
+            finished.supervision_detail.as_deref(),
+            Some("spawn parking helper: NotFound")
+        );
+    }
+    Ok(())
+}
+
 /// Provenance: SWM-380. Trace: FR-005-AC-4
 #[test]
 fn stable_boot_identity_prevents_timestamp_drift_from_expiring_live_leases() {
@@ -250,10 +292,8 @@ fn successful_command_with_degraded_supervision_keeps_real_exit_status() -> Resu
         state.requests[0].reason.as_deref(),
         Some("supervision_degraded")
     );
-    assert_eq!(
-        state.events[0].trace.diagnostic.code,
-        Some(ix_build::wire::Code::SupervisionLost)
-    );
+    assert_eq!(state.events[0].trace.diagnostic.code, None);
+    assert_eq!(state.events[0].trace.diagnostic.killed, None);
     Ok(())
 }
 
@@ -362,13 +402,6 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
             None,
             None,
             Some("host_rebooted"),
-            Code::SupervisionLost,
-        ),
-        (
-            None,
-            Some(0),
-            None,
-            Some("supervision_degraded"),
             Code::SupervisionLost,
         ),
         (

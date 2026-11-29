@@ -1131,6 +1131,16 @@ fn injected_boot_jitter_keeps_a_running_lease_but_real_reboot_expires_it() -> Re
 /// Trace: FR-005-AC-8, FR-015-AC-3
 #[test]
 fn vanished_watchdog_keeps_worker_supervision_and_real_success() -> Result<()> {
+    vanished_watchdog_scenario(false)
+}
+
+/// Trace: FR-005-AC-8, FR-015-AC-3. Provenance: SWM-581.
+#[test]
+fn vanished_watchdog_preserves_nonzero_exit_and_warning() -> Result<()> {
+    vanished_watchdog_scenario(true)
+}
+
+fn vanished_watchdog_scenario(fail: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let mut policy = Config::read(&store.config_path)?;
@@ -1143,9 +1153,15 @@ fn vanished_watchdog_keeps_worker_supervision_and_real_success() -> Result<()> {
         .spawn()?;
     let group = i32::try_from(watchdog_child.id())
         .map_err(|error| Error::new(ErrorCode::State, error.to_string()))?;
-    let mut command = Command::new("/bin/cat")
+    let mut command = Command::new("/bin/cat");
+    if fail {
+        // cat keeps reading stdin after reporting this missing input file.
+        command.arg(root.path().join("absent-input")).arg("-");
+    }
+    let mut command = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .process_group(group)
         .spawn()?;
     let input = command.stdin.take();
@@ -1215,17 +1231,21 @@ fn vanished_watchdog_keeps_worker_supervision_and_real_success() -> Result<()> {
         .join()
         .map_err(|_| Error::new(ErrorCode::State, "fixture observer panicked"))??;
     let finished = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
-    assert_eq!(finished.exit_code, Some(0));
-    assert_eq!(finished.phase, Phase::Succeeded);
-    assert_eq!(finished.reason.as_deref(), Some("supervision_degraded"));
-    assert!(
-        finished
-            .trace
-            .diagnostic
-            .message
-            .as_deref()
-            .is_some_and(|message| message.contains("supervision degraded; command exited 0"))
-    );
+    assert_eq!(finished.exit_code, Some(i32::from(fail)));
+    if fail {
+        assert_eq!(finished.phase, Phase::Failed);
+        assert_eq!(finished.reason.as_deref(), Some("command_exit"));
+        assert_eq!(
+            finished.trace.diagnostic.code,
+            Some(ix_build::wire::Code::CommandExit)
+        );
+    } else {
+        assert_eq!(finished.phase, Phase::Succeeded);
+        assert_eq!(finished.reason.as_deref(), Some("supervision_degraded"));
+        assert_eq!(finished.trace.diagnostic.code, None);
+        assert_eq!(finished.trace.diagnostic.killed, None);
+    }
+    assert!(status(&store)?.requests[0].supervision_warning.is_some());
     assert!(group_absent(watchdog.pid));
     Ok(())
 }

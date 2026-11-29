@@ -1270,6 +1270,8 @@ pub struct Report {
 /// One redacted request, including exact wait/hold ages and uncertainty.
 #[derive(Serialize)]
 pub struct RequestReport {
+    /// Supervision warning independent of the observed command outcome.
+    pub supervision_warning: Option<String>,
     /// Automatic cache-publication outcome, independent of the build result.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_publication: Option<crate::cache_publish::Publication>,
@@ -1545,6 +1547,15 @@ fn status_with_clock(
                     .map(|processes| processes.identity(worker, &request.id))
             });
             Ok(RequestReport {
+                supervision_warning: (request.reason.as_deref() == Some("supervision_degraded")
+                    || (request.reason.as_deref() == Some("command_exit")
+                        && request.supervision_detail.is_some()))
+                .then(|| {
+                    request
+                        .supervision_detail
+                        .clone()
+                        .unwrap_or_else(|| "supervision degraded; command outcome observed".into())
+                }),
                 cache_publication: crate::cache_publish::observation(&store.path, &request.id.0),
                 trace: {
                     let mut trace = request.trace_snapshot(clock);
@@ -3205,6 +3216,7 @@ fn supervise_command_loop(
                     != IdentityState::Matching
             {
                 degraded = true;
+                current.supervision_detail.get_or_insert_with(|| "watchdog exited or its birth identity could not be verified; worker continued supervision".into());
                 if current.reason.as_deref() != Some("supervision_lost") {
                     current.reason = Some("supervision_degraded".to_owned());
                 }

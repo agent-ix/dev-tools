@@ -27,6 +27,53 @@ fn smoke_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ix-build")))
 }
 
+/// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-581.
+#[cfg(target_os = "linux")]
+#[test]
+fn successful_command_survives_unlinked_supervisor_executable() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
+    policy["tmpdir"] = json!(harness.root.path().join("tmp"));
+    fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
+    let binary = harness.root.path().join("ix-build");
+    fs::copy(smoke_binary(), &binary)?;
+    let marker = harness.root.path().join("started");
+    let release = harness.root.path().join("release");
+    let mut child = Command::new(&binary)
+        .arg("--state")
+        .arg(&harness.state)
+        .arg("--config")
+        .arg(&harness.config)
+        .args(["run", "--owner", "fixture", "--ticket", "SWM-581", "--"])
+        .arg(std::env::current_exe()?)
+        .args(["--exact", "subprocess_fixture", "--ignored", "--nocapture"])
+        .env("IX_BUILD_FIXTURE_MODE", "block")
+        .env("IX_BUILD_FIXTURE_MARKER", &marker)
+        .env("IX_BUILD_FIXTURE_RELEASE", &release)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    observed(|| {
+        assert!(
+            child.try_wait().is_ok_and(|status| status.is_none()),
+            "fixture runner exited before workload started"
+        );
+        marker.exists()
+    });
+    fs::remove_file(&binary)?;
+    fs::write(release, "release")?;
+    assert!(complete(&mut child)?.success());
+    let report = harness.report()?;
+    let request = &report["requests"][0];
+    assert_eq!(request["state"], "succeeded");
+    assert_eq!(request["exit_code"], 0);
+    assert!(request["code"].is_null(), "{request}");
+    assert!(request["killed"].is_null(), "{request}");
+    assert!(request["supervision_warning"].is_null(), "{request}");
+    assert_eq!(report["used_units"], 0);
+    Ok(())
+}
+
 /// Provenance: SWM-435. Trace: FR-005-AC-4, FR-011-AC-7
 #[cfg(target_os = "linux")]
 #[test]

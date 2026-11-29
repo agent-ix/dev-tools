@@ -1221,15 +1221,27 @@ impl State {
             reason,
         } = completion;
         let request = self.find_mut(id)?;
-        let reason = reason.or(
-            if request.reason.as_deref() == Some("supervision_lost")
-                && request.supervision_detail.is_some()
-            {
-                Some("supervision_lost")
-            } else {
-                None
-            },
-        );
+        let reason = reason
+            .or(
+                if request.reason.as_deref() == Some("supervision_lost")
+                    && request.supervision_detail.is_some()
+                {
+                    Some("supervision_lost")
+                } else {
+                    None
+                },
+            )
+            .map(|reason| {
+                if code.is_some() && matches!(reason, "supervision_lost" | "supervisor_lost") {
+                    if code == Some(0) {
+                        "supervision_degraded"
+                    } else {
+                        "command_exit"
+                    }
+                } else {
+                    reason
+                }
+            });
         request.observe_blocks(Vec::new(), clock);
         request.phase = match request.stop {
             Some(StopReason::Cancelled) => Phase::Cancelled,

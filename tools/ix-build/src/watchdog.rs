@@ -75,8 +75,21 @@ pub(crate) fn launch(
     }
 }
 
+/// Keep using the running image after an installer unlinks its original path.
+/// Implements: FR-005-AC-4. Provenance: SWM-581.
+fn supervision_executable() -> Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(std::path::PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(std::env::current_exe()?)
+    }
+}
+
 fn startup_command(store: &Store, id: &RequestId, generation: u64) -> Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(supervision_executable()?);
     command
         .arg("--state")
         .arg(&store.path)
@@ -474,7 +487,7 @@ fn leave_and_verify_group_exit(group: u32) -> Result<bool> {
             "only the group leader can probe exit",
         ));
     }
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(supervision_executable()?);
     command.arg("parking");
     probe_with_parking(group, &mut command)
 }
@@ -485,7 +498,13 @@ fn probe_with_parking(group: u32, command: &mut Command) -> Result<bool> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()?;
+        .spawn()
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Io,
+                format!("spawn parking helper {:?}: {error}", command.get_program()),
+            )
+        })?;
     let probe = (|| {
         let parking_pid = i32::try_from(parking.id())
             .map_err(|_| Error::new(ErrorCode::State, "parking group out of range"))?;
