@@ -13,8 +13,8 @@ Prometheus counters and histograms summarize these by host and class. See the
 [operator skill](../../skills/ix-build/SKILL.md) for the code catalog and
 metric labels.
 
-Memory-blocked heads permit fitting backfill until their bounded aging
-reservation. After `max_wait_ms` (default 20 minutes), the oldest eligible waiter
+Lease-accounted memory-blocked heads permit fitting backfill through aging.
+After `max_wait_ms` (default 20 minutes), the oldest eligible waiter
 reserves capacity across all classes. Owner sharing and resource gates still apply.
 Queued status includes the reservation countdown, required memory and free budget.
 Linux reboot checks use the kernel boot UUID, macOS uses
@@ -287,7 +287,7 @@ defines duration, memory, capacity, failure, identity, and host-policy series.
 Compatible `install-tools` upgrades publish atomically under short admission
 and state locks, leaving the scheduler and running builds in place.
 Preflight runs before these locks. `--drain` retains its spelling for existing
-callers; it selects a bounded publication wait rather than a lease drain.
+callers and selects a bounded publication wait.
 The wait is at most 30 seconds, shortened by `--drain-timeout-ms` and
 `install_drain_timeout_ms`. Incompatible stores fail before publication.
 During an explicit queue hold, each queued status row includes `queue_hold`

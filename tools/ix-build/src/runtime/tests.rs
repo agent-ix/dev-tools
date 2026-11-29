@@ -22,6 +22,11 @@ fn status_reports_max_wait_countdown_and_reservation_position() -> Result<()> {
         Ok(())
     })?;
     let now = now_ms()?;
+    // The aging reservation has begun, but hard backfill exclusion is 19 minutes away.
+    assert_eq!(
+        status_at(&store, now, 60_100)?.requests[0].starvation_reservation_in_seconds,
+        Some(1140.0)
+    );
     let before = status_at(&store, now, 1_200_099)?;
     assert_eq!(
         before.requests[0].starvation_reservation_in_seconds,
@@ -186,6 +191,10 @@ fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<(
             100,
         );
         request.phase = Phase::Running;
+        request.worker = Some(Processes::self_identity()?);
+        request.worker_generation = 1;
+        request.started_at_ms = Some(now_ms()?);
+        request.started_clock_ms = Some(100);
         request.reason = Some("memory_budget".into());
         Ok(())
     })?;
@@ -5023,10 +5032,16 @@ fn granted_memory_admits_host_c_head_and_status_explains_budget() -> Result<()> 
         )?);
     }
     store.transaction(|state, config| {
-        // Every block was queued on an idle host and originally estimated four jobs.
+        // Use the fixture policy independently of the outer leased test runner.
+        for id in &blocks {
+            let request = state.find_mut(id)?;
+            request.caller_cargo_build_jobs = None;
+            request.caller_rust_test_threads = None;
+        }
+        // An idle host estimates four jobs before the grant is recalculated.
         assert_eq!(
-            state.find(&blocks[3])?.memory_reservation_bytes,
-            Some(12_000_000_000)
+            admission_reservation(state, state.find(&blocks[3])?, config, 1)?,
+            12_000_000_000
         );
         grant_memory_fixture(state, config, &urgent, 100, 100)?;
         for id in &blocks[..3] {

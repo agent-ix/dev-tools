@@ -115,6 +115,7 @@ pub(crate) fn pause_locked(store: &Store, kind: &str, alert_after_ms: u64) -> Re
     )
 }
 
+#[cfg(test)]
 pub(crate) fn pause_until_locked(store: &Store, kind: &str, deadline_ms: u64) -> Result<Hold> {
     let since_ms = crate::runtime::now_ms()?;
     if since_ms >= deadline_ms {

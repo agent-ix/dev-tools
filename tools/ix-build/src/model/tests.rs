@@ -274,7 +274,106 @@ fn host_c_memory_backfill_is_bounded_and_never_overcommits() -> Result<()> {
     );
     assert_eq!(
         state.admission_reason(&RequestId("r4".into()), &config, Some(&sample()), 500, 400)?,
+        None
+    );
+    assert_eq!(
+        state.admission_reason(
+            &RequestId("r4".into()),
+            &config,
+            Some(&sample()),
+            500,
+            config.max_wait_ms
+        )?,
         Some("fifo_or_priority_reservation")
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-005-AC-8. Provenance: SWM-604.
+#[test]
+fn lease_accounted_aged_head_allows_fitting_backfill_until_hard_max_wait() -> Result<()> {
+    let mut config = policy();
+    config.capacity_units = 8;
+    config.maximum_units = 8;
+    config.aging_ms = 15_000; // Four priority levels reserve the head after 60 s.
+    config.hold_ms = 14_400_000;
+    config.memory_admission = MemoryAdmissionMode::LeaseAccounted;
+    config.memory_budget_bytes = Some(51_539_607_552); // 48 GiB, displayed as 51.5 GB.
+    let mut running = request(1, 0, 1, 0);
+    running.phase = Phase::Running;
+    running.owner = "long-job".into();
+    running.started_clock_ms = Some(0);
+    running.memory_cap_bytes = Some(38_824_509_440); // Displayed as 38.8 GB.
+    let mut head = request(2, 2, 1, 0);
+    head.owner = "head".into();
+    head.memory_cap_bytes = Some(12_884_901_888); // Explicit 12 GiB, not decimal GB.
+    let mut small = request(3, 0, 1, 1);
+    small.owner = "backfill".into();
+    let mut state = state(vec![running, head, small]);
+    let host = sample();
+    // Hand calculation: 51,539,607,552 - 38,824,509,440 = 12,715,098,112.
+    // The 12 GiB head misses by 169,803,776 bytes (0.17 GB).
+    assert_eq!(state.memory_used(&config), 38_824_509_440);
+    for cap in [10_737_418_240, 8_589_934_592] {
+        // 10.7 and 8.6 GB.
+        state.requests[2].memory_cap_bytes = Some(cap);
+        for clock in [59_999, 60_000, config.max_wait_ms - 1] {
+            assert_eq!(state.next(&config, clock).map(|r| r.sequence), Some(2));
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r2".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    clock
+                )?,
+                Some("memory_budget")
+            );
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r3".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    clock
+                )?,
+                None
+            );
+            assert!(38_824_509_440 + cap <= 51_539_607_552);
+            assert!(
+                !state
+                    .block_observations(&RequestId("r3".into()), &config, Some(&host), 500, clock)?
+                    .iter()
+                    .any(|b| b.reason == "priority_reservation")
+            );
+        }
+        assert_eq!(
+            state.admission_reason(
+                &RequestId("r3".into()),
+                &config,
+                Some(&host),
+                500,
+                config.max_wait_ms
+            )?,
+            Some("fifo_or_priority_reservation")
+        );
+    }
+    // Other gates remain authoritative even during the backfill window.
+    state.requests[2].memory_cap_bytes = Some(13_000_000_000);
+    assert_eq!(
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&host), 500, 60_000)?,
+        Some("fifo_or_priority_reservation")
+    );
+    state.requests[0].phase = Phase::Succeeded;
+    assert_eq!(
+        state.admission_reason(
+            &RequestId("r2".into()),
+            &config,
+            Some(&host),
+            500,
+            config.max_wait_ms
+        )?,
+        None
     );
     Ok(())
 }

@@ -969,6 +969,7 @@ impl State {
 
     /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
     /// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
+    /// Implements: FR-005-AC-8. Provenance: SWM-604.
     pub(crate) fn admission_reason(
         &self,
         id: &RequestId,
@@ -990,9 +991,15 @@ impl State {
         if next.id != *id {
             // Backfill only memory-blocked heads before their bounded reservation.
             // Capacity remains charged to every admitted lease; never overcommit.
-            let reservation_ms = ((u64::from(config.max_priority()) + 1)
-                .saturating_mul(config.aging_ms))
-            .min(config.max_wait_ms);
+            // Lease-accounted memory is already reserved by running work.
+            // Aging selects the head but must not strand the remaining budget;
+            // only the cross-class maximum wait stops fitting backfill.
+            let reservation_ms = match config.memory_admission {
+                MemoryAdmissionMode::LeaseAccounted => config.max_wait_ms,
+                MemoryAdmissionMode::LiveAvailable => ((u64::from(config.max_priority()) + 1)
+                    .saturating_mul(config.aging_ms))
+                .min(config.max_wait_ms),
+            };
             let backfill = if clock.saturating_sub(next.enqueued_clock_ms) >= reservation_ms {
                 false
             } else {

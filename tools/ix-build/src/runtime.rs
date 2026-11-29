@@ -1275,7 +1275,7 @@ pub struct Report {
 pub struct RequestReport {
     /// Admission hold affecting this queued request, including holder and deadline.
     pub queue_hold: Option<crate::queue::Hold>,
-    /// Seconds until cross-class reservation eligibility; zero once due, null outside the queue.
+    /// Seconds until the hard cross-class reservation stops backfill; zero once due, null outside the queue.
     /// Owner sharing and resource gates still apply, and older eligible waiters go first.
     pub starvation_reservation_in_seconds: Option<f64>,
     /// Blockers recomputed from the current policy and host sample; no history.

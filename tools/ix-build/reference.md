@@ -45,7 +45,7 @@ Rules:
 3. Rust stage types enforce Check → PublicationLocks → Swap → Verify → Unlock.
    Files are backed up before replacement. A returned failure restores them
    before reopening admission. An unreadable backup fails closed with the hold
-   and recovery journal retained, rather than admitting into a mixed install.
+   and recovery journal retained until recovery completes.
 4. An interrupted swap retains its journal. Explicit `queue resume` restores an uncommitted backup
    first. A durable committed journal retains the verified replacement. Hold age,
    bound and paused gauges drive `IxBuildQueueHoldOverdue` after one minute
@@ -68,8 +68,8 @@ Status and events carry a flat diagnostic (`code`, `message`, `limit_key`,
 `limit_value`, `measured_value`, `measured_what`, `killed`) and queue trace.
 The [ix-build skill](../../skills/ix-build/SKILL.md) lists the stable
 error codes and metrics. `memory_needed_bytes` and `memory_free_budget_bytes`
-in each status request explain memory-budget waits. Backfill can use free
-budget until the head's `(maximum priority + 1) * aging_ms` reservation.
+in each status request explain memory-budget waits. Lease-accounted backfill
+can use free budget until the head's hard `max_wait_ms` reservation.
 After `max_wait_ms`, the oldest eligible waiter takes precedence across all classes.
 
 ## Status JSON
@@ -818,8 +818,9 @@ The effective request ceiling also fits the cap-sum and growth gates on an idle 
 Automatic Cargo jobs shrink to fit that ceiling before admission.
 Fixed legacy caps and explicit total-memory requests above it are refused with requested and permitted bytes.
 An impossible head is removed before selecting the next request.
-Smaller requests can backfill behind memory-blocked heads in both admission modes,
-until the head reaches `(maximum priority + 1) * aging_ms` or `max_wait_ms`, whichever comes first.
+Smaller requests can backfill behind memory-blocked heads in both admission modes.
+Lease-accounted backfill continues through the aging reservation until `max_wait_ms`.
+Live-available backfill stops at `(maximum priority + 1) * aging_ms`, or `max_wait_ms` when shorter.
 Every backfill grant passes the same capacity, pressure, reserve, growth and cap-sum gates.
 
 Queue reasons `memory_growth_headroom` and `memory_cap_sum` report required bytes as `value`

@@ -185,10 +185,11 @@ jitter, so small clock changes do not expire live leases.
 
 Queued requests expose `memory_needed_bytes`, `memory_free_budget_bytes`,
 `position`, `queue_depth_at_enqueue`, requested/granted jobs and memory,
-per-state timestamps/durations, and cumulative `blocked_reasons` with observed
-value, limit and seconds. Reasons can overlap. Memory-blocked heads allow
-fitting backfill until `(maximum priority + 1) * aging_ms`, then reserve
-admission to prevent starvation. Must-fix precedes aged lower classes until
+per-state timestamps/durations, and current `blocked_reasons` with observed
+value, limit and seconds. Reasons can overlap. Lease-accounted memory-blocked
+heads allow fitting backfill through the aging reservation until `max_wait_ms`.
+Live-available backfill stops at `(maximum priority + 1) * aging_ms`, or
+`max_wait_ms` when shorter. Must-fix precedes aged lower classes until
 `max_wait_ms` (default 1,200,000 ms / 20 minutes). Then the oldest eligible
 waiter reserves capacity across all classes, with backfill stopped. Owner
 sharing and every resource gate still apply; running leases continue.
