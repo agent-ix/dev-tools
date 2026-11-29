@@ -14,9 +14,10 @@ Prometheus counters and histograms summarize these by host and class. See the
 metric labels.
 
 Memory-blocked heads permit fitting backfill until their bounded aging
-reservation. Must-fix requests precede aged lower classes; admission never
-overcommits the memory budget. Queued status includes required memory and free
-budget. Linux reboot checks use the kernel boot UUID, macOS uses
+reservation. After `max_wait_ms` (default 20 minutes), the oldest eligible waiter
+reserves capacity across all classes. Owner sharing and resource gates still apply.
+Queued status includes the reservation countdown, required memory and free budget.
+Linux reboot checks use the kernel boot UUID, macOS uses
 `kern.boottime`, and timestamp-only fallback ignores jitter up to 120 seconds.
 
 Shared cache reads and automatic main publication are separate policy choices.

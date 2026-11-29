@@ -6,6 +6,60 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-601.
+#[test]
+fn status_reports_max_wait_countdown_and_reservation_position() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let old = queued(&store)?;
+    let urgent = queued(&store)?;
+    store.transaction(|state, _| {
+        state.find_mut(&old)?.enqueued_clock_ms = 100;
+        let request = state.find_mut(&urgent)?;
+        request.enqueued_clock_ms = 1_200_099;
+        request.priority = 3;
+        request.class = "must-fix".into();
+        Ok(())
+    })?;
+    let now = now_ms()?;
+    let before = status_at(&store, now, 1_200_099)?;
+    assert_eq!(
+        before.requests[0].starvation_reservation_in_seconds,
+        Some(0.001)
+    );
+    assert_eq!(before.requests[1].trace.position, Some(1));
+    let due = status_at(&store, now, 1_200_100)?;
+    assert_eq!(due.requests[0].starvation_reservation_in_seconds, Some(0.0));
+    assert_eq!(due.requests[0].trace.position, Some(1));
+    assert_eq!(
+        due.requests[1].starvation_reservation_in_seconds,
+        Some(1199.999)
+    );
+    // Re-reading an edited policy updates the countdown immediately.
+    let mut config = Config::read(&store.config_path)?;
+    config.max_wait_ms = 1_800_000;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    assert_eq!(
+        status_at(&store, now, 1_200_100)?.requests[0].starvation_reservation_in_seconds,
+        Some(600.0)
+    );
+    store.transaction(|state, _| {
+        let request = state.find_mut(&old)?;
+        request.phase = Phase::Cancelled;
+        request.ended_at_ms = Some(now);
+        request.ended_clock_ms = Some(1_200_100);
+        Ok(())
+    })?;
+    let done = status_at(&store, now, 1_200_100)?;
+    assert_eq!(done.requests[0].starvation_reservation_in_seconds, None);
+    let json = serde_json::to_value(&due)?;
+    assert_eq!(
+        json["requests"][0]["starvation_reservation_in_seconds"],
+        0.0
+    );
+    Ok(())
+}
+
 /// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-580.
 #[test]
 fn status_reports_worker_readiness_until_matching_claim_is_registered() -> Result<()> {

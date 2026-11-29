@@ -1273,6 +1273,9 @@ pub struct Report {
 /// One redacted request, including exact wait/hold ages and uncertainty.
 #[derive(Serialize)]
 pub struct RequestReport {
+    /// Seconds until cross-class reservation eligibility; zero once due, null outside the queue.
+    /// Owner sharing and resource gates still apply, and older eligible waiters go first.
+    pub starvation_reservation_in_seconds: Option<f64>,
     /// Blockers recomputed from the current policy and host sample; no history.
     pub current_blocked_reasons: Vec<ix_build::wire::BlockObservation>,
     /// Accumulated observations retained for wait-time analysis.
@@ -1507,7 +1510,7 @@ fn status_at(store: &Store, now: u64, clock: u64) -> Result<Report> {
 }
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
-/// Implements: FR-005-AC-1. Provenance: SWM-529.
+/// Implements: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-529, SWM-601.
 fn status_with_clock(
     store: &Store,
     mut read_clock: impl FnMut() -> Result<(u64, u64)>,
@@ -1558,6 +1561,13 @@ fn status_with_clock(
                     .map(|processes| processes.identity(worker, &request.id))
             });
             Ok(RequestReport {
+                starvation_reservation_in_seconds: (request.phase == Phase::Queued).then(|| {
+                    config
+                        .max_wait_ms
+                        .saturating_sub(clock.saturating_sub(request.enqueued_clock_ms))
+                        as f64
+                        / 1000.0
+                }),
                 current_blocked_reasons: if request.phase == Phase::Queued {
                     let mut blocks = state.block_observations(
                         &request.id,
