@@ -537,6 +537,90 @@ impl Ledger {
                 });
             }
         };
+        // Shared totals ensure status and Prometheus describe the same exposure.
+        // Implements: FR-005-AC-1. Provenance: SWM-558.
+        let mode = config.memory_admission.label();
+        let mode_labels = labels(&[("memory_admission", mode)]);
+        let enforced =
+            config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted;
+        gauge(
+            "ix_build_memory_admission_info",
+            "Effective memory admission mode.",
+            mode_labels.clone(),
+            1.,
+        );
+        let totals = state.active_memory();
+        for (name, help, value) in [
+            (
+                "ix_build_memory_budget_enforced",
+                "Whether admission enforces the reservation budget sum.",
+                u64::from(enforced),
+            ),
+            (
+                "ix_build_memory_configured_budget_bytes",
+                "Configured build budget; not a reservation-sum constraint in live_available mode.",
+                config.memory_budget_bytes.unwrap_or(0),
+            ),
+            (
+                "ix_build_max_request_memory_bytes",
+                "Effective per-request hard-cap ceiling.",
+                config.request_memory_cap().unwrap_or(0),
+            ),
+            (
+                "ix_build_memory_cap_overcommit_percent",
+                "Allowed aggregate hard-cap exposure percentage in live_available mode.",
+                u64::from(config.memory_cap_overcommit_percent),
+            ),
+            (
+                "ix_build_memory_expected_peak_percent",
+                "Expected peak percentage charged for unused running growth.",
+                u64::from(config.memory_expected_peak_percent),
+            ),
+            (
+                "ix_build_memory_cap_sum_limit_bytes",
+                "Effective aggregate hard-cap ceiling in live_available mode.",
+                config.memory_cap_sum_limit(),
+            ),
+            (
+                "ix_build_memory_hard_cap_sum_bytes",
+                "Sum of running hard caps; exposure rather than measured memory.",
+                totals.memory_hard_cap_sum_bytes,
+            ),
+            (
+                "ix_build_memory_sampled_usage_bytes",
+                "Sum of latest valid watchdog usage samples; may be incomplete.",
+                totals.memory_sampled_usage_bytes,
+            ),
+            (
+                "ix_build_memory_unsampled_running",
+                "Running trees without a valid latest watchdog usage sample.",
+                u64::from(totals.memory_unsampled_running),
+            ),
+        ] {
+            gauge(name, help, mode_labels.clone(), value as f64);
+        }
+        if let Some(bytes) = totals.memory_current_usage_bytes {
+            gauge(
+                "ix_build_memory_current_usage_bytes",
+                "Latest watchdog usage summed across all running trees.",
+                mode_labels.clone(),
+                bytes as f64,
+            );
+        }
+        if enforced {
+            gauge(
+                "ix_build_memory_budget_used_bytes",
+                "Active admission reservations charged to the budget.",
+                mode_labels.clone(),
+                state.memory_used(config) as f64,
+            );
+            gauge(
+                "ix_build_memory_budget_total_bytes",
+                "Enforced admission reservation budget.",
+                mode_labels,
+                config.memory_budget_bytes.unwrap_or(0) as f64,
+            );
+        }
         let mut active_memory = BTreeMap::<(&str, &str), (u64, u64)>::new();
         if let Some(head) = state.next(config, clock) {
             let reservation = crate::runtime::admission_reservation(
@@ -601,14 +685,6 @@ impl Ledger {
             ("ix_build_running", running.len() as f64),
             ("ix_build_units_used", f64::from(state.used())),
             ("ix_build_units_capacity", f64::from(config.capacity_units)),
-            (
-                "ix_build_memory_budget_used_bytes",
-                state.memory_used(config) as f64,
-            ),
-            (
-                "ix_build_memory_budget_total_bytes",
-                config.memory_budget_bytes.unwrap_or(0) as f64,
-            ),
             (
                 "ix_build_oldest_running_seconds",
                 running

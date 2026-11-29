@@ -1075,6 +1075,23 @@ fn launch_worker(
 /// Redacted snapshot suitable for deterministic monitoring consumers.
 #[derive(Serialize)]
 pub struct Report {
+    /// Effective memory admission mode.
+    pub memory_admission: crate::config::MemoryAdmissionMode,
+    /// Whether the reservation sum is bounded by memory_budget_bytes.
+    pub memory_budget_enforced: bool,
+    /// Mode-specific description of the budget and protections.
+    pub memory_budget_status: &'static str,
+    /// Configured budget retained independently of enforcement mode.
+    pub memory_configured_budget_bytes: Option<u64>,
+    /// Allowed aggregate hard-cap exposure as a percentage of the build budget.
+    pub memory_cap_overcommit_percent: u32,
+    /// Expected peak percentage charged for future growth in live mode.
+    pub memory_expected_peak_percent: u32,
+    /// Effective aggregate hard-cap ceiling for live admission.
+    pub memory_cap_sum_limit_bytes: u64,
+    /// Running hard-cap exposure and latest measured usage.
+    #[serde(flatten)]
+    pub active_memory: crate::model::ActiveMemory,
     /// Shared user slice for build scopes.
     pub memory_slice: String,
     /// Configured aggregate slice ceiling.
@@ -1091,7 +1108,7 @@ pub struct Report {
     pub memory_reserve_per_job_effective: std::collections::BTreeMap<String, u64>,
     /// Sum of reservations held by active leases.
     pub memory_reserved_bytes: u64,
-    /// Whole host admission budget for comparison with active and head reservations.
+    /// Enforced reservation budget; null in live_available mode.
     pub memory_budget_bytes: Option<u64>,
     /// Durable admission hold; queued identity and ordering remain unchanged.
     pub queue_hold: Option<crate::queue::Hold>,
@@ -1406,9 +1423,14 @@ fn status_with_clock(
     };
     let positions = state.queue_positions(&config, clock);
     let used = state.used();
-    let free_budget = config
-        .memory_budget_bytes
-        .map(|budget| budget.saturating_sub(state.memory_used(&config)));
+    let free_budget = (config.memory_admission
+        == crate::config::MemoryAdmissionMode::LeaseAccounted)
+        .then_some(
+            config
+                .memory_budget_bytes
+                .map(|budget| budget.saturating_sub(state.memory_used(&config))),
+        )
+        .flatten();
     let requests = state
         .requests
         .iter()
@@ -1478,6 +1500,22 @@ fn status_with_clock(
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Report {
+        memory_admission: config.memory_admission,
+        memory_budget_enforced: config.memory_admission
+            == crate::config::MemoryAdmissionMode::LeaseAccounted,
+        memory_budget_status: match config.memory_admission {
+            crate::config::MemoryAdmissionMode::LeaseAccounted => {
+                "enforced: active admission reservations plus candidate must fit the budget"
+            }
+            crate::config::MemoryAdmissionMode::LiveAvailable => {
+                "reservation budget not enforced: available RAM, unused expected growth, cap-sum ceiling, reserve, floor and PSI/swap gates protect admission; see memory_slice_status for aggregate enforcement"
+            }
+        },
+        memory_configured_budget_bytes: config.memory_budget_bytes,
+        memory_cap_overcommit_percent: config.memory_cap_overcommit_percent,
+        memory_expected_peak_percent: config.memory_expected_peak_percent,
+        memory_cap_sum_limit_bytes: config.memory_cap_sum_limit(),
+        active_memory: state.active_memory(),
         memory_slice: crate::build_slice::name(&state.store_id),
         memory_slice_limit_bytes: config.build_memory_limit(),
         memory_slice_status: if state.requests.iter().any(|r| {
@@ -1523,7 +1561,10 @@ fn status_with_clock(
             .map(|class| (class.clone(), state.memory_history.per_job(class, &config)))
             .collect(),
         memory_reserved_bytes: state.memory_used(&config),
-        memory_budget_bytes: config.memory_budget_bytes,
+        memory_budget_bytes: (config.memory_admission
+            == crate::config::MemoryAdmissionMode::LeaseAccounted)
+            .then_some(config.memory_budget_bytes)
+            .flatten(),
         queue_hold: store.queue_hold()?,
         queue_hold_age_ms: store.queue_hold()?.map(|h| now.saturating_sub(h.since_ms)),
         queue_hold_waiting_for: if store.queue_hold()?.is_some() {
