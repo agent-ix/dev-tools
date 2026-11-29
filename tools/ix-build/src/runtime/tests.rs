@@ -515,9 +515,12 @@ fn nested_oom_without_peak_does_not_report_the_outer_scopes_peak() -> Result<()>
             scope: "nested.scope".into(),
             memory_max: Some(67108864),
             memory_peak: None,
+            oom_kill_count: 1,
         })?,
     )?;
     evidence.read_nested_evidence(&store, &id)?;
+    evidence.read_nested_evidence(&store, &id)?;
+    assert_eq!(evidence.oom_kill_count, 1);
     evidence.read_known_files();
     assert_eq!(evidence.peak_bytes, None);
     store.transaction(|state, _| {

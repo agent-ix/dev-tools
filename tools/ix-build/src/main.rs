@@ -101,8 +101,10 @@ enum Action {
     ScopeCommand {
         #[arg(long)]
         evidence: PathBuf,
+        #[arg(long)]
+        require_memory_cap: bool,
         #[arg(required = true, trailing_var_arg = true)]
-        command: Vec<String>,
+        command: Vec<OsString>,
     },
     /// List stable error codes, or validate one code spelling.
     ErrorCodes { code: Option<String> },
@@ -355,8 +357,13 @@ fn execute(cli: Cli) -> Result<i32> {
         std::io::copy(&mut std::io::stdin(), &mut std::io::sink())?;
         return Ok(0);
     }
-    if let Action::ScopeCommand { evidence, command } = &cli.command {
-        return scope_command::run(evidence, command);
+    if let Action::ScopeCommand {
+        evidence,
+        require_memory_cap,
+        command,
+    } = &cli.command
+    {
+        return scope_command::run(evidence, command, *require_memory_cap);
     }
     if matches!(&cli.command, Action::BlockingLock) {
         blocking_lock::inherited()?;
