@@ -278,7 +278,7 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `owner_running_share` | Positive concurrent-unit share while another owner waits; absent/null uses ceil(capacity_units/active_owners). |
 | `tmpdir` | Temporary directory override; relative paths resolve from command cwd. Absent/null uses a short per-owner directory outside Git. |
 | `max_request_memory` | Maximum automatic or explicit hard cap; absent/null uses half the effective build budget. Explicit `--memory` requires lease accounting. |
-| `memory_expected_peak_percent` | Expected peak percentage of each hard cap in live admission; 1–100, default 100. |
+| `memory_expected_peak_percent` | Expected peak percentage of each hard cap in live admission; 1–100, default 50. |
 | `memory_cap_overcommit_percent` | Maximum summed caps relative to the effective build budget in live admission; 100–200, default 100. |
 | `memory_per_unit_bytes` | RAM budget charged per requested unit in `live_available` mode; optional in `lease_accounted` mode. |
 | `memory_reserve_bytes` | RAM retained outside builds by live admission and the aggregate slice ceiling; defaults to one quarter of RAM. |
@@ -789,14 +789,26 @@ and the larger of `memory_reserve_bytes` and `memory_available_floor_bytes`.
 The existing per-unit reserve check also applies.
 
 Summed running and candidate caps must fit the effective build budget multiplied by
-`memory_cap_overcommit_percent`, rounded down. Both percentages default to 100.
-Lower expected peaks or higher overcommit explicitly permit simultaneous growth beyond the budget;
-the enforced slice ceiling remains the final aggregate limit.
-Automatic and explicit requests above `max_request_memory` are refused with the requested and permitted bytes.
+`memory_cap_overcommit_percent`, rounded down. The cap-sum percentage defaults to 100;
+expected peaks default to 50% of hard caps. This fallback allows concurrency before
+builds grow; the independent cap-sum bound still covers every running build at its full cap.
+An operator can raise the cap-sum percentage to permit growth beyond the build budget;
+the enforced slice ceiling then provides the final aggregate limit.
+
+The effective request ceiling also fits the cap-sum and growth gates on an idle host.
+Automatic Cargo jobs shrink to fit that ceiling before admission.
+Fixed legacy caps and explicit total-memory requests above it are refused with requested and permitted bytes.
+An impossible head is removed before selecting the next request.
+Smaller requests can backfill behind memory-blocked heads in both admission modes,
+until the head reaches `(maximum priority + 1) * aging_ms`.
+Every backfill grant passes the same capacity, pressure, reserve, growth and cap-sum gates.
 
 Queue reasons `memory_growth_headroom` and `memory_cap_sum` report required bytes as `value`
 and available bytes or the cap-sum ceiling as `limit`. Equality passes.
 An impossible request waiting behind another request reports `memory_request_invalid` with its refusal numbers.
+For a growth blocker, the difference between `value` and `limit` is the additional available RAM needed.
+For a cap-sum blocker, that difference is the running cap exposure that must finish before admission.
+Reduce requested jobs or total memory to lower either requirement.
 Pressure gates keep requests queued and report PSI or paging measurements while pressure persists.
 Running builds keep their grants. Select `on_missing_cgroup=refuse` to require aggregate confinement;
 with watchdog fallback, `memory_slice_status` and each affected lease explicitly report missing aggregate enforcement.
@@ -851,8 +863,8 @@ measured-usage and unsampled-tree gauges mirror the status fields.
 
 Live admission protects host memory with available-memory reserve and floor,
 pressure stall information (PSI) and swap gates, unused expected-growth accounting, and a bounded hard-cap sum.
-Overcommitted caps or expected peaks below 100% still permit simultaneous
-growth beyond available memory. Aggregate kernel confinement protects the host
+Expected peaks below 100% can permit growth beyond currently available memory;
+overcommitted caps can also exceed the build budget. Aggregate kernel confinement protects the host
 only when the reported slice is enforced; the RSS watchdog fallback enforces
 individual caps and cannot promise aggregate confinement.
 

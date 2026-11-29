@@ -463,7 +463,7 @@ fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Resu
     if bytes > cap {
         return Err(Error::new(
             ErrorCode::Request,
-            format!("requested hard cap {bytes} exceeds max_request_memory {cap}"),
+            format!("requested hard cap {bytes} exceeds effective request ceiling {cap}; reduce memory or jobs to fit"),
         )
         .with_failure(crate::diagnostics::Failure::refused(
             ix_build::wire::Code::RefusedClassCap,
@@ -471,7 +471,7 @@ fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Resu
             "policy.max_request_memory",
             cap.into(),
             bytes.into(),
-            "requested hard cap bytes; default is half the effective build budget",
+            "requested hard cap bytes; ceiling includes max_request_memory and idle-host live memory bounds; reduce memory or jobs to fit",
         )));
     }
     Ok(())
@@ -479,11 +479,26 @@ fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Resu
 
 /// Hard cap that would be frozen by the next grant, including legacy fixed caps.
 /// Implements: FR-005-AC-4. Provenance: SWM-559.
+/// Implements: FR-015-AC-8. Provenance: SWM-572.
 pub(crate) fn admission_memory_cap(
     request: &Request,
     config: &Config,
     active_units: u32,
 ) -> Result<u64> {
+    if config.memory_admission == crate::config::MemoryAdmissionMode::LiveAvailable {
+        let needed = u64::from(request.units)
+            .saturating_mul(config.memory_per_unit_bytes)
+            .saturating_add(config.memory_reserve_bytes);
+        if needed > config.total_memory_bytes {
+            return Err(Error::new(ErrorCode::Request,
+                format!("idle-host memory reserve needs {needed} bytes, host has {}; reduce request units to fit", config.total_memory_bytes))
+                .with_failure(crate::diagnostics::Failure::refused(
+                    ix_build::wire::Code::RefusedMemoryBudget,
+                    &request.class, "host.total_memory_bytes", config.total_memory_bytes.into(),
+                    needed.into(), "idle-host memory reserve bytes; reduce request units to fit",
+                )));
+        }
+    }
     if (request.memory_parallelism.is_none() && request.memory_cap_bytes.is_some())
         || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
     {

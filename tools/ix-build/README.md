@@ -243,6 +243,7 @@ Admission never exceeds the sum of
 reserved memory allowed by the measured budget.
 
 Live admission charges running builds' unused expected peaks before admitting another build.
+Expected peaks default to half the hard cap; memory-blocked heads allow bounded backfill.
 By default, summed hard caps also fit the build budget.
 See [growth accounting and aggregate confinement](reference.md#aggregate-build-memory-confinement) for limits, reserve behavior, and numeric queue reasons.
 

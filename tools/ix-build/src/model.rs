@@ -951,6 +951,7 @@ impl State {
     }
 
     /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+    /// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
     pub(crate) fn admission_reason(
         &self,
         id: &RequestId,
@@ -974,24 +975,39 @@ impl State {
             // Capacity remains charged to every admitted lease; never overcommit.
             let reservation_ms =
                 (u64::from(config.max_priority()) + 1).saturating_mul(config.aging_ms);
-            let free = config
-                .memory_budget_bytes
-                .unwrap_or(0)
-                .saturating_sub(self.memory_used(config));
-            let backfill = config.memory_admission == MemoryAdmissionMode::LeaseAccounted
-                && crate::runtime::admission_reservation(
-                    self,
-                    next,
-                    config,
-                    self.used().saturating_add(next.units),
-                )? > free
-                && clock.saturating_sub(next.enqueued_clock_ms) < reservation_ms
-                && crate::runtime::admission_reservation(
-                    self,
-                    request,
-                    config,
-                    self.used().saturating_add(request.units),
-                )? <= free;
+            let backfill = if clock.saturating_sub(next.enqueued_clock_ms) >= reservation_ms {
+                false
+            } else {
+                match config.memory_admission {
+                    MemoryAdmissionMode::LeaseAccounted => {
+                        let free = config
+                            .memory_budget_bytes
+                            .unwrap_or(0)
+                            .saturating_sub(self.memory_used(config));
+                        crate::runtime::admission_reservation(
+                            self,
+                            next,
+                            config,
+                            self.used().saturating_add(next.units),
+                        )? > free
+                            && crate::runtime::admission_reservation(
+                                self,
+                                request,
+                                config,
+                                self.used().saturating_add(request.units),
+                            )? <= free
+                    }
+                    MemoryAdmissionMode::LiveAvailable => {
+                        if let Some(sample) = sample {
+                            !self.live_memory_blocks(next, config, sample)?.is_empty()
+                                || sample.block_reason(config, now, self.used(), next.units)
+                                    == Some("memory_reserve")
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
             if !backfill {
                 return Ok(Some("fifo_or_priority_reservation"));
             }
