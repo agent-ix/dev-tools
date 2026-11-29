@@ -28,7 +28,8 @@ choose a representation whose coverage can be audited directly.
 1. Record the changed crates and files, repository conventions, and CI
    workflow diff. Check whether the change narrows a gate before drawing
    conclusions from a green suite.
-2. Apply the core checks below. Open the linked `rust-style` references and
+2. Answer the alignment questions, then apply the core checks below. Open
+   the linked `rust-style` references and
    [detailed review checks](references/review-checks.md) for the parts of the
    change they cover. Inspect callers and tests needed to establish behavior.
 3. Find concrete failure scenarios: malformed or untrusted input reaching a
@@ -52,6 +53,41 @@ criterion links, new tests' trace tags, related code examined, and the PR's list
 of criteria and tests. For a dependency version move, check the old and new
 revisions, changed files and public items, local references, focused tests, and
 the PR's comparison of those results.
+
+## Alignment
+
+For each thing the change decides, produces, consumes or promises, answer:
+
+1. What does it need to interface with? Name each counterpart and where it is.
+2. What must agree: the meaning of values, outcomes and refusals, types and
+   format, versions, ordering and limits.
+3. How is that known? A shared definition, or a test or comparison that would
+   fail if the two drifted. Reading both and finding no difference is reported
+   as exactly that; it is not proof.
+
+Look for these counterparts: the same decision made elsewhere (another route,
+backend or input form, replay, or a hand-written copy of a loop or match); the
+producer of the input and the consumer of the output; the checker; the
+requirement and its upstream spec; stored or wire data written by other
+versions; other repositories in the same dependency graph; and user-facing
+commands and docs.
+
+The PR lists the counterparts. "None" says what was searched. Check the list
+and look for a counterpart it misses. A counterpart that disagrees, with a
+wrong result reachable, is High. A counterpart with nothing that would catch
+drift is Medium.
+
+**One rule, one definition** is the case where the counterpart is the same
+decision. Producer code that decides a result (verdict, outcome, refusal,
+cause, classification, bound or combination) calls one shared function; a
+second copy is a finding. A checker is written separately on purpose: calling
+the producer's decision code is a finding, and its answers are compared with
+the producer's by a test with hand-derived expected values, including the
+empty, undefined, limit-reached and boundary cases.
+
+Shared types, boundaries, requirement tags and dependency version moves are
+also cases of alignment. Their checks are the sections that own them; do not
+repeat them here.
 
 ## Core review checks
 
