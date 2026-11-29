@@ -187,7 +187,13 @@ Queued requests expose `memory_needed_bytes`, `memory_free_budget_bytes`,
 per-state timestamps/durations, and cumulative `blocked_reasons` with observed
 value, limit and seconds. Reasons can overlap. Memory-blocked heads allow
 fitting backfill until `(maximum priority + 1) * aging_ms`, then reserve
-admission to prevent starvation. Must-fix always precedes aged lower classes.
+admission to prevent starvation. Must-fix precedes aged lower classes until
+`max_wait_ms` (default 1,200,000 ms / 20 minutes). Then the oldest eligible
+waiter reserves capacity across all classes, with backfill stopped. Owner
+sharing and every resource gate still apply; running leases continue.
+Status request `starvation_reservation_in_seconds` counts down to eligibility,
+is zero when due, and is null outside the queue. Actual admission requires
+older eligible waiters and resource blockers to clear.
 Backfill never exceeds the memory budget.
 
 `metrics` exports `ix_build_requests_total{host,class,outcome}`,

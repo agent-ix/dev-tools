@@ -293,6 +293,8 @@ pub struct Config {
     pub maximum_load: f64,
     /// Priority aging step; reservation starts after (P+1) steps.
     pub aging_ms: u64,
+    /// Wait before the oldest eligible request reserves capacity across all classes.
+    pub max_wait_ms: u64,
     /// Maximum wall duration of any running command.
     pub hold_ms: u64,
     /// Maximum installer drain wait; callers may choose a shorter timeout.
@@ -388,6 +390,7 @@ impl Default for Config {
             disk_path: PathBuf::from("."),
             maximum_load: 8.0,
             aging_ms: 60_000,
+            max_wait_ms: 1_200_000,
             hold_ms: 5_400_000,
             install_drain_timeout_ms: 1_200_000,
             policy_writer_wait_ms: 10_000,
@@ -641,6 +644,9 @@ impl Config {
                 "aging_ms",
                 "must be positive and fit the priority range",
             ));
+        }
+        if self.max_wait_ms == 0 {
+            return Err(invalid("max_wait_ms", "must be positive"));
         }
         for (key, value, maximum) in [
             (
@@ -1354,7 +1360,21 @@ mod tests {
         assert_eq!(config.memory_admission, MemoryAdmissionMode::LeaseAccounted);
         assert_eq!(config.on_missing_cgroup, OnMissingCgroup::RssWatchdog);
         assert_eq!(config.priority_classes.get("periodic"), Some(&0));
+        assert_eq!(config.max_wait_ms, 1_200_000);
         config.validate()
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-601.
+    #[test]
+    fn max_wait_policy_accepts_positive_override_and_rejects_zero() -> Result<()> {
+        let mut config: Config = serde_json::from_str(
+            r#"{"host":"build-host","capacity_units":1,"maximum_units":1,"max_wait_ms":50}"#,
+        )?;
+        assert_eq!(config.max_wait_ms, 50);
+        config.validate()?;
+        config.max_wait_ms = 0;
+        assert!(config.validate().is_err());
+        Ok(())
     }
 
     #[test]

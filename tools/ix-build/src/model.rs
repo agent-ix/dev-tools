@@ -916,7 +916,7 @@ impl State {
         OwnerAdmission::new(self, config).holds(request)
     }
 
-    /// Implements: FR-005-AC-4. Provenance: SWM-580.
+    /// Implements: FR-005-AC-4. Provenance: SWM-580, SWM-601.
     pub(crate) fn next<'a>(&'a self, config: &Config, clock: u64) -> Option<&'a Request> {
         let owners = OwnerAdmission::new(self, config);
         let feasible = || {
@@ -927,7 +927,14 @@ impl State {
                     && !owners.holds(request)
             })
         };
-        // Urgent work always wins over lower classes, even after aging.
+        // Bound class starvation without bypassing owner or resource gates.
+        if let Some(starved) = feasible()
+            .filter(|r| clock.saturating_sub(r.enqueued_clock_ms) >= config.max_wait_ms)
+            .min_by_key(|r| r.sequence)
+        {
+            return Some(starved);
+        }
+        // Urgent work wins until an eligible request reaches the maximum wait.
         if let Some(urgent) = feasible()
             .filter(|r| r.class == "must-fix")
             .min_by_key(|r| r.sequence)
@@ -983,8 +990,9 @@ impl State {
         if next.id != *id {
             // Backfill only memory-blocked heads before their bounded reservation.
             // Capacity remains charged to every admitted lease; never overcommit.
-            let reservation_ms =
-                (u64::from(config.max_priority()) + 1).saturating_mul(config.aging_ms);
+            let reservation_ms = ((u64::from(config.max_priority()) + 1)
+                .saturating_mul(config.aging_ms))
+            .min(config.max_wait_ms);
             let backfill = if clock.saturating_sub(next.enqueued_clock_ms) >= reservation_ms {
                 false
             } else {

@@ -9,6 +9,7 @@ fn aged_owner_share_blocked_head_does_not_reserve_against_other_owners() -> Resu
     let mut config = policy();
     config.capacity_units = 16;
     config.owner_running_share = Some(2);
+    config.max_wait_ms = 400;
     let mut running = request(1, 0, 2, 0);
     running.owner = "busy".into();
     running.phase = Phase::Running;
@@ -280,7 +281,7 @@ fn host_c_memory_backfill_is_bounded_and_never_overcommits() -> Result<()> {
 
 /// Trace: FR-005-AC-1, FR-005-AC-8
 #[test]
-fn must_fix_always_precedes_aged_block_or_point() -> Result<()> {
+fn must_fix_precedes_aged_block_or_point_before_max_wait() -> Result<()> {
     let config = policy();
     for class in ["block", "point"] {
         let mut old = request(1, 2, 1, 0);
@@ -300,6 +301,168 @@ fn must_fix_always_precedes_aged_block_or_point() -> Result<()> {
             None
         );
     }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-005-AC-8. Provenance: SWM-601.
+#[test]
+fn max_wait_reserves_next_capacity_ahead_of_a_steady_must_fix_stream() -> Result<()> {
+    const GB: u64 = 1_000_000_000;
+    for mode in [
+        MemoryAdmissionMode::LiveAvailable,
+        MemoryAdmissionMode::LeaseAccounted,
+    ] {
+        for class in ["point", "block", "periodic"] {
+            let mut config = policy();
+            config.capacity_units = 8;
+            config.maximum_units = 8;
+            config.total_memory_bytes = 112 * GB;
+            config.memory_reserve_bytes = 8 * GB;
+            config.memory_budget_bytes = Some(104 * GB);
+            config.memory_admission = mode;
+            config.aging_ms = 60_000;
+            let mut requests = Vec::new();
+            for sequence in 1..=6 {
+                let mut running = request(sequence, 3, 1, 0);
+                running.phase = Phase::Running;
+                running.class = "must-fix".into();
+                running.owner = format!("running-{sequence}");
+                running.memory_cap_bytes = Some(16 * GB);
+                requests.push(running);
+            }
+            let mut old = request(7, 0, 1, 0);
+            old.class = class.into();
+            old.owner = "waiting".into();
+            old.memory_cap_bytes = Some(12 * GB);
+            requests.push(old);
+            for sequence in 8..=19 {
+                let mut urgent = request(sequence, 3, 1, config.max_wait_ms - 1);
+                urgent.class = "must-fix".into();
+                urgent.owner = format!("urgent-{sequence}");
+                urgent.memory_cap_bytes = Some(16 * GB);
+                requests.push(urgent);
+            }
+            let mut state = state(requests);
+            let mut host = sample();
+            host.memory_available_bytes = Some(112 * GB);
+            assert_eq!(
+                state
+                    .next(&config, config.max_wait_ms - 1)
+                    .map(|r| r.sequence),
+                Some(8)
+            );
+            assert_eq!(
+                state.next(&config, config.max_wait_ms).map(|r| r.sequence),
+                Some(7)
+            );
+            assert_eq!(
+                state.queue_position(&RequestId("r7".into()), &config, config.max_wait_ms),
+                Some(1)
+            );
+            // Six 16 GB caps leave 8 GB; the old 12 GB request still cannot fit.
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r7".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    config.max_wait_ms
+                )?,
+                Some(if mode == MemoryAdmissionMode::LiveAvailable {
+                    "memory_cap_sum"
+                } else {
+                    "memory_budget"
+                })
+            );
+            // A smaller urgent request cannot backfill once the reservation is due.
+            state.requests[7].memory_cap_bytes = Some(4 * GB);
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r8".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    config.max_wait_ms
+                )?,
+                Some("fifo_or_priority_reservation")
+            );
+            // One 16 GB lease ends: 80 + 12 = 92 <= 104 GB. The oldest gets it.
+            state.requests[0].phase = Phase::Succeeded;
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r7".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    config.max_wait_ms
+                )?,
+                None
+            );
+            // Resource gates still apply to the reserved request.
+            host.load_one = config.maximum_load;
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r7".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    config.max_wait_ms
+                )?,
+                Some("host_load")
+            );
+            host.load_one = 0.0;
+            host.disk_available_bytes = 0;
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r7".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    config.max_wait_ms
+                )?,
+                Some("disk_reserve")
+            );
+            host.disk_available_bytes = 10_000;
+            config.capacity_units = 5;
+            assert_eq!(
+                state.admission_reason(
+                    &RequestId("r7".into()),
+                    &config,
+                    Some(&host),
+                    500,
+                    config.max_wait_ms
+                )?,
+                Some("capacity_occupied")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-601.
+#[test]
+fn max_wait_shorter_than_aging_stops_backfill_and_uses_oldest_eligible_sequence() -> Result<()> {
+    let mut config = policy();
+    config.max_wait_ms = 50;
+    config.memory_admission = MemoryAdmissionMode::LeaseAccounted;
+    config.memory_budget_bytes = Some(100);
+    let mut large = request(1, 0, 1, 0);
+    large.memory_cap_bytes = Some(200);
+    let mut urgent = request(2, 3, 1, 25);
+    urgent.class = "must-fix".into();
+    let mut state = state(vec![large, urgent]);
+    assert_eq!(state.next(&config, 49).map(|r| r.sequence), Some(2));
+    assert_eq!(state.next(&config, 50).map(|r| r.sequence), Some(1));
+    assert_eq!(
+        state.admission_reason(&RequestId("r2".into()), &config, Some(&sample()), 500, 50)?,
+        Some("fifo_or_priority_reservation")
+    );
+    assert_eq!(state.next(&config, 100).map(|r| r.sequence), Some(1));
+    state.requests[0].units = config.capacity_units + 1;
+    assert_eq!(state.next(&config, 100).map(|r| r.sequence), Some(2));
+    state.requests[0].units = 1;
+    state.requests[0].stop = Some(StopReason::Cancelled);
+    assert_eq!(state.next(&config, 100).map(|r| r.sequence), Some(2));
     Ok(())
 }
 

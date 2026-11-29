@@ -71,8 +71,8 @@ Status and events carry a flat diagnostic (`code`, `message`, `limit_key`,
 The [ix-build skill](../../skills/ix-build/SKILL.md) lists the stable
 error codes and metrics. `memory_needed_bytes` and `memory_free_budget_bytes`
 in each status request explain memory-budget waits. Backfill can use free
-budget until the head's `(maximum priority + 1) * aging_ms` reservation;
-must-fix always precedes aged lower classes.
+budget until the head's `(maximum priority + 1) * aging_ms` reservation.
+After `max_wait_ms`, the oldest eligible waiter takes precedence across all classes.
 
 ## Status JSON
 
@@ -111,8 +111,15 @@ An observed successful exit has no failure code or claimed kill, even when
 
 Owner-share-blocked requests cannot reserve capacity against other owners.
 After `(maximum priority + 1) * aging_ms`, eligible requests reserve capacity
-in enqueue order before normal owner turns. Must-fix retains precedence;
-owner sharing and resource safety gates still apply.
+in enqueue order before normal owner turns. Must-fix retains precedence until
+`max_wait_ms` (default 1,200,000 ms, or 20 minutes).
+At that threshold, the oldest eligible waiter reserves the next capacity across
+all classes, and backfill stops. Owner sharing and every resource gate still apply.
+The threshold bounds priority overtaking; admission waits for existing leases,
+older eligible waiters, and resource blockers to clear. Running work continues.
+`starvation_reservation_in_seconds` counts down to that threshold for each queued
+request and is null outside the queue. Zero means the wait threshold has been reached.
+Owner-share-blocked or capacity-infeasible requests cannot reserve against other owners.
 
 The following projection was captured from `ix-build status` on ix-build
 0.2.0, which exited 0. Owner and request identifiers are anonymized:
@@ -306,6 +313,7 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `disk_path` | Directory selecting the measured filesystem. |
 | `maximum_load` | New admission requires load strictly below this value. |
 | `aging_ms` | Positive priority aging interval. |
+| `max_wait_ms` | Positive cross-class reservation threshold; default 1,200,000 milliseconds. |
 | `hold_ms` | Positive running command deadline. |
 | `termination_grace_ms` | SIGTERM grace before forced cleanup. |
 | `sample_file` | Host-agent sample path, or null for local measurements. |
@@ -814,7 +822,7 @@ Automatic Cargo jobs shrink to fit that ceiling before admission.
 Fixed legacy caps and explicit total-memory requests above it are refused with requested and permitted bytes.
 An impossible head is removed before selecting the next request.
 Smaller requests can backfill behind memory-blocked heads in both admission modes,
-until the head reaches `(maximum priority + 1) * aging_ms`.
+until the head reaches `(maximum priority + 1) * aging_ms` or `max_wait_ms`, whichever comes first.
 Every backfill grant passes the same capacity, pressure, reserve, growth and cap-sum gates.
 
 Queue reasons `memory_growth_headroom` and `memory_cap_sum` report required bytes as `value`
