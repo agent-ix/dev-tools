@@ -129,21 +129,24 @@ pub(super) fn run(path: &Path) -> Result<i32> {
     )
     .map_err(|_| unavailable())?;
     let mut input = input.lock();
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&probe.output)?;
+    let errors = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&probe.errors)?;
+    // Both sides retain open descriptors. Unlink before starting the probe so
+    // parent death cannot strand these private exchange files.
+    std::fs::remove_file(path)?;
+    std::fs::remove_file(&probe.output)?;
+    std::fs::remove_file(&probe.errors)?;
     let mut command = Command::new(&probe.program);
     command
         .args(&probe.arguments)
         .stdin(Stdio::null())
         .process_group(0)
-        .stdout(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&probe.output)?,
-        )
-        .stderr(
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&probe.errors)?,
-        );
+        .stdout(output)
+        .stderr(errors);
     if probe.clear_environment {
         command.env_clear();
     }
