@@ -37,6 +37,7 @@ pub(crate) fn policy() -> Config {
     config.max_request_memory = Some(u64::MAX);
     config.memory_limit_per_job_bytes = 100;
     config.memory_reserve_per_job_bytes = 100;
+    config.memory_reserve_per_job_by_class.clear();
     config
 }
 
@@ -1019,7 +1020,11 @@ fn live_incident_ten_large_caps_cannot_grow_together_on_a_64_gb_host() -> Result
         });
         assert_eq!(
             state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
-            Some("memory_cap_sum")
+            Some(if usage == 52 * GB {
+                "memory_reserve"
+            } else {
+                "memory_cap_sum"
+            })
         );
     }
     config.max_request_memory = None;

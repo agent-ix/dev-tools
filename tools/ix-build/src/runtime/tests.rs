@@ -381,6 +381,9 @@ fn owned_exit_result_corrects_an_orphan_inference_without_losing_success() -> Re
 fn explicit_memory_is_reserved_enforced_bounded_and_budget_authoritative() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = lease_accounted_store(root.path(), 4, 34_359_738_368, 0)?;
+    let mut policy = Config::read(&store.config_path)?;
+    policy.max_request_memory = None;
+    std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
     let submit = |bytes| {
         enqueue_with_memory(
             &store,
@@ -3080,6 +3083,8 @@ fn default_memory_reservation_and_hard_limit_are_separate() -> Result<()> {
     let mut policy: Config = serde_json::from_str(
         r#"{"host":"fixture","capacity_units":4,"maximum_units":4,"memory_budget_bytes":50000000000}"#,
     )?;
+    assert!(estimate_memory_lease(&policy, "point", 4).is_err());
+    policy.max_request_memory = Some(32_000_000_000);
     assert_eq!(estimate_memory_lease(&policy, "point", 4)?, 32_000_000_000);
     assert_eq!(
         estimate_memory_reservation(&policy, "point", 4)?,
@@ -5713,7 +5718,7 @@ fn oversized_nonhead_requests_cannot_abort_queue_observation_transactions() -> R
     let (state, _) = store.snapshot()?;
     assert_eq!(state.find(&head)?.phase, Phase::Queued);
     assert_eq!(state.find(&later)?.phase, Phase::Queued);
-    let blocks = &state.find(&later)?.active_blocked_reasons;
+    let blocks = &state.find(&later)?.trace.blocked_reasons;
     let invalid = blocks
         .iter()
         .find(|b| b.reason == "memory_request_invalid")
