@@ -110,14 +110,9 @@ impl Case {
         Ok(())
     }
 
-    fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ix-build"));
-        command
-            .current_dir(&self.repo)
-            .args(["--state"])
-            .arg(&self.state)
-            .arg("--config")
-            .arg(&self.policy);
+    fn base_command(&self, executable: &Path) -> Command {
+        let mut command = Command::new(executable);
+        command.current_dir(&self.repo);
         for key in [
             "IX_BUILD_LEASE",
             "LOCKED_BUILD_LEASE",
@@ -132,15 +127,46 @@ impl Case {
             "KACHE_RUNTIME_DIR",
             "KACHE_SOCKET_PATH",
             "CARGO_TARGET_DIR",
+            "CARGO_INCREMENTAL",
+            "CARGO_BUILD_JOBS",
+            "RUST_TEST_THREADS",
+            "RUSTC_WRAPPER",
         ] {
             command.env_remove(key);
         }
         command
     }
 
-    fn build(&self, name: &str) -> TestResult<Output> {
-        let output = self
-            .command()
+    fn command(&self) -> Command {
+        let mut command = self.base_command(Path::new(env!("CARGO_BIN_EXE_ix-build")));
+        command
+            .arg("--state")
+            .arg(&self.state)
+            .arg("--config")
+            .arg(&self.policy);
+        command
+    }
+
+    fn shim(&self) -> TestResult<Command> {
+        let directory = self.root.path().join("shim");
+        std::fs::create_dir_all(&directory)?;
+        let path = directory.join("cargo");
+        if !path.exists() {
+            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ix-build"), &path)?;
+        }
+        let mut command = self.base_command(&path);
+        command
+            .env("IX_BUILD_STATE", &self.state)
+            .env("IX_BUILD_CONFIG", &self.policy)
+            .env("IX_BUILD_OWNER", "acceptance-shim")
+            .env("IX_BUILD_CLASS", "block")
+            .env("IX_BUILD_TICKET", "SWM-473");
+        Ok(command)
+    }
+
+    fn build_command(&self, name: &str) -> Command {
+        let mut command = self.command();
+        command
             .args([
                 "run",
                 "--owner",
@@ -153,9 +179,19 @@ impl Case {
             ])
             .arg(&self.cargo)
             .args(["build", "--locked", "-j", "4", "-vv"])
-            .env("CARGO_TARGET_DIR", self.root.path().join(name))
-            .output()?;
-        Ok(output)
+            .env("CARGO_TARGET_DIR", self.root.path().join(name));
+        command
+    }
+
+    fn build(&self, name: &str) -> TestResult<Output> {
+        Ok(self.build_command(name).output()?)
+    }
+
+    fn update_policy(&self, update: impl FnOnce(&mut Value)) -> TestResult {
+        let mut policy: Value = serde_json::from_slice(&std::fs::read(&self.policy)?)?;
+        update(&mut policy);
+        std::fs::write(&self.policy, serde_json::to_vec(&policy)?)?;
+        Ok(())
     }
 
     fn request(&self) -> TestResult<Value> {
@@ -479,11 +515,12 @@ fn real_cancelled_build_is_cleaned_without_publication() -> TestResult {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let id = loop {
         if let Ok(request) = case.request()
-            && request["cache_publication"]["status"] == "pending" {
-                break request["request_id"]
-                    .as_str()
-                    .ok_or("request id")?
-                    .to_owned();
+            && request["cache_publication"]["status"] == "pending"
+        {
+            break request["request_id"]
+                .as_str()
+                .ok_or("request id")?
+                .to_owned();
         }
         if std::time::Instant::now() >= deadline {
             let _ = caller.kill();
@@ -507,5 +544,234 @@ fn real_cancelled_build_is_cleaned_without_publication() -> TestResult {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(!work.exists(), "cancelled request retained its cache");
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC3/5/8; the real Cargo shim publishes the same clean main dependency packs.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_cargo_shim_publishes_main_and_preserves_incremental_restriction() -> TestResult {
+    let case = Case::new()?;
+    let output = case
+        .shim()?
+        .args(["build", "--locked", "-j", "4"])
+        .env("CARGO_TARGET_DIR", case.root.path().join("shim-target"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        case.diagnostics()
+    );
+    assert_eq!(
+        case.request()?["cache_publication"]["status"],
+        "published",
+        "{}",
+        case.diagnostics()
+    );
+    assert!(packs(&case.remote.join("test/v3/packs/cache_dep"))? > 0);
+    let before = packs(&case.remote)?;
+    case.update_policy(|policy| {
+        policy["cargo_incremental"] = json!(false);
+    })?;
+    let output = case
+        .shim()?
+        .args(["build", "--locked", "-j", "4"])
+        .env(
+            "CARGO_TARGET_DIR",
+            case.root.path().join("shim-incremental-target"),
+        )
+        .env("CARGO_INCREMENTAL", "1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, before);
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC2/3; default lookup above a clean nested repository never gains publication rights.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_direct_and_shim_reject_manifest_outside_clean_nested_repository() -> TestResult {
+    let case = Case::new()?;
+    let nested = case.repo.join("nested");
+    std::fs::create_dir(&nested)?;
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "tests@example.invalid"],
+        vec!["config", "user.name", "Tests"],
+        vec!["commit", "--allow-empty", "-m", "nested"],
+        vec!["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(&nested)
+                .args(args)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    let direct = case
+        .build_command("nested-direct-target")
+        .current_dir(&nested)
+        .output()?;
+    assert!(
+        direct.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&direct.stderr),
+        case.diagnostics()
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, 0);
+    let shim = case
+        .shim()?
+        .current_dir(&nested)
+        .args(["build", "--locked", "-j", "4"])
+        .env(
+            "CARGO_TARGET_DIR",
+            case.root.path().join("nested-shim-target"),
+        )
+        .output()?;
+    assert!(
+        shim.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&shim.stderr),
+        case.diagnostics()
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, 0);
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC6/7; invalid profiles and failed filesystem pushes preserve successful Cargo.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_profile_and_push_failures_preserve_successful_build_result() -> TestResult {
+    let case = Case::new()?;
+    std::fs::write(case.root.path().join("kache.toml"), "not a TOML profile [")?;
+    let output = case.build("invalid-profile-target")?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        case.diagnostics()
+    );
+    assert_eq!(
+        case.request()?["cache_publication"]["reason"],
+        "config_unavailable"
+    );
+    assert_eq!(packs(&case.remote)?, 0);
+    // A regular file cannot serve as a filesystem remote directory.
+    let blocked = case.root.path().join("blocked-remote");
+    std::fs::write(&blocked, "file")?;
+    let profile = format!(
+        "[cache]\nlocal_store={}\nlocal_only=false\n[cache.remote]\ntype='filesystem'\npath={}\nprefix='test'\n",
+        json!(case.root.path().join("reader-cache")),
+        json!(blocked)
+    );
+    std::fs::write(case.root.path().join("kache.toml"), profile)?;
+    let output = case.build("failed-push-target")?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        case.diagnostics()
+    );
+    assert_eq!(
+        case.request()?["cache_publication"]["status"],
+        "failed",
+        "{}",
+        case.diagnostics()
+    );
+    assert_eq!(
+        case.request()?["cache_publication"]["reason"],
+        "push_unavailable"
+    );
+    assert_eq!(packs(&case.remote)?, 0);
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC4/7/8; an overlapping read-only request cannot share a publisher store or daemon.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_concurrent_publisher_and_reader_keep_separate_runtimes() -> TestResult {
+    let case = Case::new()?;
+    let ready = case.root.path().join("publisher-ready");
+    let release = case.root.path().join("publisher-release");
+    let script = r#"fn main() {
+        if std::env::var_os("PAUSE_PUBLICATION_TEST").is_some() {
+            std::fs::write(std::env::var_os("PUBLICATION_READY").unwrap(), "ready").unwrap();
+            let release = std::path::PathBuf::from(std::env::var_os("PUBLICATION_RELEASE").unwrap());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            while !release.exists() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }"#;
+    std::fs::write(case.repo.join("app/build.rs"), script)?;
+    case.git(&["add", "."])?;
+    case.git(&["commit", "-m", "controllable main"])?;
+    case.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let mut publisher = case
+        .build_command("concurrent-publisher")
+        .env("PAUSE_PUBLICATION_TEST", "1")
+        .env("PUBLICATION_READY", &ready)
+        .env("PUBLICATION_RELEASE", &release)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready.exists() {
+        if std::time::Instant::now() >= deadline {
+            let _ = publisher.kill();
+            let _ = publisher.wait();
+            return Err("publisher did not reach build barrier".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let publishing = case.request()?;
+    assert_eq!(publishing["cache_publication"]["status"], "pending");
+    let id = publishing["request_id"].as_str().ok_or("publisher id")?;
+    let work = case.state.join("cache-publish").join(id);
+    let publisher_socket = std::fs::read_to_string(work.join("kache.socket"))?;
+    let reader = case
+        .build_command("concurrent-reader")
+        .env("KACHE_REMOTE_READONLY", "1")
+        .output()?;
+    // Always release the publisher even when the reader failed.
+    std::fs::write(&release, "continue")?;
+    assert!(publisher.wait()?.success(), "publisher failed");
+    assert!(
+        reader.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&reader.stderr),
+        case.diagnostics()
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    let publication: Value = serde_json::from_slice(&std::fs::read(
+        case.state.join(format!("{id}.cache-publication.json")),
+    )?)?;
+    assert_eq!(publication["status"], "published");
+    assert!(packs(&case.remote.join("test/v3/packs/cache_dep"))? > 0);
+    for entry in std::fs::read_dir(case.state.join("cache-readers"))? {
+        let config = entry?.path().join("kache.toml");
+        let doc: toml_edit::DocumentMut = std::fs::read_to_string(&config)?.parse()?;
+        assert_eq!(doc["cache"]["remote_readonly"].as_bool(), Some(true));
+        assert_ne!(
+            std::fs::read_to_string(config.with_extension("socket"))?,
+            publisher_socket
+        );
+        assert_ne!(
+            doc["cache"]["local_store"].as_str(),
+            work.join("store").to_str()
+        );
+    }
+    assert!(!work.exists(), "publisher retained its private store");
     Ok(())
 }

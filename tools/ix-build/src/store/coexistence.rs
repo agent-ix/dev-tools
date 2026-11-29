@@ -101,7 +101,10 @@ impl Extensions {
                 continue;
             };
             if !request.cache_intent.recorded
-                && let Some(saved) = versions.iter().rev().find(|saved| same_request(request, saved) && saved.cache_intent.recorded)
+                && let Some(saved) = versions
+                    .iter()
+                    .rev()
+                    .find(|saved| same_request(request, saved) && saved.cache_intent.recorded)
             {
                 request.cache_intent = saved.cache_intent.clone();
             }
@@ -556,3 +559,75 @@ mod tests {
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    /// Provenance: SWM-473 AC3/6; legacy rewrites retain original source and caller restrictions.
+    #[test]
+    fn legacy_rewrite_restores_publication_intent_only_for_the_same_request() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let policy = root.path().join("policy.json");
+        fs::write(
+            &policy,
+            serde_json::to_vec(&crate::config::Config::default())?,
+        )?;
+        let store = Store::open(&root.path().join("state"), &policy)?;
+        let id = crate::runtime::enqueue(
+            &store,
+            "publication",
+            "SWM-473",
+            1,
+            0,
+            None,
+            &["true".into()],
+        )?;
+        let intent: crate::cache_publish::Intent = serde_json::from_value(serde_json::json!({
+            "recorded":true,"captured":true,"local_only":true,"read_only":true,"incremental":true,
+            "source":{"root":"/verified/repository","manifest":"/verified/repository/Cargo.toml", "workspace_manifest":"/verified/repository/Cargo.toml", "commit":"original-commit","main_ref":"refs/remotes/origin/main","tree_stamp":"original-stamp"}
+        }))?;
+        store.transaction(|state, _| {
+            state.find_mut(&id)?.cache_intent = intent.clone();
+            Ok(())
+        })?;
+        store.begin_coexistence()?;
+        let raw = fs::read(store.path.join("state.json"))?;
+        let legacy: serde_json::Value = serde_json::from_slice(&raw)?;
+        assert!(legacy["requests"][0].get("cache_intent").is_none());
+        fs::write(store.path.join("state.json"), &raw)?;
+        let (restored, _) = store.snapshot()?;
+        assert_eq!(
+            serde_json::to_value(&restored.find(&id)?.cache_intent)?,
+            serde_json::to_value(&intent)?
+        );
+        for field in [
+            "sequence",
+            "enqueued_at_ms",
+            "enqueued_clock_ms",
+            "owner",
+            "ticket",
+            "command",
+            "cwd",
+        ] {
+            let mut changed = legacy.clone();
+            let request = &mut changed["requests"][0];
+            request[field] = match field {
+                "sequence" | "enqueued_at_ms" | "enqueued_clock_ms" => {
+                    serde_json::json!(request[field].as_u64().unwrap_or(0).saturating_add(1))
+                }
+                "command" => serde_json::json!(["false"]),
+                _ => serde_json::json!("different"),
+            };
+            fs::write(store.path.join("state.json"), serde_json::to_vec(&changed)?)?;
+            let mut state: State = serde_json::from_slice(&serde_json::to_vec(&changed)?)?;
+            Extensions::load(&store, &state)?.apply(&mut state);
+            assert!(
+                !state.find(&id)?.cache_intent.recorded,
+                "restored mismatched {field}"
+            );
+            assert!(state.find(&id)?.cache_intent.source.is_none());
+        }
+        Ok(())
+    }
+}

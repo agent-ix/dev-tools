@@ -19,6 +19,12 @@ overcommits the memory budget. Queued status includes required memory and free
 budget. Linux reboot checks use the kernel boot UUID, macOS uses
 `kern.boottime`, and timestamp-only fallback ignores jitter up to 120 seconds.
 
+Shared cache reads and automatic main publication are separate policy choices.
+Opt-in publication captures successful clean main builds in a private cache,
+then uploads their artifacts to a configured filesystem remote. See
+[automatic main cache publication](reference.md#automatic-main-cache-publication)
+for configuration, source checks and outcomes.
+
 ## Transition from locked-build
 
 `install-tools` installs `ix-build` and a temporary

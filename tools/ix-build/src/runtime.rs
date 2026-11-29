@@ -2801,6 +2801,18 @@ fn start_command(
         } else {
             None
         };
+        if config.cache.publish == crate::config::CachePublish::AutoMain && cache_launch.is_none() {
+            crate::cache_publish::record_unavailable(
+                &store.path,
+                &request.id.0,
+                &request.cache_intent,
+                if prepared_cache.enabled_for(&config.cache) {
+                    crate::cache_publish::PublicationReason::ConfigUnavailable
+                } else {
+                    crate::cache_publish::PublicationReason::WrapperUnavailable
+                },
+            );
+        }
         let (program, arguments) = if let Some((program, arguments)) = cache_launch.as_ref() {
             (program, arguments.as_slice())
         } else {

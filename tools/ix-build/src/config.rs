@@ -488,7 +488,7 @@ impl Config {
                 "must be between 1 and 3600",
             ));
         }
-        if !self.cache.main_ref.starts_with("refs/") || self.cache.main_ref.len() > 256 {
+        if !crate::cache_publish::valid_main_ref(&self.cache.main_ref) {
             return Err(invalid(
                 "cache.main_ref",
                 "must be a full Git reference of at most 256 bytes",

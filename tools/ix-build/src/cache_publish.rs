@@ -25,6 +25,7 @@ pub(crate) struct Intent {
     pub captured: bool,
     pub local_only: bool,
     pub read_only: bool,
+    pub incremental: bool,
     pub source: Option<Source>,
 }
 
@@ -32,6 +33,10 @@ pub(crate) struct Intent {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Source {
     root: PathBuf,
+    #[serde(default)]
+    manifest: Option<PathBuf>,
+    #[serde(default)]
+    workspace_manifest: Option<PathBuf>,
     commit: String,
     main_ref: String,
     tree_stamp: String,
@@ -61,6 +66,8 @@ pub enum PublicationReason {
     NotEligible,
     /// The managed filesystem profile could not be used.
     ConfigUnavailable,
+    /// The optional wrapper could not be selected or prepared.
+    WrapperUnavailable,
     /// The underlying build did not succeed.
     BuildFailed,
     /// Source identity changed after submission or during the build.
@@ -102,19 +109,46 @@ struct Plan {
     socket: PathBuf,
 }
 
-/// Explicit runtime directories need a short private AF_UNIX endpoint.
-pub(crate) fn endpoint(identity: &Path) -> Result<PathBuf> {
-    let root = PathBuf::from(format!(
-        "/tmp/ix-build-cache-{}",
+fn endpoint_directory(identity: &Path) -> Result<PathBuf> {
+    let root = Path::new("/tmp").canonicalize()?.join(format!(
+        "ix-build-cache-{}",
         nix::unistd::geteuid().as_raw()
     ));
-    let root = crate::writable::private_directory(&root)?;
     let digest = format!(
         "{:x}",
         Sha256::digest(identity.as_os_str().as_encoded_bytes())
     );
-    let directory = crate::writable::private_directory(&root.join(&digest[..32]))?;
+    Ok(root.join(&digest[..32]))
+}
+
+/// Explicit runtime directories need a short private AF_UNIX endpoint.
+pub(crate) fn endpoint(identity: &Path) -> Result<PathBuf> {
+    let directory = endpoint_directory(identity)?;
+    crate::writable::private_directory(directory.parent().ok_or_else(unavailable)?)?;
+    let directory = crate::writable::private_directory(&directory)?;
     Ok(directory.join("d.sock"))
+}
+
+fn remove_empty_endpoint(identity: &Path) {
+    if let Ok(directory) = endpoint_directory(identity) {
+        // A live socket or any other entry prevents removal.
+        let _ = std::fs::remove_dir(directory);
+    }
+}
+
+/// Full Git ref-name syntax, shared by policy validation and source probes.
+pub(crate) fn valid_main_ref(name: &str) -> bool {
+    name.starts_with("refs/")
+        && name.len() <= 256
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name
+            .bytes()
+            .any(|b| b <= 32 || b == 127 || b"~^:?*[\\".contains(&b))
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 fn truth(name: &str) -> bool {
@@ -132,6 +166,7 @@ pub(crate) fn capture(policy: Option<&CachePolicy>, cwd: &Path, args: &[String])
         captured: policy.is_some(),
         local_only,
         read_only,
+        incremental: truth("CARGO_INCREMENTAL"),
         source: policy
             .filter(|_| !local_only && !read_only)
             .and_then(|p| source(cwd, args, &p.main_ref).ok()),
@@ -175,6 +210,7 @@ fn source(cwd: &Path, args: &[String], main_ref: &str) -> Result<Source> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"], deadline)?.trim());
     let root = root.canonicalize()?;
+    let mut manifest_argument = None;
     let mut before_separator = args.iter().take_while(|s| s.as_str() != "--").skip(1);
     while let Some(arg) = before_separator.next() {
         if arg == "--config"
@@ -192,20 +228,42 @@ fn source(cwd: &Path, args: &[String], main_ref: &str) -> Result<Source> {
             arg.strip_prefix("--manifest-path=")
         };
         if let Some(manifest) = manifest {
-            let path = cwd.join(manifest).canonicalize()?;
-            let parent = path.parent().ok_or_else(unavailable)?;
-            let manifest_root =
-                PathBuf::from(git(parent, &["rev-parse", "--show-toplevel"], deadline)?.trim());
-            if !path.starts_with(&root) || manifest_root.canonicalize()? != root {
+            if manifest_argument.replace(manifest).is_some() {
                 return Err(unavailable());
             }
         }
     }
+    if !valid_main_ref(main_ref) {
+        return Err(unavailable());
+    }
+    git(&root, &["check-ref-format", main_ref], deadline)?;
+    let main_object = git(
+        &root,
+        &["show-ref", "--verify", "--hash", main_ref],
+        deadline,
+    )?;
+    let main = git(
+        &root,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", main_object.trim()),
+        ],
+        deadline,
+    )?;
     let commit = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"], deadline)?
         .trim()
         .to_owned();
-    let reference = format!("{main_ref}^{{commit}}");
-    let main = git(&root, &["rev-parse", "--verify", &reference], deadline)?;
+    let manifest = locate_manifest(cwd, args, manifest_argument, false, deadline)?;
+    let workspace_manifest = locate_manifest(cwd, args, manifest_argument, true, deadline)?;
+    for path in [&manifest, &workspace_manifest] {
+        let parent = path.parent().ok_or_else(unavailable)?;
+        let manifest_root =
+            PathBuf::from(git(parent, &["rev-parse", "--show-toplevel"], deadline)?.trim());
+        if !path.starts_with(&root) || manifest_root.canonicalize()? != root {
+            return Err(unavailable());
+        }
+    }
     if commit != main.trim()
         || !git(
             &root,
@@ -245,10 +303,40 @@ fn source(cwd: &Path, args: &[String], main_ref: &str) -> Result<Source> {
     }
     Ok(Source {
         root,
+        manifest: Some(manifest),
+        workspace_manifest: Some(workspace_manifest),
         commit,
         main_ref: main_ref.to_owned(),
         tree_stamp: format!("{:x}", stamp.finalize()),
     })
+}
+
+fn locate_manifest(
+    cwd: &Path,
+    args: &[String],
+    manifest: Option<&str>,
+    workspace: bool,
+    deadline: Instant,
+) -> Result<PathBuf> {
+    let mut command = Command::new(args.first().ok_or_else(unavailable)?);
+    command
+        .current_dir(cwd)
+        // The Cargo shim must only exec real Cargo for this read-only probe.
+        .env("IX_BUILD_LEASE", "1")
+        .env("RUSTUP_AUTO_INSTALL", "0");
+    if let Some(toolchain) = args.get(1).filter(|arg| arg.starts_with('+')) {
+        command.arg(toolchain);
+    }
+    command.args(["locate-project", "--message-format", "plain"]);
+    if workspace {
+        command.arg("--workspace");
+    }
+    if let Some(manifest) = manifest {
+        command.args(["--manifest-path", manifest]);
+    }
+    let bytes = capture_output(&mut command, deadline)?;
+    let text = String::from_utf8(bytes).map_err(|_| unavailable())?;
+    Path::new(text.trim()).canonicalize().map_err(Into::into)
 }
 
 fn unavailable() -> Error {
@@ -267,24 +355,30 @@ fn capture_output(command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
         .stdout(output.try_clone()?)
         .stderr(errors.try_clone()?);
     let mut child = command.spawn()?;
-    let result = loop {
-        if output.metadata()?.len() > OUTPUT_LIMIT
-            || errors.metadata()?.len() > OUTPUT_LIMIT
-            || Instant::now() >= deadline
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err(unavailable());
+    let mut reaped = false;
+    let result = (|| {
+        loop {
+            if output.metadata()?.len() > OUTPUT_LIMIT
+                || errors.metadata()?.len() > OUTPUT_LIMIT
+                || Instant::now() >= deadline
+            {
+                return Err(unavailable());
+            }
+            if let Some(status) = child.try_wait()? {
+                reaped = true;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(unavailable())
+                };
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        if let Some(status) = child.try_wait()? {
-            break if status.success() {
-                Ok(())
-            } else {
-                Err(unavailable())
-            };
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    })();
+    if !reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     result?;
     output.rewind()?;
     let mut bytes = Vec::new();
@@ -331,7 +425,13 @@ pub(crate) fn launch(
             .saturating_add(config.hold_ms),
         socket: endpoint(&directory.join("cache-publish").join(id))?,
     };
-    crate::writable::publish_file(&plan_path, &serde_json::to_vec(&plan)?, true)?;
+    if let Err(error) = (|| {
+        crate::writable::publish_file(&plan_path, &serde_json::to_vec(&plan)?, true)?;
+        Ok::<_, Error>(())
+    })() {
+        remove_empty_endpoint(&plan.work);
+        return Err(error);
+    }
     let exe = std::env::current_exe()?;
     Ok(Some((
         exe.to_string_lossy().into_owned(),
@@ -351,7 +451,8 @@ pub(crate) fn cleanup_request(directory: &Path, id: &str) {
         .ok()
         .and_then(|f| serde_json::from_reader::<_, Plan>(f.take(OUTPUT_LIMIT)).ok());
     if let Some(plan) = plan.filter(|p| {
-        p.work == directory.join("cache-publish").join(id)
+        endpoint_directory(&p.work).is_ok_and(|directory| p.socket == directory.join("d.sock"))
+            && p.work == directory.join("cache-publish").join(id)
             && p.report == directory.join(format!("{id}.cache-publication.json"))
     }) {
         let config = plan.work.join("kache.toml");
@@ -360,6 +461,9 @@ pub(crate) fn cleanup_request(directory: &Path, id: &str) {
                 plan.record(PublicationStatus::Skipped, PublicationReason::Interrupted);
             }
             plan.cleanup(&config);
+        } else {
+            let _ = std::fs::remove_dir(&plan.work);
+            remove_empty_endpoint(&plan.work);
         }
     }
 }
@@ -438,13 +542,17 @@ impl Plan {
     }
 
     fn eligible(&self) -> bool {
-        self.intent.recorded && self.intent.captured
+        self.intent.recorded
+            && self.intent.captured
+            && !self.intent.incremental
             && !truth("CARGO_INCREMENTAL")
             && !self.intent.local_only
             && !self.intent.read_only
             && self.host_allowed
             && self.intent.source.as_ref().is_some_and(|expected| {
-                expected.main_ref == self.main_ref
+                expected.manifest.is_some()
+                    && expected.workspace_manifest.is_some()
+                    && expected.main_ref == self.main_ref
                     && source(&self.cwd, &self.command, &self.main_ref)
                         .as_ref()
                         .ok()
@@ -504,15 +612,17 @@ impl Plan {
     }
 
     fn push(&self, config: &Path) -> Result<()> {
+        let cwd = self.socket.parent().ok_or_else(unavailable)?;
+        require_manifest_free(cwd)?;
         let file = std::fs::read_to_string(config)?;
         let mut doc: toml_edit::DocumentMut = file.parse().map_err(|_| unavailable())?;
         doc["cache"]["remote_readonly"] = toml_edit::value(false);
         let push_config = self.work.join("push.toml");
         crate::writable::publish_file(&push_config, doc.to_string().as_bytes(), true)?;
         let mut command = self.kache(&push_config);
-        // This directory has no Cargo.toml: sync includes captured dependencies too.
+        // Verified outside Cargo ancestry: sync includes captured dependencies too.
         command
-            .current_dir(self.socket.parent().ok_or_else(unavailable)?)
+            .current_dir(cwd)
             .env("KACHE_REMOTE_READONLY", "0")
             .args(["sync", "--push"]);
         let remaining = self
@@ -530,13 +640,45 @@ impl Plan {
             .args(["daemon", "stop"]);
         if capture_output(&mut stop, Instant::now() + Duration::from_secs(5)).is_ok() {
             let _ = std::fs::remove_dir_all(&self.work);
-            if let Some(directory) = self.socket.parent() {
-                let _ = std::fs::remove_dir(directory);
-            }
+            remove_empty_endpoint(&self.work);
         } else {
             eprintln!("cache_publication cleanup=pending");
         }
     }
+}
+
+fn require_manifest_free(cwd: &Path) -> Result<()> {
+    for directory in cwd.canonicalize()?.ancestors() {
+        if directory.join("Cargo.toml").try_exists()? {
+            return Err(unavailable());
+        }
+    }
+    Ok(())
+}
+
+fn publication_budget(deadline: u64, clock: Result<u64>) -> bool {
+    clock.is_ok_and(|now| deadline.saturating_sub(now) > 12_000)
+}
+
+pub(crate) fn record_unavailable(
+    directory: &Path,
+    id: &str,
+    intent: &Intent,
+    reason: PublicationReason,
+) {
+    let publication = Publication {
+        status: PublicationStatus::Skipped,
+        reason,
+        source_commit: intent.source.as_ref().map(|source| source.commit.clone()),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&publication) {
+        let _ = crate::writable::publish_file(
+            &directory.join(format!("{id}.cache-publication.json")),
+            &bytes,
+            true,
+        );
+    }
+    eprintln!("cache_publication status=Skipped reason={reason:?}");
 }
 
 /// Execute and publish inside the original command's memory/time/cancellation lease.
@@ -597,11 +739,7 @@ pub(crate) fn run(path: &Path) -> Result<i32> {
     if let Some(config) = &config {
         if !status.success() {
             plan.record(PublicationStatus::Skipped, PublicationReason::BuildFailed);
-        } else if plan
-            .lease_deadline_ms
-            .saturating_sub(crate::runtime::clock_ms()?)
-            <= 12_000
-        {
+        } else if !publication_budget(plan.lease_deadline_ms, crate::runtime::clock_ms()) {
             plan.record(PublicationStatus::Skipped, PublicationReason::LeaseBudget);
         } else if !plan.eligible() {
             plan.record(PublicationStatus::Skipped, PublicationReason::SourceChanged);
@@ -620,6 +758,9 @@ pub(crate) fn run(path: &Path) -> Result<i32> {
         {
             plan.cleanup(config);
         }
+    } else {
+        let _ = std::fs::remove_dir(&plan.work);
+        remove_empty_endpoint(&plan.work);
     }
     if let Some(signal) = status.signal() {
         // Preserve signal identity for the outer supervisor, including cancellation.

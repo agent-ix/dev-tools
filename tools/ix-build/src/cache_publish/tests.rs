@@ -19,8 +19,10 @@ fn repository() -> Result<tempfile::TempDir> {
     }
     std::fs::write(
         root.path().join("Cargo.toml"),
-        "[package]\nname='example'\nversion='0.1.0'\n",
+        "[package]\nname='example'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
     )?;
+    std::fs::write(root.path().join("lib.rs"), "pub fn example() {}")?;
+    std::fs::write(root.path().join(".gitignore"), "target/\n")?;
     assert!(
         Command::new("git")
             .current_dir(root.path())
@@ -209,5 +211,223 @@ fn bounded_probe_timeout_does_not_wait_for_full_command_duration() -> Result<()>
     let start = Instant::now();
     assert!(capture_output(&mut command, start + Duration::from_millis(50)).is_err());
     assert!(start.elapsed() < Duration::from_secs(2));
+    Ok(())
+}
+
+fn git_ok(root: &Path, args: &[&str]) -> Result<()> {
+    let output = Command::new("git").current_dir(root).args(args).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn refresh_main(root: &Path) -> Result<()> {
+    git_ok(root, &["add", "."])?;
+    git_ok(root, &["commit", "-m", "fixture update"])?;
+    git_ok(root, &["update-ref", "refs/remotes/origin/main", "HEAD"])
+}
+
+/// Provenance: SWM-473 AC2; revision expressions never substitute for exact named refs.
+#[test]
+fn main_ref_rejects_revision_operators_and_requires_the_existing_ref() -> Result<()> {
+    let repo = repository()?;
+    git_ok(repo.path(), &["commit", "--allow-empty", "-m", "new main"])?;
+    git_ok(
+        repo.path(),
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    git_ok(repo.path(), &["checkout", "--detach", "HEAD~1"])?;
+    let mut config = crate::config::Config::default();
+    for reference in [
+        "refs/remotes/origin/main~1",
+        "refs/remotes/origin/main^",
+        "refs/remotes/origin/main@{1}",
+        "refs/remotes/origin/main..old",
+        "refs/remotes//main",
+        "refs/remotes/.main",
+        "refs/remotes/main.lock",
+        "refs/remotes/main ",
+    ] {
+        config.cache.main_ref = reference.into();
+        assert!(
+            config.validate().is_err(),
+            "accepted policy ref: {reference}"
+        );
+        assert!(
+            source(repo.path(), &cargo(), reference).is_err(),
+            "accepted source ref: {reference}"
+        );
+    }
+    assert!(source(repo.path(), &cargo(), "refs/remotes/origin/main").is_err());
+    assert!(source(repo.path(), &cargo(), "refs/remotes/origin/missing").is_err());
+    git_ok(
+        repo.path(),
+        &["checkout", "--detach", "refs/remotes/origin/main"],
+    )?;
+    assert!(source(repo.path(), &cargo(), "refs/remotes/origin/main").is_ok());
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC2; implicit Cargo lookup cannot climb out of a nested Git repository.
+#[test]
+fn effective_manifest_rejects_ancestor_lookup_and_symlink_escape() -> Result<()> {
+    let outer = repository()?;
+    let nested = outer.path().join("nested");
+    std::fs::create_dir(&nested)?;
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "tests@example.invalid"],
+        vec!["config", "user.name", "Tests"],
+        vec!["commit", "--allow-empty", "-m", "nested"],
+        vec!["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ] {
+        git_ok(&nested, &args)?;
+    }
+    assert!(source(&nested, &cargo(), "refs/remotes/origin/main").is_err());
+    let mut explicit = cargo();
+    explicit.extend(["--manifest-path".into(), "../Cargo.toml".into()]);
+    assert!(source(&nested, &explicit, "refs/remotes/origin/main").is_err());
+    std::os::unix::fs::symlink(outer.path().join("Cargo.toml"), nested.join("Cargo.toml"))?;
+    refresh_main(&nested)?;
+    assert!(source(&nested, &cargo(), "refs/remotes/origin/main").is_err());
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC2/3; package and workspace manifests are canonical persisted source identities.
+#[test]
+fn workspace_identity_rejects_external_workspace_and_changes_after_capture() -> Result<()> {
+    let repo = repository()?;
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[workspace]\nmembers=['member']\nresolver='3'\n",
+    )?;
+    let member = repo.path().join("member");
+    std::fs::create_dir(&member)?;
+    std::fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='member'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+    )?;
+    std::fs::write(member.join("lib.rs"), "pub fn member() {}")?;
+    refresh_main(repo.path())?;
+    let expected = source(&member, &cargo(), "refs/remotes/origin/main")?;
+    assert_eq!(expected.manifest, Some(member.join("Cargo.toml")));
+    assert_eq!(
+        expected.workspace_manifest,
+        Some(repo.path().join("Cargo.toml"))
+    );
+    let restored: Source = serde_json::from_slice(&serde_json::to_vec(&expected)?)?;
+    assert_eq!(restored, expected);
+    let mut missing = serde_json::to_value(&expected)?;
+    missing
+        .as_object_mut()
+        .ok_or_else(unavailable)?
+        .remove("manifest");
+    let old: Source = serde_json::from_value(missing)?;
+    assert!(old.manifest.is_none());
+    // Adding a new nearer manifest changes resolution while preserving the root/workspace.
+    let sub = member.join("sub");
+    std::fs::create_dir(&sub)?;
+    assert_eq!(
+        source(&sub, &cargo(), "refs/remotes/origin/main")?,
+        expected
+    );
+    std::fs::write(sub.join("Cargo.toml"), "[workspace]\n")?;
+    assert!(source(&sub, &cargo(), "refs/remotes/origin/main").is_err());
+    let external = tempfile::tempdir()?;
+    std::fs::write(
+        external.path().join("Cargo.toml"),
+        "[workspace]\nmembers=[]\n",
+    )?;
+    let manifest = format!(
+        "[package]\nname='member'\nversion='0.1.0'\nworkspace={}\n[lib]\npath='lib.rs'\n",
+        serde_json::to_string(&external.path())?
+    );
+    std::fs::write(member.join("Cargo.toml"), manifest)?;
+    refresh_main(repo.path())?;
+    assert!(source(&member, &cargo(), "refs/remotes/origin/main").is_err());
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC5; dependency sync is denied under any Cargo ancestor.
+#[test]
+fn dependency_push_requires_manifest_free_ancestor_chain() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let nested = root.path().join("one/two");
+    std::fs::create_dir_all(&nested)?;
+    require_manifest_free(&nested)?;
+    std::fs::write(root.path().join("Cargo.toml"), "[workspace]")?;
+    assert!(require_manifest_free(&nested).is_err());
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC6; clock failure and exhausted budgets skip optional work.
+#[test]
+fn publication_bookkeeping_clock_errors_never_authorize_push() {
+    assert!(!publication_budget(u64::MAX, Err(unavailable())));
+    assert!(!publication_budget(20_000, Ok(8_000)));
+    assert!(!publication_budget(20_000, Ok(30_000)));
+    assert!(publication_budget(20_001, Ok(8_000)));
+}
+
+/// Provenance: SWM-473 AC7; timeout and output overflow kill and reap the probe child.
+#[test]
+fn bounded_probe_reaps_children_for_deadline_and_output_overflow() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for (name, script, duration) in [
+        (
+            "timeout",
+            "printf '%s' $$ > \"$1\"; exec sleep 10",
+            Duration::from_millis(100),
+        ),
+        (
+            "stdout",
+            "printf '%s' $$ > \"$1\"; exec head -c 2097152 /dev/zero",
+            PROBE_TIMEOUT,
+        ),
+        (
+            "stderr",
+            "printf '%s' $$ > \"$1\"; exec head -c 2097152 /dev/zero >&2",
+            PROBE_TIMEOUT,
+        ),
+    ] {
+        let pid_file = root.path().join(name);
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "probe"]).arg(&pid_file);
+        assert!(
+            capture_output(&mut command, Instant::now() + duration).is_err(),
+            "{name}"
+        );
+        let pid: i32 = std::fs::read_to_string(pid_file)?
+            .parse()
+            .map_err(|_| unavailable())?;
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH),
+            "unreaped probe: {name}"
+        );
+    }
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC7; early terminal cleanup removes only an owned empty endpoint.
+#[test]
+fn early_cleanup_removes_empty_endpoint_without_touching_active_socket_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let work = root.path().join("cache-publish/r1");
+    let socket = endpoint(&work)?;
+    let socket_dir = socket.parent().ok_or_else(unavailable)?;
+    remove_empty_endpoint(&work);
+    assert!(!socket_dir.exists());
+    let socket = endpoint(&work)?;
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    remove_empty_endpoint(&work);
+    assert!(socket.exists());
+    drop(listener);
+    std::fs::remove_file(socket)?;
+    remove_empty_endpoint(&work);
+    assert!(!socket_dir.exists());
     Ok(())
 }
