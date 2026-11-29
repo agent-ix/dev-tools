@@ -3,6 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -1314,6 +1315,8 @@ impl Harness {
     fn new(capacity: u32, hold_ms: u64) -> Result<Self, Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let state = root.path().join("state");
+        // Status observes an existing fixture; it no longer initializes stores.
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
         let config = root.path().join("policy.json");
         let sample = root.path().join("sample.json");
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
@@ -1811,7 +1814,9 @@ fn invalid_policy_and_oversized_request_are_rejected_without_execution() -> Test
     assert_eq!(complete(&mut child)?.code(), Some(2));
     assert!(!marker.exists());
     let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
-    policy["unexpected_field"] = json!(true);
+    // Additive policy fields are supported for rolling upgrades; an invalid
+    // known field must still be rejected before execution.
+    policy["hold_ms"] = json!("not a duration");
     fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
     assert!(!harness.output("status")?.status.success());
     Ok(())

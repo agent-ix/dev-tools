@@ -11,6 +11,33 @@ struct Fixture {
     home: PathBuf,
 }
 
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-575.
+#[test]
+fn dropping_install_hold_unlocks_even_with_inherited_descriptor_copies() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let hold = install_admission_hold(&fixture.store.path, Some(Duration::from_secs(5)))?;
+    // A cloned descriptor shares the open file description exactly as a fork
+    // does, without a timing-dependent subprocess launch in this regression.
+    let admission_copy = hold
+        .admission
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorCode::State, "admission lock missing"))?
+        .try_clone()?;
+    let state_copy = hold
+        .state
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorCode::State, "state lock missing"))?
+        .try_clone()?;
+    assert!(fixture.store.try_admission_lock()?.is_none());
+    assert!(fixture.store.try_lock_member("lock")?.is_none());
+    drop(hold);
+    assert!(fixture.store.queue_hold()?.is_none());
+    assert!(fixture.store.try_admission_lock()?.is_some());
+    assert!(fixture.store.try_lock_member("lock")?.is_some());
+    drop((admission_copy, state_copy));
+    Ok(())
+}
+
 impl Fixture {
     fn new() -> Result<Self> {
         let root = tempfile::tempdir()?;

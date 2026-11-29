@@ -240,6 +240,14 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
             row.class = class.label().into();
             row.memory_reservation_bytes = Some(42);
             row.memory_cap_bytes = Some(64);
+            row.lease_record = Some(crate::model::LeaseRecord {
+                latest_memory_sample: Some(MemorySample {
+                    bytes: 32,
+                    metric: MemoryMetric::Rss,
+                    contributors: vec![],
+                }),
+                ..Default::default()
+            });
             active.push(row);
         }
     }

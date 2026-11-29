@@ -72,6 +72,22 @@ These gauges have only the `host` label:
 - `ix_build_leases_missing_process`: running leases with neither a live worker nor command identity.
 - `ix_build_unleased_build_processes`: live Cargo, rustc, or rustc-wrapper processes outside verified lease ancestry.
 
+Memory exposure gauges carry `host` and `memory_admission` labels:
+
+- `ix_build_memory_admission_info`: effective admission mode, with value one.
+- `ix_build_memory_budget_enforced`: whether reservations are constrained by their aggregate budget.
+- `ix_build_memory_configured_budget_bytes`: configured budget, including in live-available mode.
+- `ix_build_max_request_memory_bytes`: effective per-request cap ceiling.
+- `ix_build_memory_cap_overcommit_percent`: allowed aggregate hard-cap exposure percentage.
+- `ix_build_memory_expected_peak_percent`: expected peak percentage charged for unused growth.
+- `ix_build_memory_cap_sum_limit_bytes`: effective aggregate hard-cap ceiling.
+- `ix_build_memory_hard_cap_sum_bytes`: running hard caps summed as exposure.
+- `ix_build_memory_sampled_usage_bytes`: latest valid watchdog samples, possibly incomplete.
+- `ix_build_memory_unsampled_running`: running trees without a valid latest sample.
+- `ix_build_memory_current_usage_bytes`: current usage summed across running trees; absent if any running tree lacks a valid sample.
+
+The budget-used and budget-total gauges also carry `memory_admission` and are emitted only when reservation-budget enforcement is active.
+
 Process sampling verifies PID and start time before accepting a lease root. Zombies are excluded.
 Process observations are read-only. Their gauges remain absent when the process table or a lease's PID namespace cannot be verified.
 
