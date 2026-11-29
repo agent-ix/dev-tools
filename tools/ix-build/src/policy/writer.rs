@@ -50,17 +50,15 @@ fn holder(path: &Path) -> String {
         if let (Ok(metadata), Ok(locks)) = (
             std::fs::metadata(path),
             std::fs::read_to_string("/proc/locks"),
+        ) && let Some(pid) = holder_pid(
+            &locks,
+            nix::sys::stat::major(metadata.dev()),
+            nix::sys::stat::minor(metadata.dev()),
+            metadata.ino(),
         ) {
-            if let Some(pid) = holder_pid(
-                &locks,
-                nix::sys::stat::major(metadata.dev()),
-                nix::sys::stat::minor(metadata.dev()),
-                metadata.ino(),
-            ) {
-                let command = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .unwrap_or_else(|_| "unavailable".into());
-                return format!("pid={pid} command={}", command.trim());
-            }
+            let command = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap_or_else(|_| "unavailable".into());
+            return format!("pid={pid} command={}", command.trim());
         }
     }
     #[cfg(not(target_os = "linux"))]

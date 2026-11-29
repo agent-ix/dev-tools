@@ -165,7 +165,7 @@ fn non_dumpable_fixture() -> Result<()> {
         .ok_or_else(|| Error::new(ErrorCode::State, "fixture marker missing"))?;
     std::fs::write(marker, "ready")?;
     let mut byte = [0];
-    std::io::stdin().read(&mut byte)?;
+    let _read = std::io::stdin().read(&mut byte)?;
     Ok(())
 }
 

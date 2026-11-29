@@ -242,26 +242,25 @@ fn observe_with_clock(
             let cap = request.lease_record.as_ref().and_then(|record| {
                 rss_fallback_cap(record.memory_enforcement, request.memory_cap_bytes)
             });
-            if let Some(cap) = cap {
-                if let Some(root) = request
+            if let Some(cap) = cap
+                && let Some(root) = request
                     .lease_record
                     .as_ref()
                     .and_then(|record| record.command.as_ref())
+            {
+                let sample = processes.command_memory_sample_result(root);
+                // A reaped command may precede outcome publication. A live or
+                // unverifiable root still needs sampling after changing groups.
+                if sample.is_ok()
+                    || !processes.birth_identity_absent(root)
+                    || processes.group_has_live_members(watchdog.pid, Some(watchdog.pid))
                 {
-                    let sample = processes.command_memory_sample_result(root);
-                    // A reaped command may precede outcome publication. A live or
-                    // unverifiable root still needs sampling after changing groups.
-                    if sample.is_ok()
-                        || !processes.birth_identity_absent(root)
-                        || processes.group_has_live_members(watchdog.pid, Some(watchdog.pid))
-                    {
-                        observe_memory_result(
-                            request,
-                            sample,
-                            cap,
-                            config.memory_sample_failure_limit,
-                        )?;
-                    }
+                    observe_memory_result(
+                        request,
+                        sample,
+                        cap,
+                        config.memory_sample_failure_limit,
+                    )?;
                 }
             }
         }
