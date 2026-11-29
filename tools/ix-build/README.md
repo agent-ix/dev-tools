@@ -94,12 +94,23 @@ positive `max_queued_per_owner` policy override. Extra submissions receive
 requests do not consume queue slots. Status includes `queued_by_owner` and
 the effective `max_queued_per_owner`.
 
+Admission shares concurrent units across owners with waiting work.
+Policy `owner_running_share` sets a positive share; the default is `ceil(capacity_units/active_owners)`.
+An owner's first request can exceed its share. A waiting large request reserves space as running leases finish.
+Among eligible owners, the least recently granted owner gets the next turn; must-fix work retains priority.
+One owner can use all available capacity when others have no queued work.
+Status adds `running_by_owner` and `oldest_queued_seconds_by_owner`; request blockers include `owner_share`.
+Metrics `ix_build_owner_running` and `ix_build_owner_queued` include zero values for active owners.
+
 Use `ix-build run --memory 16GiB ... -- cargo test ...` for a total
 per-request reservation and hard cap. `max_request_memory` defaults to half
 `memory_budget_bytes`; a positive policy override may set a different ceiling.
 Requests above that ceiling receive `IB_REFUSED_CLASS_CAP`. Absolute class
 caps and the total admission budget still apply. This option requires
 `lease_accounted` mode and leaves class defaults and job counts unchanged.
+For a larger default per-job hard limit, configure `memory_per_job_by_class.<class>`.
+The absolute `memory_cap_by_class.<class>` must also fit the requested limit.
+In `live_available` mode, explicit memory reports the required mode and current value.
 Status/events retain requested and granted memory and reservations. Status and
 Prometheus expose `ix_build_active_memory_reserved_bytes` and `ix_build_active_memory_limit_bytes`,
 summed by `{host,class,state}` (`queued` or `running`).
@@ -124,11 +135,17 @@ target roots fall back to its `targets` directory. Explicit state and policy
 paths remain authoritative. `status` reports `state_path`; `policy show` prints
 the state and policy paths to stderr alongside policy JSON on stdout.
 
-Each leased job with an effective target gets `TMPDIR=<target>/.tmp` on the
-same target path. Explicit relative or absolute `CARGO_TARGET_DIR` remains
-authoritative; relative paths resolve from the command's working directory.
-A `.tmp` symlink is refused. For a sandbox that cannot write the host's shared
-target, select a writable target inside its worktree on the build disk.
+Jobs use a short per-owner `TMPDIR` under `disk_path`, outside Git worktrees.
+Paths use `/tmp` when the build disk path is inside Git or too long for sockets.
+The default directory is under 70 bytes. Caller `CARGO_TARGET_DIR` remains authoritative.
+Set policy `tmpdir` to override the temporary directory; relative values resolve from the command cwd.
+Temporary directories must be private and cannot be symlinks.
+
+For a per-command override, put `env` inside the admitted command:
+
+```sh
+ix-build run --class point -- env TMPDIR=/tmp cargo test -j 4 -- --test-threads=4
+```
 
 Inside an admitted run, the Cargo shim executes real Cargo directly, without
 state access or policy creation. It recognizes `IX_BUILD_LEASE=1` and the
@@ -144,6 +161,8 @@ ix-build check-install
 The install target runs the version check after setup. Its machine-readable
 one-line results report `ok` or `mismatch` per tool and it exits 0 when every
 minimum is met and every presence-only executable is available, 1 otherwise.
+It also checks the live store reader version and reports differing running executable images by PID and version.
+On macOS, pre-install process images are unverifiable and their versions are explicitly unavailable.
 Presence-only tools are checked without invoking their help/version commands.
 ix-board 0.12.4 meets a 0.12.3 minimum. Pins live in
 [`tool-versions.json`](tool-versions.json).

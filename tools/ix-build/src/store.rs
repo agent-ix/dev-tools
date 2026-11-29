@@ -13,6 +13,8 @@ use crate::process::{IdentityState, Processes};
 
 mod coexistence;
 
+pub(crate) const READER_VERSION: u32 = 3;
+
 const STATE_LIMIT: u64 = 32 * 1024 * 1024;
 const METRICS_FILE: &str = "metrics.json";
 
@@ -219,7 +221,7 @@ impl Store {
                 let mut bytes = Vec::new();
                 file.take(limit).read_to_end(&mut bytes)?;
                 if name == "state.json" {
-                    check_state_header(&bytes, 3)?;
+                    check_state_header(&bytes, READER_VERSION)?;
                 }
                 Ok(Some(crate::record::from_slice(&bytes)?))
             }
@@ -413,7 +415,7 @@ impl Store {
                 }
                 let mut bytes = Vec::new();
                 file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
-                check_state_header(&bytes, 3)?;
+                check_state_header(&bytes, READER_VERSION)?;
                 crate::record::from_slice(&bytes)?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => State {

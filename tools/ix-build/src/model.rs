@@ -514,6 +514,72 @@ impl Request {
     }
 }
 
+#[derive(Default)]
+struct OwnerWork {
+    active: bool,
+    queued: bool,
+    running: u32,
+    last_grant: (u64, u64),
+}
+
+struct OwnerAdmission<'state> {
+    owners: std::collections::BTreeMap<&'state str, OwnerWork>,
+    share: u32,
+    waiting_under_share: usize,
+}
+
+impl<'state> OwnerAdmission<'state> {
+    fn new(state: &'state State, config: &Config) -> Self {
+        let mut owners = std::collections::BTreeMap::<&str, OwnerWork>::new();
+        for r in &state.requests {
+            let owner = owners.entry(&r.owner).or_default();
+            owner.active |= !r.phase.terminal() && r.stop.is_none();
+            owner.queued |=
+                r.phase == Phase::Queued && r.stop.is_none() && r.units <= config.capacity_units;
+            if r.phase == Phase::Running {
+                owner.running = owner.running.saturating_add(r.units);
+            }
+            if let Some(start) = r.started_at_ms {
+                owner.last_grant = owner.last_grant.max((0, start));
+            }
+        }
+        // Ledger order survives reboot and wall-clock steps. Missing/pruned
+        // grants receive an earlier turn, never a timestamp far in the future.
+        for (position, event) in state.events.iter().enumerate() {
+            if event.state == Phase::Running && event.kind == "transition" {
+                owners.entry(&event.owner).or_default().last_grant =
+                    (1, u64::try_from(position).unwrap_or(u64::MAX));
+            }
+        }
+        let count = u32::try_from(owners.values().filter(|o| o.active).count())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let share = config
+            .owner_running_share
+            .unwrap_or(config.capacity_units.div_ceil(count))
+            .max(1);
+        let waiting_under_share = owners
+            .values()
+            .filter(|o| o.queued && o.running < share)
+            .count();
+        Self {
+            owners,
+            share,
+            waiting_under_share,
+        }
+    }
+
+    fn holds(&self, request: &Request) -> bool {
+        let Some(owner) = self.owners.get(request.owner.as_str()) else {
+            return false;
+        };
+        let self_waits = usize::from(owner.queued && owner.running < self.share);
+        owner.running > 0
+            && owner.running.saturating_add(request.units) > self.share
+            && self.waiting_under_share > self_waits
+    }
+}
+
 impl State {
     pub(crate) fn system_event(&mut self, kind: &str, config: &Config, now: u64) -> Result<()> {
         let event = Event {
@@ -703,12 +769,20 @@ impl State {
         Ok(())
     }
 
+    /// Work-conserving owner sharing; existing leases are never preempted.
+    /// Provenance: SWM-494. Trace: FR-005-AC-4
+    fn owner_share_hold(&self, request: &Request, config: &Config) -> bool {
+        OwnerAdmission::new(self, config).holds(request)
+    }
+
     pub(crate) fn next<'a>(&'a self, config: &Config, clock: u64) -> Option<&'a Request> {
+        let owners = OwnerAdmission::new(self, config);
         let feasible = || {
             self.requests.iter().filter(|request| {
                 request.phase == Phase::Queued
                     && request.units <= config.capacity_units
                     && request.stop.is_none()
+                    && !owners.holds(request)
             })
         };
         // Urgent work always wins over lower classes, even after aging.
@@ -718,6 +792,11 @@ impl State {
         {
             return Some(urgent);
         }
+        // Among waiting owners, prefer the one least recently granted work.
+        // This preserves turns when capacity is smaller than a waiting request.
+        let last_grant = |owner: &str| owners.owners.get(owner).map_or((0, 0), |o| o.last_grant);
+        let turn = feasible().map(|r| last_grant(&r.owner)).min()?;
+        let feasible = || feasible().filter(|r| last_grant(&r.owner) == turn);
         let reservation_ms = (u64::from(config.max_priority()) + 1).saturating_mul(config.aging_ms);
         if let Some(reserved) = feasible()
             .filter(|request| clock.saturating_sub(request.enqueued_clock_ms) >= reservation_ms)
@@ -751,6 +830,9 @@ impl State {
         let request = self.find(id)?;
         if request.units > config.capacity_units {
             return Ok(Some("capacity_shrunk"));
+        }
+        if self.owner_share_hold(request, config) {
+            return Ok(Some("owner_share"));
         }
         let Some(next) = self.next(config, clock) else {
             return Ok(Some("no_eligible_request"));
@@ -873,6 +955,18 @@ impl State {
                 seconds: 0.0,
             })
         };
+        let owners = OwnerAdmission::new(self, config);
+        if owners.holds(request) {
+            let running = owners
+                .owners
+                .get(request.owner.as_str())
+                .map_or(0, |o| o.running);
+            add(
+                "owner_share",
+                f64::from(running.saturating_add(request.units)),
+                f64::from(owners.share),
+            );
+        }
         let units = u64::from(self.used()) + u64::from(request.units);
         if units > u64::from(config.capacity_units) {
             add("units", units as f64, f64::from(config.capacity_units));

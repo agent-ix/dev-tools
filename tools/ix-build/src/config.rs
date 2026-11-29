@@ -232,6 +232,10 @@ pub struct Config {
     pub maximum_units: u32,
     /// Maximum queued requests per owner; absent uses ceil(maximum_units / 4).
     pub max_queued_per_owner: Option<u32>,
+    /// Concurrent units per owner while another owner waits; absent derives a fair share.
+    pub owner_running_share: Option<u32>,
+    /// Explicit temporary directory override; default uses a short directory on the build disk.
+    pub tmpdir: Option<PathBuf>,
     /// Maximum explicit request memory; absent uses half the admission budget.
     pub max_request_memory: Option<u64>,
     /// Maximum Linux memory PSI full avg60 percent for new leases.
@@ -334,6 +338,8 @@ impl Default for Config {
             capacity_units: 1,
             maximum_units: 1,
             max_queued_per_owner: None,
+            owner_running_share: None,
+            tmpdir: None,
             max_request_memory: None,
             memory_pressure_full_avg60_max: 20.0,
             memory_pressure_some_avg10_max: 20.0,
@@ -514,6 +520,9 @@ impl Config {
         }
         if self.host.is_empty() || self.host.len() > 128 {
             return Err(invalid("host", "must contain 1 to 128 characters"));
+        }
+        if self.owner_running_share == Some(0) {
+            return Err(invalid("owner_running_share", "must be positive when set"));
         }
         if self.max_queued_per_owner == Some(0) {
             return Err(invalid("max_queued_per_owner", "must be positive when set"));

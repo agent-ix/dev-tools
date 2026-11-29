@@ -23,14 +23,42 @@ other SSD, HDD. Equal classes prefer HOME; secondary disks need100GB free.
 Known read-only, removable, network and temporary mounts are excluded. Targets
 use `<mount>/ix-build-<uid>/targets`, with `~/.ix/ix-build/targets` as
 the HOME fallback; `disk_path` measures that selected filesystem. Existing
-policies keep their hand-set paths. Jobs get `TMPDIR=<effective-target>/.tmp`,
-including explicit caller targets; relative target paths resolve from command
-cwd. A `.tmp` symlink is refused. Sandboxed lanes should select a writable
-worktree target on the build disk when the shared host target is read-only.
+policies keep their hand-set paths. Jobs use a short per-owner `TMPDIR` under
+`disk_path`, outside Git worktrees. Paths use `/tmp` when the build disk path is
+inside Git or too long for sockets. The default path is under 70 bytes.
+Policy `tmpdir` overrides it; relative values resolve from the command cwd.
+Temporary directories must be private and cannot be symlinks. Caller targets remain authoritative.
+For a per-command override, put `env` inside the admitted command:
+
+```sh
+ix-build run --class point -- env TMPDIR=/tmp cargo test -j 4 -- --test-threads=4
+```
 
 Choose `--class must-fix`, `--class point`, `--class block`, or `--class periodic`. The default is `periodic`. Direct runs and the Cargo shim derive the owner from the user, host, and current worktree directory; `IX_BUILD_OWNER` overrides it. Ticket labels derive from the Git branch; `IX_BUILD_TICKET` overrides them. This gives each worktree its own Cargo target directory.
 
 ## Read request status
+
+Policy `owner_running_share` bounds concurrent units while another owner waits.
+The default is `ceil(capacity_units/active_owners)`; an owner's first request can exceed its share.
+A large waiting request reserves capacity as leases finish. Nonurgent owners take turns by their last grant.
+One owner can fill the host when nobody else waits.
+Status exposes `running_by_owner`, `queued_by_owner`, `oldest_queued_seconds_by_owner`, and per-request `owner_share` blockers.
+Metrics `ix_build_owner_running` and `ix_build_owner_queued` include both counts, including zero, for active owners.
+
+For more memory, configure `memory_per_job_by_class.<class>` and its absolute `memory_cap_by_class.<class>` ceiling.
+Explicit `run --memory 16GiB` requires `memory_admission=lease_accounted` and respects `max_request_memory` and the total budget.
+
+Cargo commands check `CARGO_HOME`, `git/`, and `registry/` for write access before launch.
+`IB_CARGO_HOME_NOT_WRITABLE` identifies the cache path and failed resource.
+For a sandboxed lane, create a writable task cache and pass it to the outer runner:
+
+```sh
+mkdir -p .task-cargo
+CARGO_HOME="$PWD/.task-cargo" ix-build run --class point -- cargo test -j 4 -- --test-threads=4
+```
+
+Dependencies download again into a fresh cache. `CARGO_NET_OFFLINE=true` requires a prefetched cache.
+Remove the task cache when its ticket finishes.
 
 ```sh
 ix-build status
@@ -165,7 +193,7 @@ Backfill never exceeds the memory budget.
 `ix_build_queue_wait_seconds{host,class}` (histogram), and
 `ix_build_blocked_seconds_total{host,class,reason}`. Status JSON's `metrics`
 object carries the same families. Counts survive reopening and explicit
-pruning; no request ids or owners become metric labels.
+pruning. Owner gauges use owner labels; cumulative families exclude owner and request ids.
 
 Existing `requested_memory_bytes`/`granted_memory_bytes` remain hard-cap
 fields. Separate `requested_memory_reservation_bytes` and
@@ -205,6 +233,11 @@ Tool manifest versions are minimums: an installed version at or above the pin pa
 An explicit `CARGO_TARGET_DIR` is preserved by `ix-build run` and the Cargo shim, is excluded from per-lease trimming, and is cleaned by worktree hygiene.
 
 ## Install and verify a host
+
+`check-install` reads the live store header with its own reader and fails on an incompatible minimum reader version.
+It also lists differing running executable images with PID, version, and hash.
+On macOS, a process predating installation has an unverifiable pre-swap image; its version is explicitly unavailable.
+The command honors `--state`, `IX_BUILD_STATE`, and the legacy state override.
 
 Before touching any host, run the candidate installer's hold compatibility test
 against that host's installed previous-release binary. Verify the binary's

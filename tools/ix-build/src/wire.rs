@@ -66,11 +66,17 @@ pub enum Code {
     /// State or configuration is unavailable.
     #[serde(rename = "IB_STATE_UNAVAILABLE", alias = "LB_STATE_UNAVAILABLE")]
     StateUnavailable,
+    /// Cargo cache cannot be written from the caller execution context.
+    #[serde(
+        rename = "IB_CARGO_HOME_NOT_WRITABLE",
+        alias = "LB_CARGO_HOME_NOT_WRITABLE"
+    )]
+    CargoHomeUnavailable,
 }
 
 impl Code {
     /// Every supported code, for bounded metrics and exhaustive validation.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::InvalidTransition,
         Self::StoreVersion,
         Self::PolicyModified,
@@ -88,6 +94,7 @@ impl Code {
         Self::CommandExit,
         Self::InvalidRequest,
         Self::StateUnavailable,
+        Self::CargoHomeUnavailable,
     ];
     /// Stable wire spelling.
     pub const fn as_str(self) -> &'static str {
@@ -109,6 +116,7 @@ impl Code {
             Self::CommandExit => "IB_COMMAND_EXIT",
             Self::InvalidRequest => "IB_INVALID_REQUEST",
             Self::StateUnavailable => "IB_STATE_UNAVAILABLE",
+            Self::CargoHomeUnavailable => "IB_CARGO_HOME_NOT_WRITABLE",
         }
     }
 }
@@ -130,7 +138,8 @@ impl Code {
             Self::InvalidTransition
             | Self::StoreVersion
             | Self::PolicyModified
-            | Self::TargetUnavailable => Self::StateUnavailable,
+            | Self::TargetUnavailable
+            | Self::CargoHomeUnavailable => Self::StateUnavailable,
             Self::RssCap
             | Self::OomKilled
             | Self::HoldTimeout
@@ -152,7 +161,8 @@ impl Code {
             | Self::StoreVersion
             | Self::PolicyModified
             | Self::TargetUnavailable
-            | Self::StateUnavailable => "LB_STATE_UNAVAILABLE",
+            | Self::StateUnavailable
+            | Self::CargoHomeUnavailable => "LB_STATE_UNAVAILABLE",
             Self::RssCap => "LB_RSS_CAP",
             Self::OomKilled => "LB_OOM_KILLED",
             Self::HoldTimeout => "LB_HOLD_TIMEOUT",
@@ -564,6 +574,14 @@ mod tests {
                 "unavailable",
                 "state inaccessible",
                 "ix-build: IB_STATE_UNAVAILABLE request=host:r7 limit=state_access=read_write measured=unavailable (state inaccessible) killed=pgid:42/cargo",
+            ),
+            (
+                Code::CargoHomeUnavailable,
+                "command.cargo_home_writable",
+                "true",
+                "false",
+                "CARGO_HOME not writable",
+                "ix-build: IB_CARGO_HOME_NOT_WRITABLE request=host:r7 limit=command.cargo_home_writable=true measured=false (CARGO_HOME not writable) killed=pgid:42/cargo",
             ),
         ];
         assert_eq!(cases.map(|case| case.0), Code::ALL);
