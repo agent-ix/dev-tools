@@ -86,6 +86,66 @@ impl Fixture {
     }
 }
 
+/// Trace: FR-011-AC-7. Provenance: SWM-532.
+#[test]
+fn installer_publication_acquires_under_short_lock_churn_without_changing_leases() -> Result<()> {
+    for name in ["admission.lock", "lock"] {
+        let fixture = Fixture::new()?;
+        let id = fixture.enqueue()?;
+        fixture.store.transaction(|state, _| {
+            let request = state
+                .requests
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| Error::new(ErrorCode::State, "fixture request missing"))?;
+            request.phase = Phase::Running;
+            request.worker = Some(crate::process::Processes::self_identity()?);
+            request.worker_generation = 1;
+            request.started_at_ms = Some(crate::runtime::now_ms()?);
+            request.started_clock_ms = Some(crate::runtime::clock_ms()?);
+            Ok(())
+        })?;
+        let before = std::fs::read(fixture.store.path.join("state.json"))?;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (ready, started) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> Result<()> {
+            let churn = scope.spawn(|| -> Result<()> {
+                let holder = fixture.store.open_lock_member(name)?;
+                holder.lock()?;
+                ready
+                    .send(())
+                    .map_err(|_| Error::new(ErrorCode::State, "fixture disconnected"))?;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    holder.unlock()?;
+                    holder.lock()?;
+                }
+                Ok(())
+            });
+            started
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| Error::new(ErrorCode::State, "fixture not ready"))?;
+            let result = transaction::Checked::new(&fixture.home, &fixture.store.path)?
+                .share(Some(Duration::from_secs(2)));
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            // Release both publication locks before joining the churner.
+            let acquired = result.is_ok();
+            drop(result);
+            churn
+                .join()
+                .map_err(|_| Error::new(ErrorCode::State, "fixture panicked"))??;
+            assert!(acquired, "installer starved on {name}");
+            Ok(())
+        })?;
+        assert_eq!(
+            std::fs::read(fixture.store.path.join("state.json"))?,
+            before
+        );
+        assert!(fixture.store.try_admission_lock()?.is_some());
+    }
+    Ok(())
+}
+
 /// Provenance: SWM-515.
 #[test]
 fn installer_hold_is_readable_by_previous_strict_parser_and_optional_previous_binary() -> Result<()>

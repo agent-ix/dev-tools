@@ -109,8 +109,8 @@ The released busy-host rename uses the existing shared store and lock inodes.
 Run the normal installer while queued and running callers stay alive; it does
 not cancel work or require an idle queue. In compatibility mode, even
 `--drain` waits only for short publication locks and leaves the scheduler
-in charge. On lock contention, let the installer return and retry in a quiet
-window; never remove lock files or cancel callers to force installation.
+in charge. Publication locks join the kernel wait queue with one bounded
+blocking budget. Never remove lock files or cancel callers to force installation.
 Outside compatibility mode, use the bounded `--drain` procedure below.
 See the [queue reference](../../tools/ix-build/reference.md#queue-coordination).
 
