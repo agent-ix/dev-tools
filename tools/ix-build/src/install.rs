@@ -562,8 +562,13 @@ impl InstallHold {
 }
 
 impl Drop for InstallHold {
+    /// Implements: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-575.
     fn drop(&mut self) {
-        drop(self.state.take());
+        // Closing alone can retain a flock in a copy inherited by a concurrent
+        // fork until exec. Release these locks on the shared description now.
+        if let Some(state) = self.state.take() {
+            let _ = state.unlock();
+        }
         if let Some((path, id)) = self.durable.take() {
             let store = crate::store::Store {
                 config_path: path.join("policy.json"),
@@ -575,7 +580,9 @@ impl Drop for InstallHold {
                 );
             }
         }
-        drop(self.admission.take());
+        if let Some(admission) = self.admission.take() {
+            let _ = admission.unlock();
+        }
     }
 }
 

@@ -4586,6 +4586,7 @@ fn target_directory_named(
     Ok(Some(canonical_target))
 }
 
+/// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-575.
 fn apply_target_environment(
     command: &mut Command,
     config: &crate::config::Config,
@@ -4594,6 +4595,12 @@ fn apply_target_environment(
     apply_request_tmp_environment(command, config, request)?;
     if let Some(caller_value) = &request.caller_cargo_target_dir {
         let target = std::path::PathBuf::from(caller_value);
+        let resolved = if target.is_absolute() {
+            target.clone()
+        } else {
+            request.cwd.join(&target)
+        };
+        crate::writable::probe_directory(&resolved)?;
         command.env("CARGO_TARGET_DIR", caller_value);
 
         return Ok((Some(target), false));

@@ -246,7 +246,10 @@ fn policy_set_memory_keys_print_before_after_and_preserve_invalid_inputs()
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let policy = home.join(".ix/ix-build/policy.json");
-    std::fs::create_dir_all(policy.parent().ok_or("missing policy parent")?)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(policy.parent().ok_or("missing policy parent")?)?;
     std::fs::write(&policy, br#"{"memory_budget_bytes":52000000000,"disk_reserve_bytes":100000000000,"memory_reserve_per_job_by_class":{"point":750000000},"memory_per_job_by_class":{"point":8000000000}}"#)?;
     for (key, value, expected) in [
         (
@@ -562,15 +565,18 @@ fn unnested_shim_is_admitted_with_readonly_policy() -> Result<(), Box<dyn std::e
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let config_dir = home.join(".ix/ix-build");
-    std::fs::create_dir_all(&config_dir)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config_dir)?;
     let policy_path = config_dir.join("policy.json");
-    let policy = br#"{"host":"fixture","capacity_units":1,"maximum_units":1,"maximum_load":1000000,"memory_budget_bytes":8000000000,"real_cargo":"/bin/echo","cargo_build_jobs":4,"rust_test_threads":4}"#;
+    let policy = br#"{"host":"fixture","capacity_units":1,"maximum_units":1,"maximum_load":1000000,"memory_budget_bytes":8000000000,"memory_limit_per_job_bytes":1000000000,"memory_reserve_per_job_bytes":1000000000,"real_cargo":"/bin/echo","cargo_build_jobs":4,"rust_test_threads":4}"#;
     std::fs::write(&policy_path, policy)?;
     std::fs::set_permissions(&policy_path, std::fs::Permissions::from_mode(0o400))?;
     let shim = root.path().join("cargo");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ix-build"), &shim)?;
     let output = Command::new(shim)
-        .arg("--version")
+        .arg("check")
         .env("HOME", &home)
         .env_remove("IX_HOME")
         .env_remove("IX_BUILD_CONFIG")

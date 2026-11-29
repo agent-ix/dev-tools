@@ -1855,7 +1855,10 @@ mod policy_override_tests {
         let root = tempfile::tempdir()?;
         let home = root.path().join("home");
         let shared = root.path().join("shared");
-        std::fs::create_dir_all(home.join(".ix/ix-build"))?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home.join(".ix/ix-build"))?;
         std::fs::create_dir_all(&shared)?;
         let runtime = shared.join("policy.json");
         std::fs::write(&runtime, b"{\"hold_ms\":500}")?;
@@ -1866,7 +1869,10 @@ mod policy_override_tests {
             |name| (name == "HOME").then(|| home.clone()),
             &shared,
         );
-        assert!(result.is_err_and(|error| error.message.contains("policy divergence")));
+        assert!(
+            matches!(&result, Err(error) if error.message.contains("policy divergence")),
+            "{result:?}"
+        );
         let isolated = root.path().join("isolated");
         std::fs::create_dir(&isolated)?;
         let isolated_policy = isolated.join("policy.json");
