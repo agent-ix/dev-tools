@@ -359,9 +359,9 @@ admission. An expired pre-swap drain cannot freeze the queue after its installer
 has exited. `status.runtime_policy_file` retains the runtime symlink target
 alongside the canonical `policy_file` report.
 
-Policy `set`, `init` and `adopt-runtime --apply` retry contended writer locks
-for `policy_writer_wait_ms` (default 10,000 ms; range 1..=86,400,000), polling
-at most every 10 ms. Adoption shares one wait budget across admission and
+Policy `set`, `init` and `adopt-runtime --apply` join the kernel lock queue
+for `policy_writer_wait_ms` (default 10,000 ms; range 1..=86,400,000), using
+a bounded blocking wait. Adoption shares one wait budget across admission and
 state locks. A timeout says `policy writer is busy`, names the lock path and
 elapsed wait, and reports the holder PID/command when Linux exposes it.
 Plain policy file edits with a backup remain supported and are recorded in

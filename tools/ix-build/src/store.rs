@@ -150,6 +150,15 @@ impl Store {
     }
 
     pub(crate) fn try_lock_member(&self, name: &str) -> Result<Option<File>> {
+        let file = self.open_lock_member(name)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    pub(crate) fn open_lock_member(&self, name: &str) -> Result<File> {
         if name.contains('/') || name == "." || name == ".." {
             return Err(Error::new(ErrorCode::State, "invalid store member"));
         }
@@ -161,11 +170,7 @@ impl Store {
             .write(true)
             .mode(0o600)
             .open(self.path.join(name))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
-        }
+        Ok(file)
     }
 
     pub(crate) fn inherited_or_try_lock(&self, name: &str) -> Result<Option<File>> {

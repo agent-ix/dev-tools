@@ -303,8 +303,8 @@ If an installer dies during a binary swap, its transaction journal keeps
 admission fenced even after the drain deadline. Use `ix-build queue resume`
 to restore that interrupted transaction before admitting new work.
 
-Policy writers (`set`, `init`, `adopt-runtime --apply`) retry lock contention
+Policy writers (`set`, `init`, `adopt-runtime --apply`) join the kernel lock queue
 for `policy_writer_wait_ms` (default 10,000 ms; valid 1..=86,400,000). The
-10 ms polling interval shares one budget across adoption's two locks. On
+bounded blocking wait shares one budget across adoption's two locks. On
 timeout, `policy writer is busy` names the lock, elapsed wait and available
 Linux holder PID/command. Plain file edits with a backup remain supported.

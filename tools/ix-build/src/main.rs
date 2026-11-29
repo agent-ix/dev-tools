@@ -2,6 +2,7 @@
 //! Shared persistent build admission and safe supervision (FR-005).
 #![forbid(unsafe_code)]
 
+mod blocking_lock;
 mod build_disk;
 mod build_info;
 mod build_slice;
@@ -158,6 +159,8 @@ enum Action {
     },
     #[command(hide = true)]
     MetricsCollect,
+    #[command(hide = true)]
+    BlockingLock,
     #[command(hide = true)]
     MetricsPublish {
         #[arg(long)]
@@ -354,6 +357,10 @@ fn execute(cli: Cli) -> Result<i32> {
     if let Action::ScopeCommand { evidence, command } = &cli.command {
         return scope_command::run(evidence, command);
     }
+    if matches!(&cli.command, Action::BlockingLock) {
+        blocking_lock::inherited()?;
+        return Ok(0);
+    }
     if let Action::ErrorCodes { code } = &cli.command {
         let codes = match code {
             Some(code) => vec![
@@ -464,7 +471,7 @@ fn execute(cli: Cli) -> Result<i32> {
     let store = runtime::open(&state, &config)?;
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
-        Action::Parking => Ok(0),
+        Action::Parking | Action::BlockingLock => Ok(0),
         Action::ScopeCommand { .. } | Action::CacheRun { .. } | Action::CacheProbe { .. } => Ok(0),
         Action::Run {
             owner,
