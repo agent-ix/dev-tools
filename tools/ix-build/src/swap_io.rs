@@ -168,7 +168,8 @@ mod tests {
         let mut sample = HostSample {
             host: config.host.clone(),
             observed_at_ms: 100,
-            memory_available_bytes: config.memory_available_floor_bytes,
+            memory_available_bytes: Some(config.memory_available_floor_bytes),
+            memory_available_error: None,
             disk_available_bytes: u64::MAX,
             load_one: 0.0,
             memory_pressure: MemoryPressure::read(root.path())?,

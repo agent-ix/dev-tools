@@ -847,7 +847,9 @@ pub struct Report {
     /// Confinement status; per-lease records retain fallback details.
     pub memory_slice_status: &'static str,
     /// Whether kernel PSI gates have observations or are skipped.
-    pub memory_pressure_status: &'static str,
+    pub memory_pressure_status: String,
+    /// Available host RAM, or null when the reading failed.
+    pub memory_available_bytes: Option<u64>,
     /// Nonblocking swap occupancy observations, separate from request blockers.
     pub memory_pressure_warnings: Vec<ix_build::wire::BlockObservation>,
     /// Effective measured admission reservation per job by class.
@@ -1141,6 +1143,7 @@ fn status_at(store: &Store, now: u64, clock: u64) -> Result<Report> {
 }
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+/// Implements: FR-005-AC-1. Provenance: SWM-529.
 fn status_with_clock(
     store: &Store,
     mut read_clock: impl FnMut() -> Result<(u64, u64)>,
@@ -1261,9 +1264,19 @@ fn status_with_clock(
         } else {
             "unavailable on this platform: RSS watchdog fallback"
         },
-        memory_pressure_status: crate::memory_pressure::MemoryPressure::status(
-            sample.as_ref().map(|s| &s.memory_pressure),
-        ),
+        memory_pressure_status: match sample
+            .as_ref()
+            .and_then(|s| s.memory_available_error.as_ref())
+        {
+            Some(cause) => {
+                format!("unreadable: available memory: {cause}; admission uses other gates")
+            }
+            None => crate::memory_pressure::MemoryPressure::status(
+                sample.as_ref().map(|s| &s.memory_pressure),
+            )
+            .to_owned(),
+        },
+        memory_available_bytes: sample.as_ref().and_then(|s| s.memory_available_bytes),
         memory_pressure_warnings: sample.as_ref().map_or_else(Vec::new, |s| {
             s.memory_pressure
                 .warnings(&config, s.memory_available_bytes)

@@ -937,6 +937,7 @@ impl State {
     }
 
     /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
+    /// Implements: FR-005-AC-4, FR-015-AC-8.
     pub(crate) fn block_observations(
         &self,
         id: &RequestId,
@@ -1003,18 +1004,19 @@ impl State {
                 let limit = config
                     .memory_reserve_bytes
                     .saturating_add(config.memory_per_unit_bytes.saturating_mul(units));
-                if sample.memory_available_bytes < limit {
-                    add(
-                        "memory_reserve",
-                        sample.memory_available_bytes as f64,
-                        limit as f64,
-                    );
+                if let Some(available) =
+                    sample.memory_available_bytes.filter(|bytes| *bytes < limit)
+                {
+                    add("memory_reserve", available as f64, limit as f64);
                 }
             }
-            if sample.memory_available_bytes < config.memory_available_floor_bytes {
+            if let Some(available) = sample
+                .memory_available_bytes
+                .filter(|bytes| *bytes < config.memory_available_floor_bytes)
+            {
                 add(
                     "memory_available_floor",
-                    sample.memory_available_bytes as f64,
+                    available as f64,
                     config.memory_available_floor_bytes as f64,
                 );
             }

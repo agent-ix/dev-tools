@@ -112,7 +112,7 @@ impl MemoryPressure {
     pub(crate) fn block_reason(
         &self,
         policy: &crate::config::Config,
-        available: u64,
+        available: impl Into<Option<u64>>,
     ) -> Option<&'static str> {
         self.checks(policy, available)
             .into_iter()
@@ -136,10 +136,11 @@ impl MemoryPressure {
             .is_none_or(|value| value.is_finite() && value >= 0.0)
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-529.
     fn checks(
         &self,
         policy: &crate::config::Config,
-        available: u64,
+        available: impl Into<Option<u64>>,
     ) -> [(&'static str, Option<f64>, f64); 5] {
         [
             (
@@ -154,8 +155,11 @@ impl MemoryPressure {
             ),
             (
                 "swap_used_fraction",
-                self.swap_used_fraction
-                    .filter(|_| available < policy.memory_available_floor_bytes),
+                self.swap_used_fraction.filter(|_| {
+                    available
+                        .into()
+                        .is_some_and(|bytes| bytes < policy.memory_available_floor_bytes)
+                }),
                 policy.swap_used_fraction_max,
             ),
             ("swap_io_rate", self.swap_io_rate, policy.swap_io_rate_max),
@@ -171,10 +175,11 @@ impl MemoryPressure {
         ]
     }
 
+    /// Implements: FR-005-AC-4.
     pub(crate) fn blockers(
         &self,
         policy: &crate::config::Config,
-        available: u64,
+        available: impl Into<Option<u64>>,
     ) -> Vec<ix_build::wire::BlockObservation> {
         self.checks(policy, available)
             .into_iter()
@@ -195,7 +200,7 @@ impl MemoryPressure {
     pub(crate) fn warnings(
         &self,
         policy: &crate::config::Config,
-        available: u64,
+        available: impl Into<Option<u64>>,
     ) -> Vec<ix_build::wire::BlockObservation> {
         let Some(value) = self
             .swap_used_fraction

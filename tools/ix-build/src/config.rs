@@ -749,6 +749,7 @@ impl Config {
         })
     }
 
+    /// Implements: FR-005-AC-1. Provenance: SWM-529.
     fn sample_with_readers(
         &self,
         now: u64,
@@ -771,11 +772,16 @@ impl Config {
             .filter(|disk| path.starts_with(disk.mount_point()))
             .max_by_key(|disk| disk.mount_point().components().count())
             .ok_or_else(|| Error::new(ErrorCode::Configuration, "disk telemetry unavailable"))?;
-        let memory_available_bytes = read_memory()?;
+        let (memory_available_bytes, memory_available_error) = match read_memory() {
+            Ok(bytes) => (Some(bytes), None),
+            Err(error) if !cfg!(target_os = "macos") => return Err(error),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Ok(HostSample {
             host: self.host.clone(),
             observed_at_ms: now,
             memory_available_bytes,
+            memory_available_error,
             disk_available_bytes: disk.available_space(),
             load_one: System::load_average().one,
             memory_pressure: read_pressure()?,
@@ -791,6 +797,8 @@ fn memory_system() -> System {
     system
 }
 
+#[cfg(not(target_os = "macos"))]
+/// Implements: FR-005-AC-1. Provenance: SWM-529.
 fn available_memory() -> Result<u64> {
     let system = memory_system();
     if system.total_memory() == 0 {
@@ -800,6 +808,25 @@ fn available_memory() -> Result<u64> {
         ));
     }
     Ok(system.available_memory())
+}
+
+#[cfg(target_os = "macos")]
+/// Implements: FR-005-AC-1. Provenance: SWM-529.
+fn available_memory() -> Result<u64> {
+    let output = std::process::Command::new("/usr/bin/vm_stat")
+        .env("LC_ALL", "C")
+        .output()?;
+    if !output.status.success() {
+        return Err(Error::new(
+            ErrorCode::Configuration,
+            format!(
+                "vm_stat failed: {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    crate::macos_memory::parse_vm_stat(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Host-agent sample accepted by the same path as local measurements.
@@ -812,8 +839,11 @@ pub struct HostSample {
     pub host: String,
     /// Unix UTC timestamp in milliseconds.
     pub observed_at_ms: u64,
-    /// Available RAM, before the scheduler's conservative lease charge.
-    pub memory_available_bytes: u64,
+    /// Available RAM before the lease charge; null when the measurement failed.
+    pub memory_available_bytes: Option<u64>,
+    /// Cause when local available RAM could not be read; other gates still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_available_error: Option<String>,
     /// Available bytes on the configured build filesystem.
     pub disk_available_bytes: u64,
     /// Observed one-minute host load.
@@ -862,6 +892,7 @@ impl BlockReason {
 }
 
 impl HostSample {
+    /// Implements: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-529.
     pub(crate) fn block_reason(
         &self,
         config: &Config,
@@ -869,7 +900,9 @@ impl HostSample {
         leased: u32,
         requested: u32,
     ) -> Option<&'static str> {
-        let sample_is_invalid = !self.memory_pressure.valid()
+        let sample_is_invalid = (self.memory_available_bytes.is_none()
+            && self.memory_available_error.is_none())
+            || !self.memory_pressure.valid()
             || self.host != config.host
             || self.observed_at_ms > now
             || now.saturating_sub(self.observed_at_ms) > SAMPLE_MAX_AGE_MS;
@@ -895,7 +928,10 @@ impl HostSample {
             {
                 return Some(reason);
             }
-            if self.memory_available_bytes < config.memory_available_floor_bytes {
+            if self
+                .memory_available_bytes
+                .is_some_and(|bytes| bytes < config.memory_available_floor_bytes)
+            {
                 return Some("memory_available_floor");
             }
             if config.memory_admission == MemoryAdmissionMode::LiveAvailable {
@@ -903,7 +939,10 @@ impl HostSample {
                     .saturating_add(u64::from(requested))
                     .saturating_mul(config.memory_per_unit_bytes)
                     .saturating_add(config.memory_reserve_bytes);
-                if self.memory_available_bytes < needed {
+                if self
+                    .memory_available_bytes
+                    .is_some_and(|bytes| bytes < needed)
+                {
                     reasons.push(BlockReason::Memory);
                 }
             }
@@ -1065,8 +1104,10 @@ mod tests {
         assert!(memory.total_memory() > 0);
         let sample = policy.sample(100)?;
         assert!(
-            sample.memory_available_bytes <= memory.total_memory(),
-            "available memory must be a host measurement, got {}",
+            sample
+                .memory_available_bytes
+                .is_some_and(|bytes| bytes > 0 && bytes <= memory.total_memory()),
+            "available memory must be a host measurement, got {:?}",
             sample.memory_available_bytes
         );
         Ok(())
@@ -1098,7 +1139,7 @@ mod tests {
             policy.memory_per_unit_bytes = 100;
             policy.memory_admission = mode;
             let sample = policy.sample_with_memory(100, || Ok(23))?;
-            assert_eq!(sample.memory_available_bytes, 23);
+            assert_eq!(sample.memory_available_bytes, Some(23));
             assert_eq!(sample.block_reason(&policy, 100, 0, 1), blocked);
         }
         Ok(())
@@ -1106,11 +1147,62 @@ mod tests {
 
     /// Provenance: SWM-396. Trace: FR-005-AC-1
     #[test]
-    fn unavailable_memory_is_an_error_instead_of_a_fabricated_availability() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    fn unreadable_available_memory_skips_only_availability_gates() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut policy = config()?;
         policy.disk_path = root.path().to_path_buf();
-        policy.memory_admission = MemoryAdmissionMode::LeaseAccounted;
+        policy.sample_file = None;
+        policy.memory_available_floor_bytes = u64::MAX;
+        policy.maximum_load = f64::MAX;
+        policy.disk_reserve_bytes = 0;
+        let sample = policy.sample_with_readers(
+            100,
+            || {
+                Err(Error::new(
+                    ErrorCode::Configuration,
+                    "injected missing memory",
+                ))
+            },
+            || Ok(crate::memory_pressure::MemoryPressure::default()),
+        )?;
+        assert_eq!(sample.memory_available_bytes, None);
+        assert!(
+            sample
+                .memory_available_error
+                .as_deref()
+                .is_some_and(|cause| cause.contains("injected missing memory"))
+        );
+        for mode in [
+            MemoryAdmissionMode::LeaseAccounted,
+            MemoryAdmissionMode::LiveAvailable,
+        ] {
+            policy.memory_admission = mode;
+            assert_eq!(sample.block_reason(&policy, 100, 0, 1), None);
+            policy.disk_reserve_bytes = u64::MAX;
+            assert_eq!(
+                sample.block_reason(&policy, 100, 0, 1),
+                Some("disk_reserve")
+            );
+            policy.disk_reserve_bytes = 0;
+            let mut pressured = sample.clone();
+            pressured.memory_pressure.full_avg60 = Some(100.0);
+            assert_eq!(
+                pressured.block_reason(&policy, 100, 0, 1),
+                Some("psi_memory_full")
+            );
+        }
+        Ok(())
+    }
+
+    /// Trace: FR-005-AC-1. Provenance: SWM-529.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn linux_unavailable_memory_remains_a_sample_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut policy = config()?;
+        policy.disk_path = root.path().to_path_buf();
+        policy.sample_file = None;
         let error = policy
             .sample_with_memory(100, || {
                 Err(Error::new(
@@ -1119,7 +1211,7 @@ mod tests {
                 ))
             })
             .err()
-            .ok_or_else(|| Error::new(ErrorCode::State, "unavailable telemetry was accepted"))?;
+            .ok_or_else(|| Error::new(ErrorCode::State, "unreadable Linux sample was accepted"))?;
         assert_eq!(error.code, ErrorCode::Configuration);
         assert_eq!(error.message.as_ref(), "injected missing memory");
         Ok(())
@@ -1141,7 +1233,7 @@ mod tests {
         })?;
         assert_eq!(sample.host, "fixture");
         assert_eq!(sample.observed_at_ms, 100);
-        assert_eq!(sample.memory_available_bytes, 23);
+        assert_eq!(sample.memory_available_bytes, Some(23));
         Ok(())
     }
 
@@ -1217,7 +1309,8 @@ mod tests {
         let mut sample = HostSample {
             host: policy.host.clone(),
             observed_at_ms: 100,
-            memory_available_bytes: 0,
+            memory_available_bytes: Some(0),
+            memory_available_error: None,
             disk_available_bytes: 0,
             memory_pressure: crate::memory_pressure::MemoryPressure {
                 full_avg60: Some(0.0),

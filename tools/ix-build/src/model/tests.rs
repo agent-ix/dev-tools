@@ -40,7 +40,8 @@ fn sample() -> HostSample {
     HostSample {
         host: "test-host".into(),
         observed_at_ms: 500,
-        memory_available_bytes: 10_000,
+        memory_available_bytes: Some(10_000),
+        memory_available_error: None,
         disk_available_bytes: 10_000,
         memory_pressure: crate::memory_pressure::MemoryPressure {
             full_avg60: Some(0.0),
@@ -640,7 +641,7 @@ fn missing_stale_wrong_host_and_resource_pressure_refuse_admission() -> Result<(
     input.disk_available_bytes = 99;
     assert_eq!(input.block_reason(&config, 500, 0, 1), Some("disk_reserve"));
     input = sample();
-    input.memory_available_bytes = 199;
+    input.memory_available_bytes = Some(199);
     assert_eq!(
         input.block_reason(&config, 500, 0, 1),
         Some("memory_reserve")
@@ -664,7 +665,7 @@ fn lease_accounted_admission_uses_caps_without_reading_available_memory() -> Res
     queued.memory_cap_bytes = Some(350);
     let mut state = state(vec![running, queued]);
     let mut sample = sample();
-    sample.memory_available_bytes = 0;
+    sample.memory_available_bytes = Some(0);
 
     assert_eq!(
         state.admission_reason(&RequestId("r2".into()), &config, Some(&sample), 500, 500,)?,
