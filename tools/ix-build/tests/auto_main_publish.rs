@@ -386,6 +386,16 @@ fn real_caller_local_readonly_and_incremental_requests_never_publish() -> TestRe
         assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
         assert_eq!(packs(&case.remote)?, 0);
     }
+    case.update_policy(|policy| {
+        policy["cache"]["publisher_hosts"] = json!(["another-host"]);
+    })?;
+    assert!(
+        case.build("unselected-host-target")?.status.success(),
+        "{}",
+        case.diagnostics()
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, 0);
     Ok(())
 }
 
