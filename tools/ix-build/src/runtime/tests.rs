@@ -6,6 +6,112 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-580.
+#[test]
+fn status_reports_worker_readiness_until_matching_claim_is_registered() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let worker = ProcessIdentity {
+        pid: 123,
+        started_seconds: 7,
+    };
+    let fence = claim_worker(&store, &id, &worker)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
+    let (state, _) = store.snapshot()?;
+    let mut claim = crate::model::WorkerClaim {
+        protocol: 2,
+        store_id: state.store_id.clone(),
+        request_id: id.clone(),
+        generation: fence.generation,
+        launcher: worker.clone(),
+        pid_namespace: None,
+        worker: Some(worker),
+    };
+    for matching in [None, Some(false), Some(true)] {
+        if let Some(matching) = matching {
+            claim.generation = fence.generation + u64::from(!matching);
+            store.write_claim(&claim)?;
+        }
+        let report = status(&store)?;
+        let request = &report.requests[0];
+        if matching == Some(true) {
+            assert_eq!(request.reason, None);
+            assert!(request.current_blocked_reasons.is_empty());
+        } else {
+            assert_eq!(
+                request.reason.as_deref(),
+                Some("legacy_worker_requires_reattach")
+            );
+            assert!(
+                request
+                    .current_blocked_reasons
+                    .iter()
+                    .any(|r| r.reason == "legacy_worker_requires_reattach")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-580.
+#[test]
+fn status_separates_current_policy_blocks_from_accumulated_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    fixture_available_memory(&store, 15_000_000_000)?;
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.observe_blocks(
+            vec![ix_build::wire::BlockObservation {
+                reason: "memory_reserve".into(),
+                value: 14_000_000_000.0,
+                limit: 20_000_000_000.0,
+                seconds: 70.0,
+            }],
+            clock_ms()?,
+        );
+        request.reason = Some("memory_reserve".into());
+        Ok(())
+    })?;
+    let mut config = Config::read(&store.config_path)?;
+    config.memory_reserve_bytes = 8_000_000_000;
+    config.memory_limit_per_job_bytes = 100;
+    config.memory_reserve_per_job_bytes = 100;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let before = std::fs::read(store.path.join("state.json"))?;
+    let report = status(&store)?;
+    let request = &report.requests[0];
+    assert!(
+        request.current_blocked_reasons.is_empty(),
+        "{:?}",
+        request.current_blocked_reasons
+    );
+    assert_eq!(request.reason, None);
+    assert_eq!(
+        request.historical_blocked_reasons[0].limit,
+        20_000_000_000.0
+    );
+    assert!(request.historical_blocked_reasons[0].seconds >= 70.0);
+    assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
+    config.memory_reserve_bytes = 16_000_000_000;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let report = status(&store)?;
+    let current = report.requests[0]
+        .current_blocked_reasons
+        .iter()
+        .find(|r| r.reason == "memory_reserve")
+        .ok_or_else(|| Error::new(ErrorCode::State, "current reserve blocker missing"))?;
+    assert_eq!(current.limit, 16_000_000_001.0);
+    assert_eq!(current.seconds, 0.0);
+    assert_eq!(
+        report.requests[0].historical_blocked_reasons[0].limit,
+        20_000_000_000.0
+    );
+    Ok(())
+}
+
 /// Provenance: SWM-421. Trace: FR-005-AC-4
 #[test]
 fn scope_probe_and_launch_require_the_same_oom_policy() {
@@ -1131,6 +1237,16 @@ fn injected_boot_jitter_keeps_a_running_lease_but_real_reboot_expires_it() -> Re
 /// Trace: FR-005-AC-8, FR-015-AC-3
 #[test]
 fn vanished_watchdog_keeps_worker_supervision_and_real_success() -> Result<()> {
+    vanished_watchdog_scenario(false)
+}
+
+/// Trace: FR-005-AC-8, FR-015-AC-3. Provenance: SWM-581.
+#[test]
+fn vanished_watchdog_preserves_nonzero_exit_and_warning() -> Result<()> {
+    vanished_watchdog_scenario(true)
+}
+
+fn vanished_watchdog_scenario(fail: bool) -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let mut policy = Config::read(&store.config_path)?;
@@ -1143,9 +1259,15 @@ fn vanished_watchdog_keeps_worker_supervision_and_real_success() -> Result<()> {
         .spawn()?;
     let group = i32::try_from(watchdog_child.id())
         .map_err(|error| Error::new(ErrorCode::State, error.to_string()))?;
-    let mut command = Command::new("/bin/cat")
+    let mut command = Command::new("/bin/cat");
+    if fail {
+        // cat keeps reading stdin after reporting this missing input file.
+        command.arg(root.path().join("absent-input")).arg("-");
+    }
+    let mut command = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .process_group(group)
         .spawn()?;
     let input = command.stdin.take();
@@ -1215,17 +1337,21 @@ fn vanished_watchdog_keeps_worker_supervision_and_real_success() -> Result<()> {
         .join()
         .map_err(|_| Error::new(ErrorCode::State, "fixture observer panicked"))??;
     let finished = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
-    assert_eq!(finished.exit_code, Some(0));
-    assert_eq!(finished.phase, Phase::Succeeded);
-    assert_eq!(finished.reason.as_deref(), Some("supervision_degraded"));
-    assert!(
-        finished
-            .trace
-            .diagnostic
-            .message
-            .as_deref()
-            .is_some_and(|message| message.contains("supervision degraded; command exited 0"))
-    );
+    assert_eq!(finished.exit_code, Some(i32::from(fail)));
+    if fail {
+        assert_eq!(finished.phase, Phase::Failed);
+        assert_eq!(finished.reason.as_deref(), Some("command_exit"));
+        assert_eq!(
+            finished.trace.diagnostic.code,
+            Some(ix_build::wire::Code::CommandExit)
+        );
+    } else {
+        assert_eq!(finished.phase, Phase::Succeeded);
+        assert_eq!(finished.reason.as_deref(), Some("supervision_degraded"));
+        assert_eq!(finished.trace.diagnostic.code, None);
+        assert_eq!(finished.trace.diagnostic.killed, None);
+    }
+    assert!(status(&store)?.requests[0].supervision_warning.is_some());
     assert!(group_absent(watchdog.pid));
     Ok(())
 }

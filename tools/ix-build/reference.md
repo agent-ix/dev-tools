@@ -95,12 +95,24 @@ These fields select and explain individual requests:
 | `lifecycle_state` | string | queued, admitted, running, succeeded, failed, timed_out, cancelled or refused |
 | `queued_seconds` | number | Accumulated queue wait in seconds |
 | `blocked_reasons` | array of objects | Recorded queue constraints and their durations |
+| `current_blocked_reasons` | array of objects | Constraints under the current policy and host sample |
+| `historical_blocked_reasons` | array of objects | Accumulated constraints and blocked durations |
+| `supervision_warning` | string or null | Supervision problem independent of the command result |
 
 Each blocked-reason object has a string `reason` and numeric `seconds`,
 `value` and `limit`. Empty arrays mean no recorded block.
 Reasons persist as history after admission and completion; they are not a list
 of strings or proof that the request remains blocked. Use `lifecycle_state`
 to select current work.
+`blocked_reasons` remains a compatibility alias for history. Current observations
+have `seconds: 0`; use history for durations. `reason` is recomputed for queued work.
+An observed successful exit has no failure code or claimed kill, even when
+`supervision_warning` records a supervision problem.
+
+Owner-share-blocked requests cannot reserve capacity against other owners.
+After `(maximum priority + 1) * aging_ms`, eligible requests reserve capacity
+in enqueue order before normal owner turns. Must-fix retains precedence;
+owner sharing and resource safety gates still apply.
 
 The following projection was captured from `ix-build status` on ix-build
 0.2.0, which exited 0. Owner and request identifiers are anonymized:
@@ -716,12 +728,14 @@ above the rate limit blocks with `swap_io_rate`, regardless of occupancy.
 
 The scheduler retains one window and its last completed rate in
 `swap-io.json` under the shared state directory. Status reads this history
-without writing it. Boot changes, counter decreases, clock rollback,
-window edits, and gaps exceeding the window plus 5000 ms restart measurement.
+without writing it. Boot changes, counter decreases, and clock rollback
+restart measurement. Window edits preserve the counters and start time.
+A delayed sample computes the rate over the elapsed interval, including gaps
+longer than the configured window.
 High occupancy waits with `swap_io_warming_up` until the first window
 completes. PSI and the available-memory floor continue to apply during
 measurement. Queued requests retain their identity and expose active
-signals in `blocked_reasons`, with observed values and limits.
+signals in `current_blocked_reasons`, with observed values and limits.
 
 Quiet high occupancy appears in `status.memory_pressure_warnings` as
 `swap_occupied_quiet`, with occupancy as `value` and its threshold as `limit`.

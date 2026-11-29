@@ -910,6 +910,7 @@ impl State {
         OwnerAdmission::new(self, config).holds(request)
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-580.
     pub(crate) fn next<'a>(&'a self, config: &Config, clock: u64) -> Option<&'a Request> {
         let owners = OwnerAdmission::new(self, config);
         let feasible = || {
@@ -927,11 +928,6 @@ impl State {
         {
             return Some(urgent);
         }
-        // Among waiting owners, prefer the one least recently granted work.
-        // This preserves turns when capacity is smaller than a waiting request.
-        let last_grant = |owner: &str| owners.owners.get(owner).map_or((0, 0), |o| o.last_grant);
-        let turn = feasible().map(|r| last_grant(&r.owner)).min()?;
-        let feasible = || feasible().filter(|r| last_grant(&r.owner) == turn);
         let reservation_ms = (u64::from(config.max_priority()) + 1).saturating_mul(config.aging_ms);
         if let Some(reserved) = feasible()
             .filter(|request| clock.saturating_sub(request.enqueued_clock_ms) >= reservation_ms)
@@ -939,6 +935,11 @@ impl State {
         {
             return Some(reserved);
         }
+        // Unaged work takes owner turns; an aged eligible request must not
+        // lose its reservation to a stream of owners with older grant times.
+        let last_grant = |owner: &str| owners.owners.get(owner).map_or((0, 0), |o| o.last_grant);
+        let turn = feasible().map(|r| last_grant(&r.owner)).min()?;
+        let feasible = || feasible().filter(|r| last_grant(&r.owner) == turn);
         feasible().max_by(|left, right| {
             let priority = |request: &Request| {
                 u64::from(request.priority)
@@ -1221,15 +1222,27 @@ impl State {
             reason,
         } = completion;
         let request = self.find_mut(id)?;
-        let reason = reason.or(
-            if request.reason.as_deref() == Some("supervision_lost")
-                && request.supervision_detail.is_some()
-            {
-                Some("supervision_lost")
-            } else {
-                None
-            },
-        );
+        let reason = reason
+            .or(
+                if request.reason.as_deref() == Some("supervision_lost")
+                    && request.supervision_detail.is_some()
+                {
+                    Some("supervision_lost")
+                } else {
+                    None
+                },
+            )
+            .map(|reason| {
+                if code.is_some() && matches!(reason, "supervision_lost" | "supervisor_lost") {
+                    if code == Some(0) {
+                        "supervision_degraded"
+                    } else {
+                        "command_exit"
+                    }
+                } else {
+                    reason
+                }
+            });
         request.observe_blocks(Vec::new(), clock);
         request.phase = match request.stop {
             Some(StopReason::Cancelled) => Phase::Cancelled,

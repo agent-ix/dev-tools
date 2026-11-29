@@ -310,13 +310,9 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
             );
         }
         Some("supervision_degraded") => {
-            return finish(
-                Code::SupervisionLost,
-                "policy.supervision_required",
-                true.into(),
-                "degraded".into(),
-                "supervision degraded; command exited 0",
-            );
+            // The observed command result is authoritative. A warning is
+            // reported separately and must not claim a failure or a kill.
+            return Diagnostic::default();
         }
         Some("supervisor_lost" | "supervision_lost" | "host_rebooted") => {
             let what = format!(
