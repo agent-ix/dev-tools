@@ -122,6 +122,9 @@ pub(super) fn run(path: &Path) -> Result<i32> {
     let cancelled = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, cancelled.clone())?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, cancelled.clone())?;
+    // Keep child exits waitable even if the supervising shell ignored SIGCHLD.
+    // This handler observes the signal but never reaps the pinned leader.
+    signal_hook::flag::register(signal_hook::consts::SIGCHLD, Arc::new(AtomicBool::new(false)))?;
     let input = std::io::stdin();
     nix::fcntl::fcntl(
         &input,
@@ -183,9 +186,14 @@ pub(super) fn run(path: &Path) -> Result<i32> {
     })();
     // NOWAIT leaves the owned group leader pinned even after it exits. Signal
     // that group once before reaping, so a recycled PID can never be targeted.
-    let signalled = match killpg(group, Signal::SIGKILL) {
-        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-        Err(_) => Err(unavailable()),
+    let signalled = if crate::process::child_is_owned(&child).unwrap_or(false) {
+        match killpg(group, Signal::SIGKILL) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(_) => Err(unavailable()),
+        }
+    } else {
+        // An unexpected wait failure must never authorize a recycled PGID.
+        Err(unavailable())
     };
     let status = child.wait();
     let cleanup = reap_group(group);
