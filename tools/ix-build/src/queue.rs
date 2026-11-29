@@ -5,8 +5,8 @@ use crate::store::Store;
 use serde::{Deserialize, Serialize};
 
 /// Persisted host admission state machine. Missing legacy state means Open.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum Mode {
     /// New leases may be admitted subject to policy.
     #[default]
@@ -18,12 +18,63 @@ pub enum Mode {
     },
 }
 
+// Streaming decoding keeps unknown fields visible to the record warning adapter;
+// serde's internally tagged derive buffers them and bypasses that adapter.
+impl<'de> Deserialize<'de> for Mode {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Mode;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an admission mode record")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Mode, M::Error> {
+                use serde::de::Error;
+                let mut state = None;
+                let mut hold = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "state" => {
+                            if state.is_some() {
+                                return Err(M::Error::duplicate_field("state"));
+                            }
+                            state = Some(map.next_value::<String>()?);
+                        }
+                        "hold" => {
+                            if hold.is_some() {
+                                return Err(M::Error::duplicate_field("hold"));
+                            }
+                            hold = Some(map.next_value::<Hold>()?);
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match state
+                    .as_deref()
+                    .ok_or_else(|| M::Error::missing_field("state"))?
+                {
+                    "open" => Ok(Mode::Open),
+                    "held" => Ok(Mode::Held {
+                        hold: hold.ok_or_else(|| M::Error::missing_field("hold"))?,
+                    }),
+                    other => Err(M::Error::unknown_variant(other, &["open", "held"])),
+                }
+            }
+        }
+        decoder.deserialize_map(Visitor)
+    }
+}
+
 /// Current host-wide admission hold. No request is removed or cancelled.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Hold {
     /// Installer process or operator identity creating the hold.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub holder: String,
     /// Unique hold identity, used to avoid releasing another operator's hold.
     pub id: String,
@@ -35,6 +86,13 @@ pub struct Hold {
     pub reason: String,
     /// Absolute UTC deadline for the overdue-hold alert.
     pub deadline_ms: u64,
+}
+
+/// Optional diagnostics, identity-bound so stale metadata cannot describe a new hold.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct HoldMetadata {
+    pub id: String,
+    pub holder: String,
 }
 
 pub(crate) fn pause(store: &Store, alert_after_ms: u64) -> Result<Hold> {
@@ -68,6 +126,7 @@ pub(crate) fn pause_until_locked(store: &Store, kind: &str, deadline_ms: u64) ->
     write_hold(store, kind, since_ms, deadline_ms)
 }
 
+/// Provenance: SWM-515.
 fn write_hold(store: &Store, kind: &str, since_ms: u64, deadline_ms: u64) -> Result<Hold> {
     if store.queue_hold()?.is_some() {
         return Err(Error::new(
@@ -84,8 +143,15 @@ fn write_hold(store: &Store, kind: &str, since_ms: u64, deadline_ms: u64) -> Res
         deadline_ms,
     };
     store.write_atomic(
+        "queue-hold.meta.json",
+        &serde_json::to_vec(&HoldMetadata {
+            id: hold.id.clone(),
+            holder: hold.holder.clone(),
+        })?,
+    )?;
+    store.write_atomic(
         "queue-hold.json",
-        &serde_json::to_vec(&Mode::Held { hold: hold.clone() })?,
+        &ix_build::wire::persistence::to_vec(&Mode::Held { hold: hold.clone() })?,
     )?;
     Ok(hold)
 }

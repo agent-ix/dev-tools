@@ -49,7 +49,7 @@ pub(crate) struct PolicyReport {
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
 pub(crate) fn show(path: &Path) -> Result<PolicyReport> {
     let bytes = std::fs::read(path)?;
-    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let raw: serde_json::Value = crate::record::from_slice(&bytes)?;
     let mut effective = Config::from_slice(path, &bytes)?;
     let mut provenance = BTreeMap::new();
     collect_provenance(
@@ -138,7 +138,6 @@ fn collect_provenance(
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Audit {
     at_ms: u64,
     key: String,
@@ -211,7 +210,7 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
     let after = if store.coexisting()? {
         // Editing a known legacy key must not inject unrelated new defaults
         // that a surviving strict reader cannot decode.
-        let mut configured: serde_json::Value = serde_json::from_slice(&before)?;
+        let mut configured: serde_json::Value = crate::record::from_slice(&before)?;
         configured[key] = value.clone();
         serde_json::to_vec_pretty(&configured)?
     } else {
@@ -238,7 +237,7 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
 
 fn read(shared: &Path) -> Result<Vec<Audit>> {
     match std::fs::read(shared.join("policy-ledger.json")) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => Ok(crate::record::from_slice(&bytes)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error.into()),
     }

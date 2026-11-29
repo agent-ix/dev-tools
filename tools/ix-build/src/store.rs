@@ -2,7 +2,7 @@
 //! Private, bounded, atomic state protected by one operating-system lock.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -47,7 +47,6 @@ fn check_version(schema: u32, minimum: u32, reader: u32) -> Result<()> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -72,7 +71,6 @@ impl FileStamp {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Snapshot<S = State, M = crate::metrics::MetricsState> {
     state: S,
     metrics: M,
@@ -86,19 +84,26 @@ pub(crate) struct Store {
 }
 
 impl Store {
+    /// Provenance: SWM-515.
     pub(crate) fn queue_hold(&self) -> Result<Option<crate::queue::Hold>> {
         match self
             .read_member::<crate::queue::Mode>("queue-hold.json", 4096)?
             .unwrap_or_default()
         {
             crate::queue::Mode::Open => Ok(None),
-            crate::queue::Mode::Held { hold } => {
+            crate::queue::Mode::Held { mut hold } => {
                 if hold.reason == "install_drain"
                     && crate::runtime::now_ms()? >= hold.deadline_ms
                     && !self.path.join("install-transaction.json").try_exists()?
                 {
                     Ok(None)
                 } else {
+                    if let Some(meta) = self
+                        .read_member::<crate::queue::HoldMetadata>("queue-hold.meta.json", 4096)?
+                        && meta.id == hold.id
+                    {
+                        hold.holder = meta.holder;
+                    }
                     Ok(Some(hold))
                 }
             }
@@ -193,6 +198,7 @@ impl Store {
         self.read_member(&format!("{}.notice.json", id.0), 16_384)
     }
 
+    /// Provenance: SWM-515.
     pub(crate) fn read_member<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
@@ -215,7 +221,7 @@ impl Store {
                 if name == "state.json" {
                     check_state_header(&bytes, 3)?;
                 }
-                Ok(Some(serde_json::from_slice(&bytes)?))
+                Ok(Some(crate::record::from_slice(&bytes)?))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -408,7 +414,7 @@ impl Store {
                 let mut bytes = Vec::new();
                 file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
                 check_state_header(&bytes, 3)?;
-                serde_json::from_slice(&bytes)?
+                crate::record::from_slice(&bytes)?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => State {
                 schema_version: 2,
@@ -724,7 +730,9 @@ fn load_metrics(path: &Path) -> Result<crate::metrics::MetricsState> {
         ));
     }
     let file = File::open(path)?;
-    serde_json::from_reader(BufReader::new(file.take(STATE_LIMIT))).map_err(Into::into)
+    let mut bytes = Vec::new();
+    file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
+    crate::record::from_slice(&bytes).map_err(Into::into)
 }
 
 #[cfg(test)]

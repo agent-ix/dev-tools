@@ -32,7 +32,7 @@ type Labels = BTreeMap<String, String>;
 
 /// Measurements frozen in an event before its request can be pruned.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct EventTelemetry {
     pub repo: String,
     pub subcommand: String,
@@ -97,7 +97,7 @@ impl EventTelemetry {
 
 /// Compact durable event ledger; repositories and lanes have independent lifetime bounds.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct Ledger {
     families: Vec<MetricFamily>,
     #[serde(alias = "identities")]

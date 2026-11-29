@@ -22,6 +22,7 @@ mod policy;
 mod process;
 mod provenance;
 mod queue;
+mod record;
 mod recovery;
 mod runtime;
 mod sample;

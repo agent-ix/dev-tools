@@ -8,14 +8,12 @@ pub(super) const MARKER: &str = "coexistence.json";
 pub(super) const METRICS: &str = "metrics-v2.json";
 const EXTENSIONS: &str = "state-v2.json";
 #[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Marker {
     pub schema_version: u32,
     pub store_id: String,
     pub baseline_event_sequence: u64,
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Extensions {
     #[serde(default)]
     memory_history: crate::memory_history::MemoryHistory,

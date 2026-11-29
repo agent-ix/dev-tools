@@ -391,8 +391,9 @@ fn install_live_rename(
     // Alias publication neither moves the store nor hands off its scheduler.
     // Only exclude short state writers while publishing the compatible view.
     let ready = transaction::Checked::new(home, shared)?.share(timeout)?;
-    let state: crate::model::State =
-        serde_json::from_slice(&std::fs::read(shared.join("state.json"))?)?;
+    let bytes = std::fs::read(shared.join("state.json"))?;
+    crate::store::check_state_header(&bytes, 3)?;
+    let state: crate::model::State = crate::record::from_slice(&bytes)?;
     let original_policy = state.config_path.canonicalize()?;
     Config::read(&original_policy)?;
     let installed = home.join(".local/bin/ix-build");
@@ -660,7 +661,8 @@ fn wait_idle(
         if let Some(state_lock) = store.try_lock_member("lock")? {
             let busy = match std::fs::read(shared.join("state.json")) {
                 Ok(bytes) => {
-                    let state: crate::model::State = serde_json::from_slice(&bytes)?;
+                    crate::store::check_state_header(&bytes, 3)?;
+                    let state: crate::model::State = crate::record::from_slice(&bytes)?;
                     let mut busy = false;
                     for request in &state.requests {
                         if request.phase.terminal() {

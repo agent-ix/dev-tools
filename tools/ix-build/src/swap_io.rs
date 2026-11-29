@@ -10,7 +10,6 @@ use std::path::Path;
 const HISTORY_FILE: &str = "swap-io.json";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Counters {
     pswpin: u64,
     pswpout: u64,
@@ -42,7 +41,6 @@ impl Counters {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct Window {
     boot_id: String,
     window_ms: u64,

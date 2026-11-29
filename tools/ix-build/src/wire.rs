@@ -639,7 +639,6 @@ impl MetricKind {
 }
 /// One sample of a family, shared by status, persistence and the exporter.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetricSample {
     /// Empty for scalar families, or _bucket, _sum, _count for histograms.
     pub suffix: String,
@@ -650,7 +649,6 @@ pub struct MetricSample {
 }
 /// A complete additional telemetry family in status JSON.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MetricFamily {
     /// Stable ix_build_* name.
     pub name: String,

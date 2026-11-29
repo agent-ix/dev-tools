@@ -21,7 +21,6 @@ fn default_request_class() -> String {
 
 /// A supervisor identity includes its unguessable request token, not only PID.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
     /// Native process ID; the owning group is verified separately for its role.
     pub pid: u32,
@@ -31,7 +30,6 @@ pub struct ProcessIdentity {
 
 /// Durable launch authorization, written before a worker process is created.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct WorkerClaim {
     pub protocol: u32,
     pub store_id: String,
@@ -44,7 +42,6 @@ pub(crate) struct WorkerClaim {
 
 /// A wakeup hint. The state snapshot and worker fence remain authoritative.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct RequestNotice {
     pub store_id: String,
     pub request_id: RequestId,
@@ -94,7 +91,6 @@ pub(crate) struct Completion<'reason> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct CommandOutcome {
     pub code: Option<i32>,
     pub signal: Option<i32>,
@@ -123,7 +119,6 @@ pub enum CacheWrapperStatus {
 
 /// Effective build limits and memory enforcement selected for a running lease.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct LeaseRecord {
     /// Aggregate slice, when systemd confinement was established.
     #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
@@ -177,7 +172,6 @@ pub struct LeaseRecord {
 
 /// Memory measurements name their accounting basis as well as bytes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemorySample {
     /// Per-process contributions for a watchdog sample.
     #[serde(default)]
@@ -190,7 +184,6 @@ pub struct MemorySample {
 
 /// One process's contribution to a measured command tree.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProcessMemory {
     /// PID in the lease's namespace.
     pub pid: u32,
@@ -248,7 +241,7 @@ pub(crate) struct Request {
     pub telemetry: crate::telemetry::EventTelemetry,
     #[serde(default)]
     pub supervision_detail: Option<String>,
-    #[serde(default, flatten)]
+    #[serde(default, flatten, deserialize_with = "crate::record::flattened")]
     pub trace: ix_build::wire::RequestTrace,
     #[serde(default)]
     pub command_started_clock_ms: Option<u64>,
@@ -327,7 +320,6 @@ pub(crate) struct Request {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct State {
     #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_history: crate::memory_history::MemoryHistory,
@@ -375,7 +367,7 @@ pub struct Event {
     #[serde(default)]
     pub correction: bool,
     /// Queue/diagnostic fields shared with status consumers.
-    #[serde(default, flatten)]
+    #[serde(default, flatten, deserialize_with = "crate::record::flattened")]
     pub trace: ix_build::wire::RequestTrace,
     /// transition, blocked, command_started, or refused.
     #[serde(default = "transition_kind")]
@@ -1041,7 +1033,6 @@ mod tests;
 
 /// Durable acknowledgement of a successfully published telemetry ledger.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct ExportCheckpoint {
     pub store_id: String,
     pub sequence: u64,

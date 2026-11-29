@@ -22,7 +22,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: u64 = 1_048_576;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub(crate) struct Intent {
     pub recorded: bool,
     pub captured: bool,
@@ -33,7 +33,6 @@ pub(crate) struct Intent {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Source {
     root: PathBuf,
     #[serde(default)]
@@ -87,7 +86,6 @@ pub enum PublicationReason {
 
 /// Observable optional-publication outcome, independent of the build exit code.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Publication {
     /// `skipped`, `published`, `failed`, or `pending`.
     pub status: PublicationStatus,
