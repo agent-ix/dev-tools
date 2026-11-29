@@ -175,7 +175,7 @@ fn observe(
     generation: u64,
     worker: &ProcessIdentity,
     watchdog: &ProcessIdentity,
-    read_processes: impl FnOnce() -> Processes,
+    read_processes: impl FnMut() -> Processes,
     probe_exit: impl FnOnce(u32) -> Result<bool>,
 ) -> Result<Decision> {
     observe_with_clock(
@@ -200,7 +200,7 @@ fn observe_at(
     watchdog: &ProcessIdentity,
     now: u64,
     clock: u64,
-    read_processes: impl FnOnce() -> Processes,
+    read_processes: impl FnMut() -> Processes,
     probe_exit: impl FnOnce(u32) -> Result<bool>,
 ) -> Result<Decision> {
     observe_with_clock(
@@ -223,7 +223,7 @@ fn observe_with_clock(
     worker: &ProcessIdentity,
     watchdog: &ProcessIdentity,
     read_clock: impl FnMut() -> Result<(u64, u64)>,
-    read_processes: impl FnOnce() -> Processes,
+    mut read_processes: impl FnMut() -> Processes,
     probe_exit: impl FnOnce(u32) -> Result<bool>,
 ) -> Result<Decision> {
     store.transaction_with_clock(read_clock, |state, config, now, clock| {
@@ -261,7 +261,10 @@ fn observe_with_clock(
                     .as_ref()
                     .and_then(|record| record.command.as_ref())
             {
-                let sample = processes.command_memory_sample_result(root);
+                let sample =
+                    sample_with_retry(processes.command_memory_sample_result(root), || {
+                        read_processes().command_memory_sample_result(root)
+                    });
                 // A reaped command may precede outcome publication. A live or
                 // unverifiable root still needs sampling after changing groups.
                 if sample.is_ok()
@@ -332,6 +335,25 @@ fn observe_with_clock(
             poll_ms: crate::config::POLL_INTERVAL_MS,
         })
     })
+}
+
+/// A fresh procfs census can transiently omit a live command or its memory
+/// files. Retry one wholly unavailable sample before charging a supervision
+/// failure; every readable retry still goes through the normal cap check.
+fn sample_with_retry<T>(initial: Result<T>, retry_sample: impl FnOnce() -> Result<T>) -> Result<T> {
+    match initial {
+        Ok(sample) => Ok(sample),
+        Err(first) => match retry_sample() {
+            Ok(sample) => Ok(sample),
+            Err(retry) => Err(Error::new(
+                retry.code,
+                format!(
+                    "initial sample unavailable: {}; fresh-census retry unavailable: {}",
+                    first.message, retry.message
+                ),
+            )),
+        },
+    }
 }
 
 fn observe_memory_result(

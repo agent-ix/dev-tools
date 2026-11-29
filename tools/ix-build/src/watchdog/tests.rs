@@ -339,6 +339,36 @@ fn memory_failures_require_consecutive_polls_and_fallback_still_enforces_cap() -
     Ok(())
 }
 
+/// Provenance: SWM-380. Trace: FR-005-AC-4
+#[test]
+fn transient_memory_sample_failure_retries_fresh_census_and_enforces_cap() -> Result<()> {
+    let mut request = crate::metrics::tests::request(1, "fixture".into(), Phase::Running);
+    request.memory_sample_failures = 7;
+    let mut attempts = 0;
+    let sample = sample_with_retry(
+        Err(Error::new(
+            ErrorCode::State,
+            "transient process census unavailable",
+        )),
+        || {
+            attempts += 1;
+            Ok(crate::model::MemorySample {
+                bytes: 2048,
+                metric: crate::model::MemoryMetric::RssAnon,
+                contributors: vec![],
+            })
+        },
+    )?;
+
+    observe_memory_result(&mut request, Ok(sample), 1024, 8)?;
+
+    assert_eq!(attempts, 1);
+    assert_eq!(request.memory_sample_failures, 0);
+    assert_eq!(request.measured_memory_bytes, Some(2048));
+    assert_eq!(request.stop, Some(StopReason::MemoryCap));
+    Ok(())
+}
+
 /// Provenance: SWM-554 (1), (3). Trace: FR-005-AC-4
 #[test]
 fn completed_command_missing_from_census_does_not_exhaust_one_poll_limit() -> Result<()> {
