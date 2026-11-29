@@ -49,6 +49,7 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
         ("memory_pressure_some_avg10_max", "30.0"),
         ("memory_available_floor_bytes", "1000000000"),
         ("memory_rss_window_requests", "8"),
+        ("memory_sample_failure_limit", "3"),
         ("memory_budget_bytes", "60000000000"),
         ("memory_reserve_per_job_bytes", "2000000000"),
         ("memory_limit_per_job_bytes", "6000000000"),

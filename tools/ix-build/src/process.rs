@@ -11,6 +11,8 @@ use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind, System};
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{ProcessIdentity, RequestId};
 
+mod memory;
+
 pub(crate) fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -341,26 +343,34 @@ impl Processes {
 
     /// Provenance: SWM-412. Trace: FR-005-AC-4
     pub(crate) fn memory_unavailable_detail(&self, root: Option<&ProcessIdentity>) -> String {
+        if cfg!(target_os = "linux") {
+            return memory::read(
+                std::path::Path::new("/proc"),
+                root.map_or(std::process::id(), |r| r.pid),
+            )
+            .err()
+            .map_or_else(
+                || "command-tree process census or birth identity unavailable".into(),
+                |error| error.to_string(),
+            );
+        }
         if !self.complete {
             return "process table unavailable: cannot enumerate command descendants (check sandbox visibility)".into();
         }
         let pid = root.map_or(std::process::id(), |r| r.pid);
-        if cfg!(target_os = "linux") {
-            format!(
-                "command-tree memory resource /proc/{pid}/smaps_rollup or a descendant smaps_rollup unavailable: unreadable or missing Pss_Anon (check sandbox/procfs access)"
-            )
-        } else {
-            format!(
-                "process RSS interface unavailable for command pid={pid} or its descendants (check sandbox visibility)"
-            )
-        }
+        format!(
+            "process RSS interface unavailable for command pid={pid} or its descendants (check sandbox visibility)"
+        )
     }
 
     pub(crate) fn can_sample_memory(&self) -> bool {
+        self.can_sample_memory_at(std::path::Path::new("/proc"))
+    }
+
+    fn can_sample_memory_at(&self, proc_root: &std::path::Path) -> bool {
         self.complete
             && (!cfg!(target_os = "linux")
-                || anonymous_memory_bytes(std::path::Path::new("/proc"), std::process::id())
-                    .is_some())
+                || memory::read(proc_root, std::process::id()).is_ok_and(|value| value.is_some()))
     }
 
     pub(crate) fn group_has_live_members(&self, group: u32, excluding: Option<u32>) -> bool {
@@ -414,16 +424,68 @@ impl Processes {
         &self,
         root: &ProcessIdentity,
     ) -> Option<crate::model::MemorySample> {
-        self.command_memory_sample_with(root, watchdog_memory_metric(), |pid, row| {
-            if cfg!(target_os = "linux") {
-                anonymous_memory_bytes(std::path::Path::new("/proc"), pid)
-            } else {
-                Some(row.memory_bytes)
-            }
-        })
+        self.command_memory_sample_result(root).ok()
     }
 
-    /// Diagnostic RSS only; Linux admission enforcement still uses Pss_Anon.
+    pub(crate) fn command_memory_sample_result(
+        &self,
+        root: &ProcessIdentity,
+    ) -> Result<crate::model::MemorySample> {
+        self.command_memory_sample_at(root, std::path::Path::new("/proc"))
+    }
+
+    fn command_memory_sample_at(
+        &self,
+        root: &ProcessIdentity,
+        proc_root: &std::path::Path,
+    ) -> Result<crate::model::MemorySample> {
+        use crate::model::MemoryMetric;
+        let mut measurements = BTreeMap::new();
+        let mut failures = Vec::new();
+        let mut sample = self
+            .command_memory_sample_with(root, watchdog_memory_metric(), |pid, row| {
+                let measured = if cfg!(target_os = "linux") {
+                    memory::read(proc_root, pid)
+                } else {
+                    Ok(Some((row.memory_bytes, MemoryMetric::Rss)))
+                };
+                match measured {
+                    Ok(Some((bytes, metric))) => {
+                        measurements.insert(pid, metric);
+                        Some(bytes)
+                    }
+                    Ok(None) => Some(0), // Exited since the census: no address space remains.
+                    Err(error) => {
+                        failures.push(error.to_string());
+                        Some(0) // Keep readable members enforcing their cap this poll.
+                    }
+                }
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::State,
+                    "command-tree process census, birth identity or memory sum unavailable",
+                )
+            })?;
+        if measurements.is_empty() && !failures.is_empty() {
+            return Err(Error::new(ErrorCode::State, failures.join("; ")));
+        }
+        sample.contributors.retain_mut(|row| {
+            row.metric = measurements.get(&row.pid).copied();
+            row.metric.is_some()
+        });
+        // Keep aggregate wire spellings readable by already-running older workers.
+        // Exact accounting for each process lives in its optional contributor metric.
+        if measurements
+            .values()
+            .any(|metric| *metric != MemoryMetric::PssAnon)
+        {
+            sample.metric = MemoryMetric::Rss;
+        }
+        Ok(sample)
+    }
+
+    /// Diagnostic total RSS, independent from anonymous memory enforcement.
     pub(crate) fn command_rss_bytes(&self, root: &ProcessIdentity) -> Option<u64> {
         self.command_memory_sample_with(root, crate::model::MemoryMetric::Rss, |_, row| {
             Some(row.memory_bytes)
@@ -461,7 +523,11 @@ impl Processes {
             if members.contains(pid) && !row.zombie {
                 let bytes = memory(*pid, row)?;
                 total = total.checked_add(bytes)?;
-                contributors.push(crate::model::ProcessMemory { pid: *pid, bytes });
+                contributors.push(crate::model::ProcessMemory {
+                    pid: *pid,
+                    bytes,
+                    metric: Some(metric),
+                });
             }
         }
         Some(crate::model::MemorySample {
@@ -534,28 +600,11 @@ impl Processes {
     }
 }
 
+#[cfg(test)]
 fn anonymous_memory_bytes(proc_root: &std::path::Path, pid: u32) -> Option<u64> {
-    anonymous_memory_bytes_with(proc_root, pid, |path| std::fs::read_to_string(path))
-}
-
-fn anonymous_memory_bytes_with(
-    proc_root: &std::path::Path,
-    pid: u32,
-    read_smaps: impl FnOnce(&std::path::Path) -> std::io::Result<String>,
-) -> Option<u64> {
-    let path = proc_root.join(pid.to_string()).join("smaps_rollup");
-    let contents = match read_smaps(&path) {
-        Ok(contents) => contents,
-        Err(error) => {
-            // smaps_rollup returns ESRCH when the task has no mm. During exit
-            // or exec its PID/group can still exist and stat can still say R.
-            if error.raw_os_error() == Some(nix::errno::Errno::ESRCH as i32) {
-                return Some(0);
-            }
-            return exited_process_memory(proc_root, pid);
-        }
-    };
-    parse_anonymous_memory(&contents).or_else(|| exited_process_memory(proc_root, pid))
+    memory::read(proc_root, pid)
+        .ok()
+        .map(|value| value.map_or(0, |(bytes, _)| bytes))
 }
 
 fn exited_process_memory(proc_root: &std::path::Path, pid: u32) -> Option<u64> {
@@ -580,18 +629,6 @@ fn exited_process_memory_with(
         return Some(0);
     }
     is_gone(pid).then_some(0)
-}
-
-fn parse_anonymous_memory(contents: &str) -> Option<u64> {
-    let mut fields = contents
-        .lines()
-        .filter_map(|line| line.strip_prefix("Pss_Anon:"));
-    let mut value = fields.next()?.split_whitespace();
-    let kib = value.next()?.parse::<u64>().ok()?;
-    if value.next()? != "kB" || value.next().is_some() || fields.next().is_some() {
-        return None;
-    }
-    kib.checked_mul(1024)
 }
 
 pub(crate) fn cgroup_memory_events_file(pid: u32) -> Option<PathBuf> {
@@ -1009,7 +1046,7 @@ mod tests {
         assert_eq!(
             anonymous_memory_bytes(root.path(), pid),
             None,
-            "an unreadable live child must remain an explicit supervision failure"
+            "an unreadable live child must remain unavailable"
         );
         Ok(())
     }
@@ -1024,18 +1061,18 @@ mod tests {
         // Native reproduction: the task remains R with vsize/RSS0 after
         // exiting its mm, before becoming Z or losing its PID/group.
         std::fs::write(path.join("stat"), format!("{pid} (true) R 78 77 77\n"))?;
-        let value = anonymous_memory_bytes_with(root.path(), pid, |_| {
+        let value = memory::read_with(root.path(), pid, |_| {
             Err(std::io::Error::from_raw_os_error(
                 nix::errno::Errno::ESRCH as i32,
             ))
         });
-        assert_eq!(value, Some(0));
-        let denied = anonymous_memory_bytes_with(root.path(), pid, |_| {
+        assert_eq!(value?, None);
+        let denied = memory::read_with(root.path(), pid, |_| {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         });
-        assert_eq!(
-            denied, None,
-            "an unreadable live address space must fail closed"
+        assert!(
+            denied.is_err(),
+            "an unreadable live address space must remain unavailable"
         );
         Ok(())
     }
@@ -1157,5 +1194,92 @@ mod tests {
             Some(0)
         );
         assert_eq!(parse_oom_kill_count("low 0\nmax 1\n"), None);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod memory_tree_tests {
+    use super::*;
+    use crate::model::MemoryMetric;
+
+    /// Provenance: SWM-554 (1), (2), (3). Trace: FR-005-AC-4
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn partial_tree_preserves_readable_bytes_and_per_process_metrics() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = std::process::id();
+        let child = u32::try_from(nix::unistd::getppid().as_raw())
+            .map_err(|e| Error::new(ErrorCode::State, e.to_string()))?;
+        let identity = ProcessIdentity {
+            pid: parent,
+            started_seconds: 1,
+        };
+        let mut processes = Processes::test_snapshot([
+            (identity.clone(), parent, vec![]),
+            (
+                ProcessIdentity {
+                    pid: child,
+                    started_seconds: 1,
+                },
+                parent,
+                vec![],
+            ),
+        ]);
+        processes
+            .rows
+            .get_mut(&child)
+            .ok_or_else(|| Error::new(ErrorCode::State, "missing child"))?
+            .parent = Some(parent);
+        for pid in [parent, child] {
+            let path = directory.path().join(pid.to_string());
+            std::fs::create_dir(&path)?;
+            std::fs::write(path.join("stat"), format!("{pid} (live) R 1 1 1\n"))?;
+        }
+        std::fs::write(
+            directory
+                .path()
+                .join(parent.to_string())
+                .join("smaps_rollup"),
+            "Pss_Anon: 100 kB\n",
+        )?;
+        let status = directory.path().join(child.to_string()).join("status");
+        std::fs::write(&status, "RssAnon: 200 kB\nVmRSS: 900 kB\n")?;
+        let sample = processes.command_memory_sample_at(&identity, directory.path())?;
+        assert_eq!(sample.bytes, 307_200);
+        assert_eq!(sample.metric, MemoryMetric::Rss);
+        let wire = serde_json::to_value(&sample)?;
+        assert_eq!(wire["metric"], "rss");
+        assert!(
+            wire["contributors"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["metric"] == "rss_anon"))
+        );
+        assert_eq!(sample.contributors.len(), 2);
+        assert_eq!(
+            sample
+                .contributors
+                .iter()
+                .find(|r| r.pid == child)
+                .and_then(|r| r.metric),
+            Some(MemoryMetric::RssAnon)
+        );
+        std::fs::remove_file(status)?;
+        let partial = processes.command_memory_sample_at(&identity, directory.path())?;
+        assert_eq!(partial.bytes, 102_400);
+        assert_eq!(partial.metric, MemoryMetric::PssAnon);
+        assert_eq!(partial.contributors.len(), 1);
+        std::fs::remove_file(
+            directory
+                .path()
+                .join(parent.to_string())
+                .join("smaps_rollup"),
+        )?;
+        let error = processes
+            .command_memory_sample_at(&identity, directory.path())
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "expected no measurement"))?;
+        assert!(error.message.contains(&format!("pid={child}")));
+        assert!(error.message.contains(&format!("pid={parent}")));
+        Ok(())
     }
 }

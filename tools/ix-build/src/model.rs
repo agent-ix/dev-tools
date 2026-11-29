@@ -150,6 +150,9 @@ pub struct LeaseRecord {
     /// Measured memory that triggered enforcement, including its metric.
     #[serde(default)]
     pub memory_sample: Option<MemorySample>,
+    /// Latest readable watchdog sample, retaining metric changes below the peak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_memory_sample: Option<MemorySample>,
     /// Effective Cargo jobs, when numeric and known.
     pub cargo_build_jobs: Option<u32>,
     /// True when an explicit Cargo jobs value was clamped to policy maximum.
@@ -185,6 +188,9 @@ pub struct MemorySample {
 /// One process's contribution to a measured command tree.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ProcessMemory {
+    /// Per-process accounting basis; absent in records written before fallback support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<MemoryMetric>,
     /// PID in the lease's namespace.
     pub pid: u32,
     /// Bytes attributed by the named sample metric.
@@ -192,12 +198,14 @@ pub struct ProcessMemory {
 }
 
 /// Metrics used by the memory enforcement backends.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryMetric {
     /// Linux proportional anonymous memory, excluding file/shmem mappings.
     PssAnon,
-    /// macOS resident set size.
+    /// Linux resident anonymous memory, conservatively counting shared pages in full.
+    RssAnon,
+    /// Resident memory, including Linux trees that use conservative RSS fallbacks.
     Rss,
     /// Kernel cgroup peak memory (includes charged file cache).
     CgroupMemoryPeak,
@@ -207,6 +215,7 @@ impl MemoryMetric {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::PssAnon => "pss_anon",
+            Self::RssAnon => "rss_anon",
             Self::Rss => "rss",
             Self::CgroupMemoryPeak => "cgroup_memory_peak",
         }
@@ -241,6 +250,9 @@ pub(crate) struct Request {
     pub telemetry: crate::telemetry::EventTelemetry,
     #[serde(default)]
     pub supervision_detail: Option<String>,
+    /// Consecutive polls with no readable live command-tree memory measurement.
+    #[serde(default)]
+    pub memory_sample_failures: u32,
     #[serde(default, flatten, deserialize_with = "crate::record::flattened")]
     pub trace: ix_build::wire::RequestTrace,
     #[serde(default)]
