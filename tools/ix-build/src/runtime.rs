@@ -4130,6 +4130,7 @@ impl CgroupOomEvidence {
             let evidence: crate::nested_scope::Evidence = serde_json::from_slice(&bytes)?;
             self.detected = true;
             self.scope_oom_killed = true;
+            self.oom_kill_count = self.oom_kill_count.max(evidence.oom_kill_count);
             self.oom_scope = Some(evidence.scope);
             self.oom_scope_limit_bytes = evidence.memory_max;
             self.peak_bytes = evidence.memory_peak;

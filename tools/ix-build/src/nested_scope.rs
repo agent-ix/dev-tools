@@ -20,6 +20,8 @@ pub(crate) struct Evidence {
     pub scope: String,
     pub memory_max: Option<u64>,
     pub memory_peak: Option<u64>,
+    #[serde(default)]
+    pub oom_kill_count: u64,
 }
 
 /// Install a request-local PATH entry; the host installation stays untouched.
@@ -158,25 +160,54 @@ pub(crate) fn run(arguments: &[OsString]) -> Result<i32> {
         "{marker} {}",
         options.description.as_deref().unwrap_or("nested scope")
     );
-    let mut child = command
+    // Keep a small parent inside the nested scope. Older systemd releases
+    // collect an OOM'ed scope as successful, losing both Result and MemoryMax.
+    // The parent reads the kernel counters before the cgroup disappears.
+    let saved = shim_directory(&store, &id).join(format!("{}.json", crate::store::random_id()?));
+    let helper = std::env::current_exe()?;
+    command
         .args(&args[..options.options_end])
         .arg(format!("--description={description}"))
         .arg("--")
+        .arg(helper)
+        .args(["scope-command", "--evidence"])
+        .arg(&saved);
+    if options.require_memory_cap {
+        command.arg("--require-memory-cap");
+    }
+    let mut child = command
+        .arg("--")
         .args(&args[options.command_start..])
         .spawn()?;
-    let status = child.wait()?;
-    // A reused explicit unit name cannot supply evidence for another attempt.
-    if let Some(output) = crate::runtime::scope_result_output(&scope, controller.as_deref()) {
-        let text = String::from_utf8_lossy(&output.stdout);
-        if let Some(evidence) = oom_evidence(&scope, &marker, &text) {
-            let directory = state.join(format!("{}.scope-evidence", id.0));
-            std::fs::create_dir_all(&directory)?;
-            crate::writable::publish_file(
-                &directory.join(format!("{}.json", crate::store::random_id()?)),
-                &serde_json::to_vec(&evidence)?,
-                false,
-            )?;
+    let mut status = child.wait()?;
+    let retained = match std::fs::read(&saved) {
+        Ok(bytes) => {
+            let evidence: crate::scope_command::OomEvidence = serde_json::from_slice(&bytes)?;
+            std::fs::remove_file(&saved)?;
+            status = evidence.command_status()?;
+            (evidence.oom_kill_count > 0).then_some(Evidence {
+                scope: scope.clone(),
+                memory_max: evidence.memory_max_bytes,
+                memory_peak: evidence.memory_peak_bytes,
+                oom_kill_count: evidence.oom_kill_count,
+            })
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    // A reused explicit unit name cannot supply evidence for another attempt.
+    let evidence = retained.or_else(|| {
+        let output = crate::runtime::scope_result_output(&scope, controller.as_deref())?;
+        oom_evidence(&scope, &marker, &String::from_utf8_lossy(&output.stdout))
+    });
+    if let Some(evidence) = evidence {
+        let directory = state.join(format!("{}.scope-evidence", id.0));
+        std::fs::create_dir_all(&directory)?;
+        crate::writable::publish_file(
+            &directory.join(format!("{}.json", crate::store::random_id()?)),
+            &serde_json::to_vec(&evidence)?,
+            false,
+        )?;
     }
     if let Some(signal) = status.signal() {
         signal_hook::low_level::emulate_default_handler(signal)?;
@@ -204,6 +235,7 @@ fn oom_evidence(scope: &str, marker: &str, text: &str) -> Option<Evidence> {
         scope: scope.to_owned(),
         memory_max: value("MemoryMax="),
         memory_peak: value("MemoryPeak="),
+        oom_kill_count: 0,
     })
 }
 
@@ -215,13 +247,16 @@ struct ScopeOptions {
     description: Option<String>,
     command_start: usize,
     options_end: usize,
+    require_memory_cap: bool,
 }
 
+/// Implements: FR-005-AC-4.
 fn scope_options(input: &[OsString]) -> Option<ScopeOptions> {
     let mut args = input.iter();
     let (mut user, mut scope, mut unit, mut description) = (false, false, None, None);
     let mut command_start = input.len();
     let mut options_end = input.len();
+    let mut require_memory_cap = false;
     while let Some(argument) = args.next() {
         let text = argument.to_str()?;
         if text == "--" {
@@ -277,6 +312,11 @@ fn scope_options(input: &[OsString]) -> Option<ScopeOptions> {
                 if key == "--description" {
                     description = Some(value.to_owned());
                 }
+                if matches!(key, "--property" | "-p")
+                    && let Some(maximum) = value.strip_prefix("MemoryMax=")
+                {
+                    require_memory_cap = !matches!(maximum, "" | "infinity" | "max");
+                }
             }
             "--no-ask-password" | "--slice-inherit" | "--send-sighup" | "--same-dir" | "-d"
             | "--quiet" | "-q" | "--wait" => {}
@@ -288,6 +328,7 @@ fn scope_options(input: &[OsString]) -> Option<ScopeOptions> {
         description,
         command_start,
         options_end,
+        require_memory_cap,
     })
 }
 
@@ -314,6 +355,7 @@ mod tests {
                 description: None,
                 command_start: 2,
                 options_end: 2,
+                require_memory_cap: false,
             })
         );
         assert_eq!(
@@ -332,6 +374,7 @@ mod tests {
                 description: None,
                 command_start: 6,
                 options_end: 5,
+                require_memory_cap: true,
             })
         );
         assert_eq!(
@@ -340,7 +383,8 @@ mod tests {
                 unit: None,
                 description: Some("--".into()),
                 command_start: 4,
-                options_end: 4
+                options_end: 4,
+                require_memory_cap: false,
             })
         );
         assert_eq!(
