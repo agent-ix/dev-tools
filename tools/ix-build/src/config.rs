@@ -262,6 +262,8 @@ pub struct Config {
     pub aging_ms: u64,
     /// Maximum wall duration of any running command.
     pub hold_ms: u64,
+    /// Maximum installer drain wait; callers may choose a shorter timeout.
+    pub install_drain_timeout_ms: u64,
     /// Grace after SIGTERM before SIGKILL.
     pub termination_grace_ms: u64,
     /// Optional host-agent JSON measurement; absent uses local live telemetry.
@@ -345,6 +347,7 @@ impl Default for Config {
             maximum_load: 8.0,
             aging_ms: 60_000,
             hold_ms: 5_400_000,
+            install_drain_timeout_ms: 1_200_000,
             termination_grace_ms: 10_000,
             sample_file: None,
             cargo_build_jobs: None,
@@ -574,6 +577,9 @@ impl Config {
         }
         if self.hold_ms == 0 {
             return Err(invalid("hold_ms", "must be positive"));
+        }
+        if self.install_drain_timeout_ms == 0 || self.install_drain_timeout_ms > 86_400_000 {
+            return Err(invalid("install_drain_timeout_ms", "must be 1..=86400000"));
         }
         if self.termination_grace_ms == 0
             || std::time::Instant::now()
@@ -1299,6 +1305,33 @@ mod tests {
         assert_eq!(
             crate::memory_pressure::MemoryPressure::status(Some(&sample.memory_pressure)),
             "skipped: kernel memory PSI interface absent from sample"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod drain_policy_tests {
+    use super::*;
+    /// Trace: FR-011-AC-7. Provenance: SWM-504.
+    #[test]
+    fn install_drain_defaults_to_twenty_minutes_and_rejects_unbounded_values() -> Result<()> {
+        let path = Path::new("policy.json");
+        assert_eq!(
+            Config::from_slice(path, b"{}")?.install_drain_timeout_ms,
+            1_200_000
+        );
+        for bytes in [
+            b"{\"install_drain_timeout_ms\":0}".as_slice(),
+            b"{\"install_drain_timeout_ms\":86400001}",
+            b"{\"install_drain_timeout_ms\":\"100\"}",
+        ] {
+            assert!(Config::from_slice(path, bytes).is_err());
+        }
+        assert_eq!(
+            Config::from_slice(path, b"{\"install_drain_timeout_ms\":86400000}")?
+                .install_drain_timeout_ms,
+            86_400_000
         );
         Ok(())
     }

@@ -254,3 +254,32 @@ host setup.
 [Scrape build telemetry](monitoring/README.md) installs a per-host textfile refresh,
 Prometheus alert rules, and a Grafana dashboard. [Metric semantics](monitoring/metrics.md)
 defines duration, memory, capacity, failure, identity, and host-policy series.
+
+### Bounded installation drain and policy reconciliation
+
+Outside rename compatibility, `install-tools --drain` holds new admissions
+while active leases finish. `install_drain_timeout_ms` caps the wait (default
+1,200,000 ms / 20 minutes; range 1..=86,400,000). An explicit
+`--drain-timeout-ms` can shorten the policy bound. The persisted hold and
+installer use one deadline. Deadline expiry, SIGINT and SIGTERM release the
+hold and exit nonzero with `drain aborted, retry in a quiet window`; running
+commands are never cancelled. `status` includes `queue_hold` with holder and
+deadline, `queue_hold_age_ms` and `queue_hold_waiting_for` request ids.
+
+A divergent runtime policy and durable policy cause refusal with paths,
+SHA256 hashes, modification times, newer file and differing keys. Preview
+`ix-build policy adopt-runtime` (or `--dry-run`). After choosing runtime
+values, use `ix-build policy adopt-runtime --apply`. Both originals are backed
+up beside their files. Runtime values are copied into the durable policy,
+with relative paths resolved. The runtime path then becomes a symlink.
+Use `--state <runtime-directory> --config <durable-policy>` for explicit roots.
+`status.policy_file` reports the effective path, link target, hash and mtime.
+
+Metrics installation merges existing unit/plist environments, including custom
+keys and configured `IX_BUILD_KACHE`, and reports preserved settings. If absent,
+`IX_BUILD_KACHE` defaults to the detected kache executable. No host policy edits
+are needed for an upgrade.
+
+If an installer dies during a binary swap, its transaction journal keeps
+admission fenced even after the drain deadline. Use `ix-build queue resume`
+to restore that interrupted transaction before admitting new work.

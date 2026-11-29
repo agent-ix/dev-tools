@@ -851,6 +851,14 @@ pub struct Report {
     pub memory_budget_bytes: Option<u64>,
     /// Durable admission hold; queued identity and ordering remain unchanged.
     pub queue_hold: Option<crate::queue::Hold>,
+    /// Current hold age in milliseconds, if admission is paused.
+    pub queue_hold_age_ms: Option<u64>,
+    /// Active request ids the installer is waiting to finish.
+    pub queue_hold_waiting_for: Vec<String>,
+    /// Effective policy path, symlink target, digest and modification time.
+    pub policy_file: crate::policy::runtime::FileReport,
+    /// Runtime policy alias details, before resolving the durable target.
+    pub runtime_policy_file: Option<crate::policy::runtime::FileReport>,
     /// Effective policy bound for explicitly sized memory requests.
     pub max_request_memory: Option<u64>,
     /// Effective queued request limit for each owner.
@@ -1244,6 +1252,23 @@ fn status_with_clock(
         memory_reserved_bytes: state.memory_used(&config),
         memory_budget_bytes: config.memory_budget_bytes,
         queue_hold: store.queue_hold()?,
+        queue_hold_age_ms: store.queue_hold()?.map(|h| now.saturating_sub(h.since_ms)),
+        queue_hold_waiting_for: if store.queue_hold()?.is_some() {
+            state
+                .requests
+                .iter()
+                .filter(|r| !r.phase.terminal() && r.phase != Phase::Queued)
+                .map(|r| r.id.0.clone())
+                .collect()
+        } else {
+            Vec::new()
+        },
+        policy_file: crate::policy::file_report(&store.config_path)?,
+        runtime_policy_file: if store.path.join("policy.json").try_exists()? {
+            Some(crate::policy::file_report(&store.path.join("policy.json"))?)
+        } else {
+            None
+        },
         max_request_memory: config.request_memory_cap(),
         max_queued_per_owner: config.owner_queue_cap(),
         queued_by_owner: state
@@ -3952,6 +3977,7 @@ fn phase_name(phase: Phase) -> &'static str {
 }
 
 pub(crate) fn open(state: &Path, config: &Path) -> Result<Store> {
+    crate::policy::refuse_divergence(&state.join("policy.json"), config)?;
     Store::open(state, config)
 }
 

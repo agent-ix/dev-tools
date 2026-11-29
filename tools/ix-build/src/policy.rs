@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[path = "policy/runtime.rs"]
+pub(crate) mod runtime;
+pub(crate) use runtime::{adopt_runtime, file_report, refuse_divergence};
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Source {

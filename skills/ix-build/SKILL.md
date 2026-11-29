@@ -77,12 +77,14 @@ seconds. Queued workers and callers read notices, with a snapshot check at
 least every two seconds. Status reads an atomic snapshot without taking the
 state write lock. `wait` reattaches to an accepted request without enqueueing.
 
-For a live Linux queue upgrade with an unchanged policy schema, stop only legacy
-queued `run` callers. Fence queued workers using `recover --handoff-queued` in
-their owning PID namespace. Reattach those request ids using `wait`.
-Request ids and queue age survive. Keep running commands and their callers
-alive. Other hosts require a drained legacy queue. Policy migrations retain
-the installer's drain requirement. See the [queue reference](../../tools/ix-build/reference.md#queue-coordination).
+The released busy-host rename uses the existing shared store and lock inodes.
+Run the normal installer while queued and running callers stay alive; it does
+not cancel work or require an idle queue. In compatibility mode, even
+`--drain` waits only for short publication locks and leaves the scheduler
+in charge. On lock contention, let the installer return and retry in a quiet
+window; never remove lock files or cancel callers to force installation.
+Outside compatibility mode, use the bounded `--drain` procedure below.
+See the [queue reference](../../tools/ix-build/reference.md#queue-coordination).
 
 Nested Cargo inherits `IX_BUILD_REAL_CARGO` from the admitted outer runner.
 Its success or failure passes directly to that command without state access,
@@ -204,14 +206,29 @@ An explicit `CARGO_TARGET_DIR` is preserved by `ix-build run` and the Cargo shim
 
 ## Install and verify a host
 
-Drain both queued and running leases before upgrading this version. Old
-binaries reject the new strict policy/lease fields. `install-tools` holds the
-queue lock and refuses an active queue. The Make target finishes its admitted
-Cargo build before running installation outside that lease. Installation
-backs up the old combined memory policy, removes `memory_per_job_bytes`, adds
-the 3 GB reservation and 8 GB hard-limit defaults, and preserves explicit new
-values and hand-set jobs, threads, disk reserve and hold duration. A distinct
-host policy wins over a competing fallback policy; the fallback is backed up.
+Installation preserves all existing metrics environment entries from the
+unit or plist, reports what it preserved, and defaults `IX_BUILD_KACHE` to
+a detected kache executable only when the setting is absent.
+
+For upgrades outside rename compatibility, invoke
+`ix-build install-tools --owner <recorded-owner> --drain` outside an admitted
+lease. New admissions pause while existing running leases finish; queued
+requests keep their ids and order. The policy key
+`install_drain_timeout_ms` bounds the wait (default 1,200,000 ms / 20 minutes,
+valid 1..=86,400,000). `--drain-timeout-ms` may shorten that bound. The hold
+and installer share one deadline. At the deadline, or on SIGINT/SIGTERM, the
+hold lifts and installation exits nonzero with
+`drain aborted, retry in a quiet window`. Running commands remain alive.
+`ix-build status` reports the holder, hold age/deadline and waited-on ids.
+
+If runtime and durable policy files differ, installation and normal runner
+startup refuse with both paths, SHA256 hashes, mtimes, newer file and differing
+keys. Inspect `ix-build policy adopt-runtime` (dry-run by default); after
+choosing runtime values, run `ix-build policy adopt-runtime --apply` to
+back up both files, copy runtime values into the durable policy and symlink
+the runtime path to it. Explicit `--state` and `--config` select isolated
+locations. Status includes policy path, symlink target and hash. No host
+policy values are chosen by the installer.
 
 From the dev-tools repository root, install the binary, measured policy, and
 Cargo shim with `make install-tools ROLLOUT_OWNER=<stable-rollout-owner>`. The command puts the
@@ -277,3 +294,9 @@ Capacity equals logical cores; the memory budget reserves 25% of total RAM.
 Existing policy files are preserved. Host owners keep overrides in their local policy.
 Windows is unsupported: the process supervisor uses Unix process and signal
 APIs.
+
+An interrupted binary swap retains its transaction fence after deadline expiry;
+`ix-build queue resume` restores the recorded installation before reopening
+admission. An expired pre-swap drain cannot freeze the queue after its installer
+has exited. `status.runtime_policy_file` retains the runtime symlink target
+alongside the canonical `policy_file` report.

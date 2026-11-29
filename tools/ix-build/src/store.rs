@@ -92,7 +92,16 @@ impl Store {
             .unwrap_or_default()
         {
             crate::queue::Mode::Open => Ok(None),
-            crate::queue::Mode::Held { hold } => Ok(Some(hold)),
+            crate::queue::Mode::Held { hold } => {
+                if hold.reason == "install_drain"
+                    && crate::runtime::now_ms()? >= hold.deadline_ms
+                    && !self.path.join("install-transaction.json").try_exists()?
+                {
+                    Ok(None)
+                } else {
+                    Ok(Some(hold))
+                }
+            }
         }
     }
     /// Installed successor used by callers that survived an executable swap.

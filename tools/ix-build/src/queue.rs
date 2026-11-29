@@ -22,6 +22,9 @@ pub enum Mode {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hold {
+    /// Installer process or operator identity creating the hold.
+    #[serde(default)]
+    pub holder: String,
     /// Unique hold identity, used to avoid releasing another operator's hold.
     pub id: String,
     /// UTC creation time, retained across process and host restarts.
@@ -45,6 +48,27 @@ pub(crate) fn pause(store: &Store, alert_after_ms: u64) -> Result<Hold> {
 }
 
 pub(crate) fn pause_locked(store: &Store, kind: &str, alert_after_ms: u64) -> Result<Hold> {
+    let since_ms = crate::runtime::now_ms()?;
+    write_hold(
+        store,
+        kind,
+        since_ms,
+        since_ms.saturating_add(alert_after_ms),
+    )
+}
+
+pub(crate) fn pause_until_locked(store: &Store, kind: &str, deadline_ms: u64) -> Result<Hold> {
+    let since_ms = crate::runtime::now_ms()?;
+    if since_ms >= deadline_ms {
+        return Err(Error::new(
+            ErrorCode::Configuration,
+            "drain aborted, retry in a quiet window",
+        ));
+    }
+    write_hold(store, kind, since_ms, deadline_ms)
+}
+
+fn write_hold(store: &Store, kind: &str, since_ms: u64, deadline_ms: u64) -> Result<Hold> {
     if store.queue_hold()?.is_some() {
         return Err(Error::new(
             ErrorCode::Transition,
@@ -52,11 +76,12 @@ pub(crate) fn pause_locked(store: &Store, kind: &str, alert_after_ms: u64) -> Re
         ));
     }
     let hold = Hold {
+        holder: format!("uid={} pid={}", nix::unistd::geteuid(), std::process::id()),
         id: crate::store::random_id()?,
-        since_ms: crate::runtime::now_ms()?,
-        alert_after_ms,
+        since_ms,
+        alert_after_ms: deadline_ms.saturating_sub(since_ms),
         reason: kind.to_owned(),
-        deadline_ms: crate::runtime::now_ms()?.saturating_add(alert_after_ms),
+        deadline_ms,
     };
     store.write_atomic(
         "queue-hold.json",
@@ -77,7 +102,10 @@ pub(crate) fn resume(store: &Store) -> Result<()> {
 }
 
 pub(crate) fn resume_locked(store: &Store, expected: Option<&str>) -> Result<()> {
-    if let Some(hold) = store.queue_hold()? {
+    if let Mode::Held { hold } = store
+        .read_member::<Mode>("queue-hold.json", 4096)?
+        .unwrap_or_default()
+    {
         if expected.is_some_and(|id| id != hold.id) {
             return Err(Error::new(
                 ErrorCode::Transition,
@@ -200,6 +228,7 @@ mod tests {
             "fixture",
             Some(&Hold {
                 id: "private".into(),
+                holder: "fixture".into(),
                 since_ms: 1000,
                 alert_after_ms: 2000,
                 deadline_ms: 3000,
@@ -211,5 +240,46 @@ mod tests {
         assert!(text.contains("ix_build_queue_hold_age_seconds{host=\"fixture\"} 3.5\n"));
         assert!(text.contains("ix_build_queue_hold_alert_after_seconds{host=\"fixture\"} 2\n"));
         assert!(!text.contains("private"));
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+    /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-504.
+    #[test]
+    fn expired_drain_lifts_but_interrupted_swap_stays_fenced_until_recovery() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store {
+            path: root.path().to_owned(),
+            config_path: root.path().join("policy.json"),
+        };
+        let hold = Hold {
+            holder: "fixture".into(),
+            id: "expired".into(),
+            since_ms: 1,
+            deadline_ms: 2,
+            alert_after_ms: 1,
+            reason: "install_drain".into(),
+        };
+        store.write_atomic(
+            "queue-hold.json",
+            &serde_json::to_vec(&Mode::Held { hold })?,
+        )?;
+        assert!(store.queue_hold()?.is_none());
+        assert!(store.try_admission_lock()?.is_some());
+        std::fs::write(
+            store.path.join("install-transaction.json"),
+            b"{\"stage\":\"swapped\",\"entries\":[]}",
+        )?;
+        assert!(store.queue_hold()?.is_some());
+        assert!(store.try_admission_lock()?.is_none());
+        std::fs::remove_file(store.path.join("install-transaction.json"))?;
+        resume_locked(&store, Some("expired"))?;
+        assert_eq!(
+            std::fs::read_to_string(store.path.join("queue-hold.json"))?,
+            "{\"state\":\"open\"}"
+        );
+        Ok(())
     }
 }

@@ -18,6 +18,7 @@ const MANIFEST_VERSION: u32 = 1;
 const NPM_REGISTRY: &str = "https://registry.npmjs.org/";
 const NPM_SCOPE_REGISTRY: &str = "--@agent-ix:registry=https://registry.npmjs.org/";
 
+mod environment;
 #[path = "install/transaction.rs"]
 mod transaction;
 
@@ -70,6 +71,7 @@ pub(crate) fn install_tools(
         ));
     }
     let textfile_directory = std::cell::RefCell::new(None);
+    let metrics_environment = std::cell::RefCell::new(String::new());
     install_tools_owned(
         home,
         current_exe,
@@ -81,6 +83,12 @@ pub(crate) fn install_tools(
         drain_timeout,
         Config::measured_default,
         || {
+            let kache = resolve_tool_executable("kache", search_path, Some(home));
+            metrics_environment.replace(environment::capture(
+                home,
+                cfg!(target_os = "macos"),
+                kache.as_deref(),
+            )?);
             install_npm_packages(&read_manifest(TOOL_MANIFEST)?)?;
             textfile_directory.replace(Some(detect_textfile_directory()?));
             Ok(())
@@ -97,6 +105,17 @@ pub(crate) fn install_tools(
                     Error::new(ErrorCode::State, "monitoring preflight result missing")
                 })?,
             )?;
+            let metrics_path = if cfg!(target_os = "macos") {
+                home.join("Library/LaunchAgents/com.agent-ix.ix-build-metrics.plist")
+            } else {
+                home.join(".config/systemd/user/ix-build-metrics.service")
+            };
+            let body = environment::merge(
+                std::fs::read_to_string(&metrics_path)?,
+                &metrics_environment.borrow(),
+                cfg!(target_os = "macos"),
+            );
+            write_if_changed(&metrics_path, body.as_bytes(), 0o644)?;
             migrate_metric_file(textfile_directory.borrow().as_deref().ok_or_else(|| {
                 Error::new(ErrorCode::State, "monitoring preflight result missing")
             })?)?;
@@ -189,6 +208,16 @@ fn install_tools_owned(
     std::fs::create_dir_all(installed_bin_dir)?;
     let config_dir = crate::writable::validated_host_root(Some(home))?;
     let shared = crate::writable::private_directory(shared)?;
+    crate::policy::refuse_divergence(&shared.join("policy.json"), &config_dir.join("policy.json"))?;
+    let policy_limit = [shared.join("policy.json"), config_dir.join("policy.json")]
+        .iter()
+        .find(|path| path.exists())
+        .map(|path| Config::read(path))
+        .transpose()?
+        .unwrap_or_default()
+        .install_drain_timeout_ms;
+    let drain_timeout =
+        drain_timeout.map(|timeout| timeout.min(Duration::from_millis(policy_limit)));
     let first_rename = first_rename_required(home, &shared)?;
     let existing = crate::store::Store {
         path: shared.clone(),
@@ -219,16 +248,9 @@ fn install_tools_owned(
             Ok(None)
         }
     };
-    let (idle, measured_policy) = {
-        let (held, measured) = if drain_timeout.is_some() {
-            let held = checked.hold(drain_timeout)?;
-            (held, preflight()?)
-        } else {
-            let measured = preflight()?;
-            (checked.hold(drain_timeout)?, measured)
-        };
-        (held.wait_idle()?, measured)
-    };
+    // Package installation and discovery cannot freeze admission while draining.
+    let measured_policy = preflight()?;
+    let idle = checked.hold(drain_timeout)?.wait_idle()?;
     let swapped = idle.swap(current_exe, &installed_path)?;
     // Temporary compatibility command; removed once all lanes confirm migration.
     install_symlink(&installed_path, &home.join(".local/bin/locked-build"))?;
@@ -465,10 +487,62 @@ struct InstallHold {
     state: Option<std::fs::File>,
     election: Option<std::fs::File>,
     durable: Option<(PathBuf, String)>,
-    started: Instant,
+    deadline: Option<u64>,
+    signals: Option<DrainSignals>,
+}
+
+struct DrainSignals {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    registrations: Vec<signal_hook::SigId>,
+}
+
+impl DrainSignals {
+    fn new() -> Result<Self> {
+        let mut signals = Self {
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            registrations: Vec::new(),
+        };
+        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+            signals.registrations.push(signal_hook::flag::register(
+                signal,
+                signals.cancelled.clone(),
+            )?);
+        }
+        Ok(signals)
+    }
+}
+
+impl Drop for DrainSignals {
+    fn drop(&mut self) {
+        for id in self.registrations.drain(..) {
+            signal_hook::low_level::unregister(id);
+        }
+    }
+}
+
+fn drain_aborted() -> Error {
+    Error::new(
+        ErrorCode::Configuration,
+        "drain aborted, retry in a quiet window (drain timed out or interrupted)",
+    )
 }
 
 impl InstallHold {
+    fn check(&self) -> Result<()> {
+        let expired = match self.deadline {
+            Some(deadline) => crate::runtime::now_ms()? >= deadline,
+            None => false,
+        };
+        if expired
+            || self
+                .signals
+                .as_ref()
+                .is_some_and(|signals| signals.cancelled.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(drain_aborted());
+        }
+        Ok(())
+    }
     fn open(&mut self) -> Result<()> {
         if let Some((path, id)) = self.durable.as_ref() {
             crate::queue::resume_locked(
@@ -508,17 +582,26 @@ fn begin_hold(shared: &Path, drain_timeout: Option<Duration>) -> Result<InstallH
         config_path: shared.join("policy.json"),
     };
     let started = Instant::now();
+    let policy_limit = if store.config_path.exists() {
+        Config::read(&store.config_path)?.install_drain_timeout_ms
+    } else {
+        Config::default().install_drain_timeout_ms
+    };
+    let timeout = drain_timeout
+        .unwrap_or(Duration::from_secs(5))
+        .min(Duration::from_millis(policy_limit));
+    let deadline = crate::runtime::now_ms()?
+        .saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
+    let signals = DrainSignals::new()?;
     let hold = {
-        let timeout = drain_timeout.unwrap_or(Duration::from_secs(5));
         loop {
+            if signals.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+                || started.elapsed() >= timeout
+            {
+                return Err(drain_aborted());
+            }
             if let Some(hold) = store.try_lock_member("admission.lock")? {
                 break Some(hold);
-            }
-            if started.elapsed() >= timeout {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "installation drain timed out acquiring admission hold; nothing cancelled",
-                ));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -526,7 +609,7 @@ fn begin_hold(shared: &Path, drain_timeout: Option<Duration>) -> Result<InstallH
     // Construct cleanup ownership immediately after persistence. Any later
     // returned error resumes the exact hold created by this installation.
     let durable = {
-        let durable = crate::queue::pause_locked(&store, "install_drain", 900_000)?;
+        let durable = crate::queue::pause_until_locked(&store, "install_drain", deadline)?;
         Some((shared.to_path_buf(), durable.id))
     };
     let guard = InstallHold {
@@ -534,7 +617,8 @@ fn begin_hold(shared: &Path, drain_timeout: Option<Duration>) -> Result<InstallH
         state: None,
         election: None,
         durable,
-        started,
+        deadline: Some(deadline),
+        signals: Some(signals),
     };
     Ok(guard)
 }
@@ -553,10 +637,9 @@ fn wait_idle(
         path: shared.to_path_buf(),
         config_path: shared.join("policy.json"),
     };
-    let started = guard.started;
     guard.election = {
-        let timeout = drain_timeout.unwrap_or(Duration::from_secs(5));
         loop {
+            guard.check()?;
             if let Some(election) = store.try_lock_member("scheduler.lock")? {
                 break Some(election);
             }
@@ -569,16 +652,11 @@ fn wait_idle(
                     "active scheduler does not support install drain; bootstrap with an empty-queue installation",
                 ));
             }
-            if started.elapsed() >= timeout {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "installation drain timed out waiting for scheduler handoff; admission hold released",
-                ));
-            }
             std::thread::sleep(Duration::from_millis(20));
         }
     };
     loop {
+        guard.check()?;
         if let Some(state_lock) = store.try_lock_member("lock")? {
             let busy = match std::fs::read(shared.join("state.json")) {
                 Ok(bytes) => {
@@ -630,12 +708,6 @@ fn wait_idle(
             }
             // Running supervisors need the state lock to checkpoint completion.
             drop(state_lock);
-        }
-        if drain_timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
-            return Err(Error::new(
-                ErrorCode::Configuration,
-                "installation drain timed out; nothing cancelled; admission hold released",
-            ));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1573,9 +1645,19 @@ mod tests {
         let competing = br#"{"host":"test-host","capacity_units":1,"maximum_units":1,"cargo_build_jobs":8,"rust_test_threads":8}"#;
         std::fs::write(shared.join("policy.json"), competing)?;
         // A new binary may already have opened status before installation,
-        // rewriting the old config_path. The tuned host policy must still win.
+        // rewriting the old config_path. Divergence must require an explicit choice.
         crate::store::Store::open(&shared, &shared.join("policy.json"))?
             .transaction(|_, _| Ok(()))?;
+        let refused = install_tools_with_measurement(&home, &current_exe, None, &shared, || {
+            Ok(Config::default())
+        });
+        assert!(refused.is_err_and(|error| error.message.contains("policy divergence")));
+        assert_eq!(std::fs::read(shared.join("policy.json"))?, competing);
+        // The fixture operator chooses the durable values and explicitly relinks.
+        let durable = home.join(".ix/ix-build/policy.json");
+        std::fs::write(&durable, std::fs::read(&legacy)?)?;
+        std::fs::remove_file(shared.join("policy.json"))?;
+        symlink(&durable, shared.join("policy.json"))?;
         install_tools_with_measurement(&home, &current_exe, None, &shared, || {
             let mut config: Config =
                 serde_json::from_str(include_str!("../policy.example.json"))
@@ -1598,10 +1680,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_link(&shim)?, binary.canonicalize()?);
         let policy = Config::read(&policy_path)?;
-        assert_eq!(
-            std::fs::read(shared.join("policy.before-host-migration.json"))?,
-            competing
-        );
+        assert!(!shared.join("policy.before-host-migration.json").exists());
         assert!(!legacy.exists());
         assert_eq!(policy.cargo_build_jobs, Some(4));
         assert_eq!(policy.rust_test_threads, Some(4));
