@@ -2266,3 +2266,101 @@ fn subprocess_fixture() -> TestResult {
     }
     Ok(())
 }
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
+#[test]
+fn jobsfit_usual_lane_command_reaches_real_cargo_and_test_child() -> TestResult {
+    let real_cargo = match std::env::var_os("IX_BUILD_SMOKE_REAL_CARGO") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let output = Command::new("rustup").args(["which", "cargo"]).output()?;
+            assert!(output.status.success(), "rustup which cargo failed");
+            PathBuf::from(String::from_utf8(output.stdout)?.trim())
+        }
+    };
+    for (ceiling, per_job, granted) in [
+        (26_000_000_000_u64, 10_000_000_000_u64, 2),
+        (25_769_000_000, 8_000_000_000, 3),
+    ] {
+        for prefix in [
+            vec![],
+            vec!["env", "TMPDIR=/var/tmp"],
+            vec![
+                "env",
+                "-u",
+                "CARGO_BUILD_JOBS",
+                "--unset=RUST_TEST_THREADS",
+                "CARGO_BUILD_JOBS=4",
+                "RUST_TEST_THREADS=4",
+                "TMPDIR=/var/tmp",
+            ],
+        ] {
+            let harness = Harness::new(4, 120_000)?;
+            let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
+            policy["memory_admission"] = json!("lease_accounted");
+            policy["memory_budget_bytes"] = json!(52_000_000_000_u64);
+            policy["max_request_memory"] = json!(ceiling);
+            policy["memory_limit_per_job_bytes"] = json!(per_job);
+            policy["memory_reserve_per_job_bytes"] = json!(750_000_000);
+            policy["cargo_build_jobs"] = json!(4);
+            policy["rust_test_threads"] = json!(4);
+            policy["real_cargo"] = json!(real_cargo);
+            fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
+            let project = harness.root.path().join("project");
+            fs::create_dir_all(project.join("src"))?;
+            fs::write(
+                project.join("Cargo.toml"),
+                "[package]\nname=\"jobsfit-smoke\"\nversion=\"0.0.0\"\nedition=\"2024\"\n[workspace]\n",
+            )?;
+            fs::write(
+                project.join("build.rs"),
+                r#"fn main() { assert_eq!(std::env::var("NUM_JOBS").unwrap(), std::env::var("EXPECTED_JOBS").unwrap()); }"#,
+            )?;
+            fs::write(
+                project.join("src/lib.rs"),
+                r#"#[test] fn child_jobs() { assert_eq!(std::env::var("CARGO_BUILD_JOBS").unwrap(), std::env::var("EXPECTED_JOBS").unwrap()); assert_eq!(std::env::var("RUST_TEST_THREADS").unwrap(), std::env::var("EXPECTED_JOBS").unwrap()); }"#,
+            )?;
+            // The real command shape used by lanes, including CLI overrides of env.
+            let mut command = harness.cli();
+            command
+                .args(["run", "--class", "point", "--ticket", "SWM-564", "--"])
+                .args(prefix);
+            let output = command
+                .args([
+                    "cargo",
+                    "test",
+                    "--offline",
+                    "-j",
+                    "4",
+                    "--",
+                    "--test-threads=4",
+                ])
+                .current_dir(&project)
+                .env_remove("IX_BUILD_LEASE")
+                .env_remove("LOCKED_BUILD_LEASE")
+                .env("CARGO_BUILD_JOBS", "4")
+                .env("RUST_TEST_THREADS", "4")
+                .env("EXPECTED_JOBS", granted.to_string())
+                .env("CARGO_TARGET_DIR", harness.root.path().join("target"))
+                .env("CARGO_INCREMENTAL", "0")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stderr).contains(&format!(
+                "jobs requested=4 granted={granted} limit=policy.max_request_memory={ceiling}"
+            )));
+            let status = harness.report()?;
+            assert_eq!(status["requests"][0]["requested_jobs"], 4);
+            assert_eq!(status["requests"][0]["granted_jobs"], granted);
+            assert_eq!(
+                status["requests"][0]["granted_memory_bytes"],
+                u64::try_from(granted)? * per_job
+            );
+        }
+    }
+    Ok(())
+}

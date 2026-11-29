@@ -817,3 +817,20 @@ OOMScoreAdjust=-500
 limits. `OOMScoreAdjust` changes the kernel's victim preference. Host owners
 choose values for each service and apply the drop-in through their host
 configuration. ix-build installs neither this snippet nor service changes.
+
+Automatic Cargo jobs from `-j`/`--jobs`, `CARGO_BUILD_JOBS`, or policy defaults
+are reduced to fit the effective per-request and class hard-cap ceilings.
+The fitted count is frozen at grant and applied to Cargo arguments and its
+worker environment, including nextest and test-thread limits. The caller sees
+`jobs requested=N granted=M` with the effective ceiling when jobs are reduced.
+Only a ceiling smaller than one automatic job causes a hard-cap refusal.
+An explicit `--memory` remains a total reservation and cap independent of
+per-job estimates; its existing validation and worker policy still apply.
+
+
+The same fitting applies to `env TMPDIR=/tmp cargo test -j 4 --
+--test-threads=4`. The `env` prefix supports assignments, `-u`/`--unset`,
+`-i`/`--ignore-environment`, and `--`. Frozen worker settings are applied after
+caller assignments and unsets. For Cargo commands, unsupported prefix options
+such as `env -S` are rejected explicitly. Arguments after a non-Cargo child are left to that
+child's own parser.

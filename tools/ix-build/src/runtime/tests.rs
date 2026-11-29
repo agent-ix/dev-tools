@@ -4447,8 +4447,10 @@ fn telemetry_metrics_finishes_while_scheduler_holds_store_write_lock() -> Result
         scope.spawn(move || {
             let _ = tx.send(metrics(store));
         });
+        // The exporter has a five-second sampling deadline. Keep the store
+        // lock held throughout; this checks lock independence, not host speed.
         let text = rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|e| Error::new(ErrorCode::State, e.to_string()))??;
         assert!(text.contains("ix_build_export_timestamp_seconds"));
         Ok(())
@@ -5073,7 +5075,7 @@ fn newly_impossible_head_is_terminally_refused_when_pressure_falls() -> Result<(
             "SWM-437",
             1,
             1,
-            Some("block"),
+            Some("point"),
             &["cargo".into(), "build".into(), "-j1".into()],
         )?;
         store.transaction(|state, config| {
@@ -5089,6 +5091,13 @@ fn newly_impossible_head_is_terminally_refused_when_pressure_falls() -> Result<(
                 200,
             )
         })?;
+        if class_cap.is_some() {
+            // Lower policy below ONE job; larger counts now fit by reduction.
+            policy
+                .memory_cap_by_class
+                .insert("block".into(), 7_000_000_000);
+            std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
+        }
         schedule_queue(&store)?;
         let report = status(&store)?;
         let head = report
@@ -5321,6 +5330,11 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
             clock_ms()?,
         )
     })?;
+    // A class ceiling that fits even one job is reduced rather than refused.
+    policy
+        .memory_cap_by_class
+        .insert("point".into(), 7_000_000_000);
+    std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
     schedule_queue(&store)?;
     let (state, config) = store.snapshot()?;
     assert_eq!(state.find(&head)?.phase, Phase::Queued);
@@ -5357,35 +5371,35 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
     policy.memory_reserve_per_job_bytes = u64::MAX;
     policy.memory_limit_per_job_bytes = u64::MAX;
     std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
-    for (stored_reservation, stored_cap, expected) in [
-        (
-            Some(10_000_000_000),
-            Some(20_000_000_000),
-            Some(10_000_000_000),
-        ),
-        (None, Some(20_000_000_000), Some(20_000_000_000)),
-        (None, None, None),
+    for (stored_reservation, stored_cap) in [
+        (Some(10_000_000_000), Some(20_000_000_000)),
+        (None, Some(20_000_000_000)),
+        (None, None),
     ] {
         store.transaction(|state, config| {
             let request = state.find_mut(&id)?;
             request.memory_reservation_bytes = stored_reservation;
             request.memory_cap_bytes = stored_cap;
-            assert!(admission_reservation(state, state.find(&id)?, config, 1).is_err());
+            assert_eq!(
+                admission_reservation(state, state.find(&id)?, config, 1)?,
+                u64::MAX
+            );
             Ok(())
         })?;
         let report = status(&store)?;
         assert_eq!(report.requests.len(), 1);
-        assert_eq!(report.requests[0].memory_needed_bytes, expected);
+        assert_eq!(report.requests[0].memory_needed_bytes, Some(u64::MAX));
         let text = metrics(&store)?;
         assert!(text.contains("ix_build_head_queued_seconds{"));
         assert!(text.contains("ix_build_memory_budget_total_bytes{"));
-        if let Some(bytes) = expected {
-            assert!(text.contains(&format!(
-                "ix_build_head_memory_reservation_bytes{{host=\"your-build-host\"}} {bytes}\n"
-            )));
-        } else {
-            assert!(!text.contains("ix_build_head_memory_reservation_bytes{"));
-        }
+        let measured = metric_value(
+            &text,
+            "ix_build_head_memory_reservation_bytes{host=\"your-build-host\"} ",
+        )
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing fitted reservation"))?
+        .parse::<f64>()
+        .map_err(|e| Error::new(ErrorCode::State, e.to_string()))?;
+        assert_eq!(measured, u64::MAX as f64);
     }
     policy.memory_reserve_per_job_bytes = 4_000_000_000;
     policy.memory_limit_per_job_bytes = 8_000_000_000;
@@ -5396,11 +5410,13 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
     assert!(estimate_memory_lease(&policy, "periodic", 4).is_err());
     assert_eq!(
         status(&store)?.requests[0].memory_needed_bytes,
-        Some(16_000_000_000)
+        Some(4_000_000_000)
     );
-    assert!(metrics(&store)?.contains(
-        "ix_build_head_memory_reservation_bytes{host=\"your-build-host\"} 16000000000\n"
-    ));
+    assert!(
+        metrics(&store)?.contains(
+            "ix_build_head_memory_reservation_bytes{host=\"your-build-host\"} 4000000000\n"
+        )
+    );
     Ok(())
 }
 
@@ -5751,5 +5767,209 @@ fn aggregate_status_does_not_claim_enforcement_for_unrecorded_running_leases() -
         Ok(())
     })?;
     assert!(status(&store)?.memory_slice_status.contains("not enforced"));
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
+#[test]
+fn memory_ceiling_fits_jobs_from_cli_environment_and_defaults_and_launches_them() -> Result<()> {
+    for (ceiling, per_job, granted) in [
+        (26_000_000_000, 10_000_000_000, 2),
+        (25_769_000_000, 8_000_000_000, 3),
+        (22_932_968_448, 8_000_000_000, 2),
+    ] {
+        let config = Config {
+            max_request_memory: Some(ceiling),
+            memory_limit_per_job_bytes: per_job,
+            cargo_build_jobs: Some(4),
+            rust_test_threads: Some(4),
+            ..Config::default()
+        };
+        for (args, env) in [
+            (
+                vec!["cargo", "test", "-j", "4", "--", "--test-threads=4"],
+                None,
+            ),
+            (
+                vec!["cargo", "test", "-j4", "--", "--test-threads", "4"],
+                None,
+            ),
+            (vec!["cargo", "build", "--jobs=4"], None),
+            (vec!["cargo", "build", "-j=4"], None),
+            (vec!["cargo", "build", "--jobs", "4"], None),
+            (
+                vec!["cargo", "nextest", "run", "-j4", "--test-threads=4"],
+                None,
+            ),
+            (
+                vec!["cargo", "nextest", "run", "--test-threads", "4"],
+                Some("4"),
+            ),
+            (
+                vec![
+                    "env",
+                    "TMPDIR=/var/tmp",
+                    "cargo",
+                    "test",
+                    "-j4",
+                    "--",
+                    "--test-threads=4",
+                ],
+                None,
+            ),
+            (
+                vec![
+                    "env",
+                    "-u",
+                    "CARGO_BUILD_JOBS",
+                    "CARGO_BUILD_JOBS=4",
+                    "RUST_TEST_THREADS=4",
+                    "cargo",
+                    "nextest",
+                    "run",
+                    "--test-threads=4",
+                ],
+                Some("8"),
+            ),
+            (vec!["cargo", "build"], Some("4")),
+            (vec!["cargo", "build"], None),
+            (vec!["cargo", "build", "-j4", "--jobs=4"], None),
+        ] {
+            let command: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let (jobs, threads, parallelism) =
+                resolve_memory_parallelism(&config, "block", false, &command, env, Some("4"), 1, 1);
+            assert_eq!(jobs, Some(granted));
+            assert_eq!(threads, Some(granted));
+            assert_eq!(
+                estimate_memory_lease(&config, "block", parallelism)?,
+                u64::from(granted) * per_job
+            );
+            let root = tempfile::tempdir()?;
+            let store = store(root.path())?;
+            let id = queued(&store)?;
+            let mut request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
+            request.command = command.clone();
+            request.memory_parallelism = Some(parallelism);
+            request.memory_cargo_jobs = jobs;
+            request.memory_rust_test_threads = threads;
+            request.caller_cargo_build_jobs = env.map(str::to_owned);
+            request.caller_rust_test_threads = Some("4".into());
+            let mut arguments = command[1..].to_vec();
+            let prepared = prepare_request_environment(&config, &request, &mut arguments, 1);
+            assert_eq!(prepared.cargo_build_jobs_env, Some(granted.to_string()));
+            assert_eq!(prepared.rust_test_threads_env, Some(granted.to_string()));
+            let mut launched = vec![command[0].clone()];
+            launched.extend(arguments);
+            let invocation = cargo_invocation(
+                &launched,
+                prepared.cargo_build_jobs_env.as_deref(),
+                prepared.rust_test_threads_env.as_deref(),
+            )
+            .ok_or_else(|| Error::new(ErrorCode::State, "missing Cargo invocation"))?;
+            assert_eq!(invocation.jobs, Some(granted.to_string()).as_deref());
+            assert_eq!(invocation.threads, Some(granted.to_string()).as_deref());
+            assert!(
+                !launched[invocation.index + 1..]
+                    .iter()
+                    .any(|arg| arg == "4" || arg.ends_with("=4") || arg == "-j4"),
+                "{launched:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
+#[test]
+fn env_prefix_validation_stops_at_the_child_and_honors_worker_inputs() {
+    for command in [
+        vec!["env", "-u", "FOO"],
+        vec!["env", "-0"],
+        vec!["env", "-u"],
+        vec![
+            "env",
+            "TMPDIR=/var/tmp",
+            "/usr/bin/printf",
+            "--",
+            "%s",
+            "value",
+        ],
+        vec![
+            "env",
+            "TMPDIR=/var/tmp",
+            "rustfmt",
+            "--edition",
+            "2024",
+            "file.rs",
+        ],
+        vec![
+            "env",
+            "-u",
+            "CARGO_BUILD_JOBS",
+            "cargo",
+            "test",
+            "-j4",
+            "--",
+            "--test-threads=4",
+        ],
+        vec!["env", "-i", "CARGO_BUILD_JOBS=4", "cargo", "build"],
+        vec!["env", "--", "CARGO_BUILD_JOBS=4", "cargo", "build"],
+    ] {
+        let command: Vec<String> = command.into_iter().map(str::to_owned).collect();
+        assert!(
+            validate_parallelism_input(&command, None, None).is_ok(),
+            "{command:?}"
+        );
+    }
+    for command in [
+        vec!["env", "-S", "cargo test -j4"],
+        vec!["cargo", "nextest", "run", "--test-threads=0"],
+        vec!["cargo", "nextest", "run", "--test-threads", "num-cpus"],
+        vec!["env", "CARGO_BUILD_JOBS=bad", "cargo", "build"],
+    ] {
+        let command: Vec<String> = command.into_iter().map(str::to_owned).collect();
+        assert!(
+            validate_parallelism_input(&command, None, None).is_err(),
+            "{command:?}"
+        );
+    }
+}
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
+#[test]
+fn class_ceiling_reduces_jobs_but_one_impossible_job_still_refuses() -> Result<()> {
+    let command = vec!["cargo".into(), "build".into(), "-j4".into()];
+    let mut config = Config {
+        max_request_memory: Some(26_000_000_000),
+        memory_limit_per_job_bytes: 8_000_000_000,
+        cargo_build_jobs: Some(4),
+        ..Config::default()
+    };
+    config
+        .memory_cap_by_class
+        .insert("block".into(), 16_000_000_000);
+    let (jobs, _, parallelism) =
+        resolve_memory_parallelism(&config, "block", false, &command, None, None, 1, 1);
+    assert_eq!(jobs, Some(2));
+    assert_eq!(
+        estimate_memory_lease(&config, "block", parallelism)?,
+        16_000_000_000
+    );
+    config
+        .memory_cap_by_class
+        .insert("block".into(), 7_000_000_000);
+    let (_, _, parallelism) =
+        resolve_memory_parallelism(&config, "block", false, &command, None, None, 1, 1);
+    assert_eq!(parallelism, 1);
+    assert!(estimate_memory_lease(&config, "block", parallelism).is_err());
+    config.memory_cap_by_class.clear();
+    config.max_request_memory = Some(7_000_000_000);
+    assert!(estimate_memory_lease(&config, "block", parallelism).is_err());
+    // Explicit total memory remains independent of automatic per-job sizes.
+    let (jobs, _, parallelism) =
+        resolve_memory_parallelism(&config, "block", true, &command, None, None, 1, 1);
+    assert_eq!(jobs, Some(4));
+    assert_eq!(parallelism, 4);
     Ok(())
 }
