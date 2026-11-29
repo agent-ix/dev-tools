@@ -1273,7 +1273,9 @@ pub struct Report {
 /// One redacted request, including exact wait/hold ages and uncertainty.
 #[derive(Serialize)]
 pub struct RequestReport {
-    /// Seconds until cross-class reservation eligibility; zero once due, null outside the queue.
+    /// Admission hold affecting this queued request, including holder and deadline.
+    pub queue_hold: Option<crate::queue::Hold>,
+    /// Seconds until the hard cross-class reservation stops backfill; zero once due, null outside the queue.
     /// Owner sharing and resource gates still apply, and older eligible waiters go first.
     pub starvation_reservation_in_seconds: Option<f64>,
     /// Blockers recomputed from the current policy and host sample; no history.
@@ -1560,7 +1562,33 @@ fn status_with_clock(
                     .as_ref()
                     .map(|processes| processes.identity(worker, &request.id))
             });
+            let current_blocked_reasons = if request.phase == Phase::Queued {
+                let mut blocks =
+                    state.block_observations(&request.id, &config, sample.as_ref(), now, clock)?;
+                if let Some(hold) = &queue_hold {
+                    blocks.push(ix_build::wire::BlockObservation {
+                        reason: "install_drain".into(),
+                        value: 1.0,
+                        limit: 0.0,
+                        seconds: now.saturating_sub(hold.since_ms) as f64 / 1000.0,
+                    });
+                }
+                if worker_unregistered {
+                    blocks.push(ix_build::wire::BlockObservation {
+                        reason: "legacy_worker_requires_reattach".into(),
+                        value: 1.0,
+                        limit: 0.0,
+                        seconds: 0.0,
+                    });
+                }
+                blocks
+            } else {
+                Vec::new()
+            };
             Ok(RequestReport {
+                queue_hold: (request.phase == Phase::Queued)
+                    .then(|| queue_hold.clone())
+                    .flatten(),
                 starvation_reservation_in_seconds: (request.phase == Phase::Queued).then(|| {
                     config
                         .max_wait_ms
@@ -1568,34 +1596,6 @@ fn status_with_clock(
                         as f64
                         / 1000.0
                 }),
-                current_blocked_reasons: if request.phase == Phase::Queued {
-                    let mut blocks = state.block_observations(
-                        &request.id,
-                        &config,
-                        sample.as_ref(),
-                        now,
-                        clock,
-                    )?;
-                    if queue_hold.is_some() {
-                        blocks.push(ix_build::wire::BlockObservation {
-                            reason: "install_drain".into(),
-                            value: 1.0,
-                            limit: 0.0,
-                            seconds: 0.0,
-                        });
-                    }
-                    if worker_unregistered {
-                        blocks.push(ix_build::wire::BlockObservation {
-                            reason: "legacy_worker_requires_reattach".into(),
-                            value: 1.0,
-                            limit: 0.0,
-                            seconds: 0.0,
-                        });
-                    }
-                    blocks
-                } else {
-                    Vec::new()
-                },
                 historical_blocked_reasons: request.trace_snapshot(clock).blocked_reasons,
                 supervision_warning: (request.reason.as_deref() == Some("supervision_degraded")
                     || (request.reason.as_deref() == Some("command_exit")
@@ -1612,8 +1612,10 @@ fn status_with_clock(
                     if request.phase == Phase::Queued {
                         trace.position = positions.get(&request.id.0).copied();
                     }
+                    trace.blocked_reasons = current_blocked_reasons.clone();
                     trace
                 },
+                current_blocked_reasons,
                 memory_needed_bytes: if request.phase == Phase::Queued
                     && config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted
                 {
@@ -1657,15 +1659,25 @@ fn status_with_clock(
                             now.saturating_sub(heartbeat) > crate::config::HEARTBEAT_MAX_AGE_MS
                         })),
                 reason: if request.phase == Phase::Queued {
-                    if worker_unregistered {
-                        Some("legacy_worker_requires_reattach".into())
-                    } else if queue_hold.is_some() {
+                    if queue_hold.is_some() {
                         Some("install_drain".into())
+                    } else if worker_unregistered {
+                        Some("legacy_worker_requires_reattach".into())
                     } else {
                         state
                             .admission_reason(&request.id, &config, sample.as_ref(), now, clock)?
                             .map(str::to_owned)
                     }
+                } else if request.phase == Phase::Running
+                    && request.reason.as_ref().is_some_and(|reason| {
+                        request
+                            .trace
+                            .blocked_reasons
+                            .iter()
+                            .any(|block| &block.reason == reason)
+                    })
+                {
+                    None
                 } else {
                     request.reason.clone()
                 },
@@ -1741,9 +1753,8 @@ fn status_with_clock(
             == crate::config::MemoryAdmissionMode::LeaseAccounted)
             .then_some(config.memory_budget_bytes)
             .flatten(),
-        queue_hold: store.queue_hold()?,
-        queue_hold_age_ms: store.queue_hold()?.map(|h| now.saturating_sub(h.since_ms)),
-        queue_hold_waiting_for: if store.queue_hold()?.is_some() {
+        queue_hold_age_ms: queue_hold.as_ref().map(|h| now.saturating_sub(h.since_ms)),
+        queue_hold_waiting_for: if queue_hold.is_some() {
             state
                 .requests
                 .iter()
@@ -1753,6 +1764,7 @@ fn status_with_clock(
         } else {
             Vec::new()
         },
+        queue_hold,
         policy_file: crate::policy::file_report(&store.config_path)?,
         runtime_policy_file: if store.path.join("policy.json").try_exists()? {
             Some(crate::policy::file_report(&store.path.join("policy.json"))?)

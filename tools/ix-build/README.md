@@ -13,8 +13,8 @@ Prometheus counters and histograms summarize these by host and class. See the
 [operator skill](../../skills/ix-build/SKILL.md) for the code catalog and
 metric labels.
 
-Memory-blocked heads permit fitting backfill until their bounded aging
-reservation. After `max_wait_ms` (default 20 minutes), the oldest eligible waiter
+Lease-accounted memory-blocked heads permit fitting backfill through aging.
+After `max_wait_ms` (default 20 minutes), the oldest eligible waiter
 reserves capacity across all classes. Owner sharing and resource gates still apply.
 Queued status includes the reservation countdown, required memory and free budget.
 Linux reboot checks use the kernel boot UUID, macOS uses
@@ -44,7 +44,7 @@ lock; installation keeps the legacy directory in place. Host policy becomes
 a durable regular file under `~/.ix/ix-build/policy.json`; the old shared policy
 path aliases that file for surviving callers. Policy edits affect subsequent
 admissions while running leases retain their recorded limits. During this
-transition, `--drain` waits only for short publication locks. It takes
+transition and on ordinary compatible upgrades, `--drain` waits only for short publication locks. It takes
 no queue hold and leaves the running scheduler in charge. Conflicting stores
 and unsafe aliases still cause refusal.
 
@@ -53,8 +53,8 @@ and telemetry use separate durable files; the legacy metrics ledger stays in
 place. New telemetry starts at the recorded migration boundary. Events pruned
 by a legacy writer before new telemetry observes them produce an explicit
 `legacy_pruned_history` count. Installation rollback restores commands without
-rewinding completed work or its telemetry. Upgrades outside this compatibility
-mode retain the usual lease drain.
+rewinding completed work or its telemetry. Compatible upgrades retain the
+running scheduler and leases.
 
 Environment variables use `IX_BUILD_*`; every legacy `LOCKED_BUILD_*` runtime
 setting remains a fallback during transition. The new spelling wins, and each
@@ -248,10 +248,10 @@ Expected peaks default to half the hard cap; memory-blocked heads allow bounded 
 By default, summed hard caps also fit the build budget.
 See [growth accounting and aggregate confinement](reference.md#aggregate-build-memory-confinement) for limits, reserve behavior, and numeric queue reasons.
 
-Drain queued and running leases before this upgrade. Old binaries reject the
-new strict fields; `install-tools` refuses an active queue and preserves a
-backup of the old combined policy when migrating to separate reservation and
-hard-limit settings. See the [operator skill](../../skills/ix-build/SKILL.md)
+The installer validates the live store before atomic publication and preserves
+the scheduler, running leases and queued requests. An incompatible store is
+refused before publication. It preserves a backup of the old combined policy
+when migrating to separate reservation and hard-limit settings. See the [operator skill](../../skills/ix-build/SKILL.md)
 for migration and PID-namespace recovery details.
 
 If memory enforcement kills a command for exceeding its cap, status reports
@@ -282,16 +282,17 @@ host setup.
 Prometheus alert rules, and a Grafana dashboard. [Metric semantics](monitoring/metrics.md)
 defines duration, memory, capacity, failure, identity, and host-policy series.
 
-### Bounded installation drain and policy reconciliation
+### Installation publication and policy reconciliation
 
-Outside rename compatibility, `install-tools --drain` holds new admissions
-while active leases finish. `install_drain_timeout_ms` caps the wait (default
-1,200,000 ms / 20 minutes; range 1..=86,400,000). An explicit
-`--drain-timeout-ms` can shorten the policy bound. The persisted hold and
-installer use one deadline. Deadline expiry, SIGINT and SIGTERM release the
-hold and exit nonzero with `drain aborted, retry in a quiet window`; running
-commands are never cancelled. `status` includes `queue_hold` with holder and
-deadline, `queue_hold_age_ms` and `queue_hold_waiting_for` request ids.
+Compatible `install-tools` upgrades publish atomically under short admission
+and state locks, leaving the scheduler and running builds in place.
+Preflight runs before these locks. `--drain` retains its spelling for existing
+callers and selects a bounded publication wait.
+The wait is at most 30 seconds, shortened by `--drain-timeout-ms` and
+`install_drain_timeout_ms`. Incompatible stores fail before publication.
+During an explicit queue hold, each queued status row includes `queue_hold`
+with holder, reason and deadline. Running rows have empty current blockers;
+`historical_blocked_reasons` retains queue history.
 
 A divergent runtime policy and durable policy cause refusal with paths,
 SHA256 hashes, modification times, newer file and differing keys. Preview

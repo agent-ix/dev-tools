@@ -74,8 +74,9 @@ counting active work. Include `admitted`, which owns a lease before command star
 Each request has string `owner`, `request_id` and
 `lifecycle_state`, numeric `queued_seconds`, and an array `blocked_reasons`.
 Each blocked reason is an object with `reason`, `value`, `limit` and `seconds`;
-extract `.reason` before joining text. It can remain on a completed request as
-historical queue evidence.
+extract `.reason` before joining text. Status `blocked_reasons` aliases current
+blockers and is empty after admission. `historical_blocked_reasons` retains
+accumulated queue evidence.
 
 Count queued, admitted and running requests by owner:
 
@@ -107,11 +108,11 @@ state write lock. `wait` reattaches to an accepted request without enqueueing.
 
 The released busy-host rename uses the existing shared store and lock inodes.
 Run the normal installer while queued and running callers stay alive; it does
-not cancel work or require an idle queue. In compatibility mode, even
+not cancel work or require an idle queue. On every compatible upgrade, even
 `--drain` waits only for short publication locks and leaves the scheduler
 in charge. Publication locks join the kernel wait queue with one bounded
 blocking budget. Never remove lock files or cancel callers to force installation.
-Outside compatibility mode, use the bounded `--drain` procedure below.
+An incompatible live store is refused before publication.
 See the [queue reference](../../tools/ix-build/reference.md#queue-coordination).
 
 Nested Cargo inherits `IX_BUILD_REAL_CARGO` from the admitted outer runner.
@@ -184,10 +185,11 @@ jitter, so small clock changes do not expire live leases.
 
 Queued requests expose `memory_needed_bytes`, `memory_free_budget_bytes`,
 `position`, `queue_depth_at_enqueue`, requested/granted jobs and memory,
-per-state timestamps/durations, and cumulative `blocked_reasons` with observed
-value, limit and seconds. Reasons can overlap. Memory-blocked heads allow
-fitting backfill until `(maximum priority + 1) * aging_ms`, then reserve
-admission to prevent starvation. Must-fix precedes aged lower classes until
+per-state timestamps/durations, and current `blocked_reasons` with observed
+value, limit and seconds. Reasons can overlap. Lease-accounted memory-blocked
+heads allow fitting backfill through the aging reservation until `max_wait_ms`.
+Live-available backfill stops at `(maximum priority + 1) * aging_ms`, or
+`max_wait_ms` when shorter. Must-fix precedes aged lower classes until
 `max_wait_ms` (default 1,200,000 ms / 20 minutes). Then the oldest eligible
 waiter reserves capacity across all classes, with backfill stopped. Owner
 sharing and every resource gate still apply; running leases continue.
@@ -276,16 +278,14 @@ Installation preserves all existing metrics environment entries from the
 unit or plist, reports what it preserved, and defaults `IX_BUILD_KACHE` to
 a detected kache executable only when the setting is absent.
 
-For upgrades outside rename compatibility, invoke
-`ix-build install-tools --owner <recorded-owner> --drain` outside an admitted
-lease. New admissions pause while existing running leases finish; queued
-requests keep their ids and order. The policy key
-`install_drain_timeout_ms` bounds the wait (default 1,200,000 ms / 20 minutes,
-valid 1..=86,400,000). `--drain-timeout-ms` may shorten that bound. The hold
-and installer share one deadline. At the deadline, or on SIGINT/SIGTERM, the
-hold lifts and installation exits nonzero with
-`drain aborted, retry in a quiet window`. Running commands remain alive.
-`ix-build status` reports the holder, hold age/deadline and waited-on ids.
+For compatible upgrades, invoke `ix-build install-tools --owner <recorded-owner>`.
+Preflight runs before short publication locks. Existing schedulers, queued
+workers and running leases continue. `--drain` accepts a publication wait
+bounded by 30 seconds, `install_drain_timeout_ms` and `--drain-timeout-ms`.
+An incompatible store fails before swap, without holding the queue.
+During an explicit queue hold, every queued status row includes `install_drain`
+and `queue_hold` with holder, reason and deadline. Running rows have empty
+current blockers; `historical_blocked_reasons` retains prior waits.
 
 If runtime and durable policy files differ, installation and normal runner
 startup refuse with both paths, SHA256 hashes, mtimes, newer file and differing
