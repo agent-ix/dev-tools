@@ -153,7 +153,7 @@ fn installer_publication_acquires_under_short_lock_churn_without_changing_leases
                 .recv_timeout(Duration::from_secs(2))
                 .map_err(|_| Error::new(ErrorCode::State, "fixture not ready"))?;
             let result = transaction::Checked::new(&fixture.home, &fixture.store.path)?
-                .share(Some(Duration::from_secs(2)));
+                .share(Some(Duration::from_secs(10)));
             stop.store(true, std::sync::atomic::Ordering::Release);
             // Release both publication locks before joining the churner.
             let acquired = result.is_ok();
@@ -576,6 +576,7 @@ fn failed_compatibility_symlink_rolls_back_the_binary_and_releases_the_hold() ->
     Ok(())
 }
 
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
 #[test]
 fn install_preflight_precedes_normal_hold_and_drain_idle_check() -> Result<()> {
     for drain in [false, true] {
@@ -633,6 +634,7 @@ fn install_preflight_precedes_normal_hold_and_drain_idle_check() -> Result<()> {
     Ok(())
 }
 
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
 #[test]
 fn install_preflight_failure_does_not_hold_ordinary_admission_and_resumes_drain() -> Result<()> {
     for drain in [false, true] {
@@ -659,125 +661,60 @@ fn install_preflight_failure_does_not_hold_ordinary_admission_and_resumes_drain(
     Ok(())
 }
 
-/// Provenance: SWM-429. Trace: FR-011-AC-7, FR-005-AC-4
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
 #[test]
-fn install_drain_waits_for_completion_then_swaps_without_touching_queued_requests() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let running = fixture.enqueue()?;
-    let queued = fixture.enqueue()?;
-    fixture.store.transaction(|state, _| {
-        let request = state.find_mut(&running)?;
-        request.phase = Phase::Running;
-        request.worker = Some(crate::process::Processes::self_identity()?);
-        request.worker_generation = 1;
-        request.started_at_ms = Some(crate::runtime::now_ms()?);
-        request.started_clock_ms = Some(crate::runtime::clock_ms()?);
-        Ok(())
-    })?;
-    let queued_before = serde_json::to_value(fixture.store.snapshot()?.0.find(&queued)?)?;
-    std::thread::scope(|scope| -> Result<()> {
-        let installer = scope.spawn(|| {
-            fixture.install(
-                Duration::from_secs(3),
+fn compatible_install_keeps_long_running_leases_and_scheduler_without_a_hold() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for timeout in [None, Some(Duration::from_millis(200))] {
+        let fixture = Fixture::new()?;
+        let running = fixture.enqueue()?;
+        fixture.enqueue()?;
+        fixture.store.transaction(|state, _| {
+            let request = state.find_mut(&running)?;
+            request.phase = Phase::Running;
+            request.worker = Some(crate::process::Processes::self_identity()?);
+            request.worker_generation = 1;
+            request.started_at_ms = Some(crate::runtime::now_ms()?);
+            request.started_clock_ms = Some(crate::runtime::clock_ms()?);
+            Ok(())
+        })?;
+        let before = std::fs::read(fixture.store.path.join("state.json"))?;
+        let policy = std::fs::read(&fixture.store.config_path)?;
+        let inode = std::fs::metadata(fixture.store.path.join("lock"))?.ino();
+        let scheduler = fixture.store.try_lock_member("scheduler.lock")?;
+        assert!(scheduler.is_some());
+        // Repeat to exercise ordinary upgrades, rather than first-rename compatibility.
+        for _ in 0..2 {
+            fixture.install_mode(
+                timeout,
                 || {
                     assert!(fixture.store.try_admission_lock()?.is_some());
-                    assert_eq!(
-                        std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
-                        b"old artifact"
-                    );
                     Ok(())
                 },
                 || {
-                    assert!(fixture.store.try_admission_lock()?.is_none());
+                    assert!(fixture.store.queue_hold()?.is_none());
+                    assert!(!fixture.store.path.join("queue-hold.json").exists());
                     assert_eq!(
                         std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
                         b"new artifact"
                     );
                     Ok(())
                 },
-            )
-        });
-        let started = Instant::now();
-        while fixture.store.try_admission_lock()?.is_some() {
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "drain did not acquire hold"
+            )?;
+            assert_eq!(
+                std::fs::read(fixture.store.path.join("state.json"))?,
+                before
             );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
-            b"old artifact"
-        );
-        let newcomer = fixture.enqueue()?;
-        fixture.store.transaction(|state, config| {
-            assert_eq!(state.find(&running)?.phase, Phase::Running);
-            assert!(state.requests.iter().all(|request| request.stop.is_none()));
-            state.finish(
-                &running,
-                Completion {
-                    code: Some(0),
-                    ..Completion::default()
-                },
-                config,
-                crate::runtime::now_ms()?,
-                crate::runtime::clock_ms()?,
-            )
-        })?;
-        installer
-            .join()
-            .map_err(|_| Error::new(ErrorCode::State, "installer fixture panicked"))??;
-        let (state, _) = fixture.store.snapshot()?;
-        assert_eq!(serde_json::to_value(state.find(&queued)?)?, queued_before);
-        assert_eq!(state.find(&newcomer)?.phase, Phase::Queued);
-        assert!(state.find(&queued)?.sequence < state.find(&newcomer)?.sequence);
-        assert_eq!(state.find(&running)?.phase, Phase::Succeeded);
-        Ok(())
-    })?;
-    assert!(fixture.store.try_admission_lock()?.is_some());
-    assert!(crate::provenance::check(&fixture.home).is_ok());
-    Ok(())
-}
-
-/// Provenance: SWM-429. Trace: FR-011-AC-7, FR-005-AC-4
-#[test]
-fn install_drain_timeout_releases_hold_and_keeps_running_and_queued_records() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let running = fixture.enqueue()?;
-    fixture.enqueue()?;
-    fixture.store.transaction(|state, _| {
-        let request = state.find_mut(&running)?;
-        request.phase = Phase::Running;
-        request.worker = Some(crate::process::Processes::self_identity()?);
-        request.worker_generation = 1;
-        request.started_at_ms = Some(crate::runtime::now_ms()?);
-        request.started_clock_ms = Some(crate::runtime::clock_ms()?);
-        Ok(())
-    })?;
-    let before = std::fs::read(fixture.store.path.join("state.json"))?;
-    let started = Instant::now();
-    let prepared = std::cell::Cell::new(false);
-    let result = fixture.install(
-        Duration::from_millis(40),
-        || {
+            assert_eq!(std::fs::read(&fixture.store.config_path)?, policy);
+            assert_eq!(
+                std::fs::metadata(fixture.store.path.join("lock"))?.ino(),
+                inode
+            );
+            assert!(fixture.store.try_lock_member("scheduler.lock")?.is_none());
+            assert!(fixture.store.try_admission_lock()?.is_some());
             assert!(fixture.store.queue_hold()?.is_none());
-            prepared.set(true);
-            Ok(())
-        },
-        || Ok(()),
-    );
-    assert!(result.is_err_and(|error| error.message.contains("drain timed out")));
-    assert!(prepared.get());
-    assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(
-        std::fs::read(fixture.store.path.join("state.json"))?,
-        before
-    );
-    assert_eq!(
-        std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
-        b"old artifact"
-    );
-    assert!(fixture.store.try_admission_lock()?.is_some());
+        }
+    }
     Ok(())
 }
 
@@ -819,7 +756,11 @@ fn install_drain_bounds_state_lock_wait_and_fails_closed_on_corrupt_state() -> R
     fixture.enqueue()?;
     let writer = fixture.store.try_lock_member("lock")?;
     let result = fixture.install(Duration::from_millis(40), || Ok(()), || Ok(()));
-    assert!(result.is_err_and(|error| error.message.contains("drain timed out")));
+    assert!(result.is_err_and(|error| {
+        error
+            .message
+            .contains("timed out acquiring state publication locks")
+    }));
     assert!(fixture.store.try_admission_lock()?.is_some());
     drop(writer);
     std::fs::write(fixture.store.path.join("state.json"), b"invalid state")?;
@@ -836,9 +777,104 @@ fn install_drain_bounds_state_lock_wait_and_fails_closed_on_corrupt_state() -> R
     Ok(())
 }
 
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
+#[test]
+fn incompatible_upgrade_refuses_before_swap_without_a_hold() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.enqueue()?;
+    let mut state = serde_json::to_value(fixture.store.snapshot()?.0)?;
+    state["min_reader_version"] = 999.into();
+    let before = serde_json::to_vec(&state)?;
+    std::fs::write(fixture.store.path.join("state.json"), &before)?;
+    let error = fixture
+        .install(Duration::from_millis(200), || Ok(()), || Ok(()))
+        .err()
+        .ok_or_else(|| Error::new(ErrorCode::State, "future store accepted"))?;
+    assert_eq!(error.code, ErrorCode::StoreVersion);
+    assert_eq!(
+        std::fs::read(fixture.store.path.join("state.json"))?,
+        before
+    );
+    assert_eq!(
+        std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
+        b"old artifact"
+    );
+    assert!(fixture.store.try_lock_member("admission.lock")?.is_some());
+    assert!(!fixture.store.path.join("queue-hold.json").exists());
+    Ok(())
+}
+
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
+#[test]
+fn ordinary_install_obeys_policy_publication_timeout_without_a_hold() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.enqueue()?;
+    let mut config = Config::read(&fixture.store.config_path)?;
+    config.install_drain_timeout_ms = 40;
+    std::fs::write(
+        fixture.store.path.join("policy.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let writer = fixture.store.try_lock_member("lock")?;
+    let before = Instant::now();
+    let result = fixture.install_mode(None, || Ok(()), || Ok(()));
+    assert!(result.is_err_and(|e| {
+        e.message
+            .contains("timed out acquiring state publication locks")
+    }));
+    assert!(before.elapsed() < Duration::from_secs(2));
+    assert!(fixture.store.try_admission_lock()?.is_some());
+    assert!(!fixture.store.path.join("queue-hold.json").exists());
+    assert_eq!(
+        std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
+        b"old artifact"
+    );
+    drop(writer);
+    Ok(())
+}
+
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
+#[test]
+fn ordinary_live_install_rollback_preserves_old_policy_readers() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let legacy = fixture.home.join(".config/ix-build/policy.json");
+    std::fs::create_dir_all(
+        legacy
+            .parent()
+            .ok_or_else(|| Error::new(ErrorCode::State, "fixture parent"))?,
+    )?;
+    std::fs::copy(&fixture.store.config_path, &legacy)?;
+    fixture.store = Store::open(&fixture.store.path, &legacy)?;
+    fixture.enqueue()?;
+    std::fs::write(fixture.store.path.join("rename-ix-build"), b"1\n")?;
+    assert!(
+        fixture
+            .install_mode(
+                None,
+                || Ok(()),
+                || Err(Error::new(ErrorCode::Io, "rollback fixture"))
+            )
+            .is_err()
+    );
+    fixture.store.transaction(|state, _| {
+        assert_eq!(state.requests[0].phase, Phase::Queued);
+        Ok(())
+    })?;
+    assert_eq!(
+        std::fs::read(&legacy)?,
+        std::fs::read(&fixture.store.config_path)?
+    );
+    assert_eq!(
+        std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
+        b"old artifact"
+    );
+    assert!(fixture.store.queue_hold()?.is_none());
+    Ok(())
+}
+
 /// Provenance: SWM-429. Trace: FR-011-AC-7, FR-005-AC-4
 #[test]
-fn install_drain_refuses_unsupported_scheduler_and_queued_worker_without_swapping() -> Result<()> {
+fn compatible_install_preserves_older_scheduler_and_queued_worker() -> Result<()> {
     for legacy_scheduler in [true, false] {
         let fixture = Fixture::new()?;
         let id = fixture.enqueue()?;
@@ -866,16 +902,14 @@ fn install_drain_refuses_unsupported_scheduler_and_queued_worker_without_swappin
         };
         let before = std::fs::read(fixture.store.path.join("state.json"))?;
         let result = fixture.install(Duration::from_secs(1), || Ok(()), || Ok(()));
-        assert!(
-            result.is_err_and(|error| error.message.contains("does not support install drain"))
-        );
+        result?;
         assert_eq!(
             std::fs::read(fixture.store.path.join("state.json"))?,
             before
         );
         assert_eq!(
             std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
-            b"old artifact"
+            b"new artifact"
         );
         assert!(fixture.store.try_admission_lock()?.is_some());
         assert!(fixture.store.queue_hold()?.is_none());

@@ -7,6 +7,7 @@ pub(super) struct Checked {
     home: PathBuf,
     shared: PathBuf,
 }
+#[cfg(test)]
 pub(super) struct Held;
 pub(super) struct Idle;
 pub(super) struct Swapped;
@@ -20,6 +21,7 @@ pub(super) struct Transaction<S> {
 struct Inner {
     home: PathBuf,
     shared: PathBuf,
+    #[cfg(test)]
     timeout: Option<Duration>,
     hold: Option<InstallHold>,
     journal: Option<Journal>,
@@ -234,6 +236,7 @@ impl Checked {
             shared: shared.to_owned(),
         })
     }
+    #[cfg(test)]
     pub(super) fn hold(self, timeout: Option<Duration>) -> Result<Transaction<Held>> {
         let hold = begin_hold(&self.shared, timeout)?;
         Ok(Transaction {
@@ -248,13 +251,16 @@ impl Checked {
             stage: PhantomData,
         })
     }
+    /// Implements: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
     pub(super) fn share(self, timeout: Option<Duration>) -> Result<Transaction<Idle>> {
         let started = Instant::now();
         let store = crate::store::Store {
             path: self.shared.clone(),
             config_path: self.shared.join("policy.json"),
         };
-        let limit = timeout.unwrap_or(Duration::from_secs(30));
+        let limit = timeout
+            .unwrap_or(Duration::from_secs(30))
+            .min(Duration::from_secs(30));
         let acquire = |name| -> Result<std::fs::File> {
             let file = store.open_lock_member(name)?;
             if !crate::blocking_lock::acquire(&file, started + limit)? {
@@ -269,10 +275,22 @@ impl Checked {
         // acquisitions join the kernel wait queue and share one deadline.
         let admission = acquire("admission.lock")?;
         let state = acquire("lock")?;
+        // Validate before publishing a candidate over a store it cannot read.
+        // A format requiring a newer reader is refused without draining work.
+        let live_policy = match std::fs::read(self.shared.join("state.json")) {
+            Ok(bytes) => {
+                crate::store::check_state_header(&bytes, crate::store::READER_VERSION)?;
+                let _: crate::model::State = crate::record::from_slice(&bytes)?;
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         Ok(Transaction {
             inner: Some(Inner {
                 home: self.home,
                 shared: self.shared,
+                #[cfg(test)]
                 timeout,
                 hold: Some(InstallHold {
                     admission: Some(admission),
@@ -283,7 +301,7 @@ impl Checked {
                     signals: None,
                 }),
                 journal: None,
-                live_policy: true,
+                live_policy,
             }),
             stage: PhantomData,
         })
@@ -304,6 +322,7 @@ impl<S> Transaction<S> {
     }
 }
 
+#[cfg(test)]
 impl Transaction<Held> {
     pub(super) fn wait_idle(mut self) -> Result<Transaction<Idle>> {
         let inner = self.inner()?;

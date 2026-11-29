@@ -15,7 +15,7 @@ are not a substitute for persisted state.
 ```mermaid
 stateDiagram-v2
     [*] --> Open
-    Open --> Held: queue pause / install-tools
+    Open --> Held: queue pause / failed install recovery
     Held --> Open: queue resume / completed install / rollback
     state Held {
         [*] --> Waiting
@@ -25,9 +25,9 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    Check --> Hold --> WaitIdle --> SwapBackup --> Verify --> Resume
-    Hold & WaitIdle & SwapBackup & Verify --> Rollback
-    Rollback --> Resume
+    Check --> PublicationLocks --> SwapBackup --> Verify --> Unlock
+    SwapBackup & Verify --> Rollback
+    Rollback --> Unlock
 ```
 
 Rules:
@@ -36,25 +36,23 @@ Rules:
    enqueue sequence and age; running work continues. `queue pause
    --alert-after-ms 900000` persists the hold, and `queue resume` releases it.
    Repeated pause/resume in the wrong mode returns `IB_INVALID_TRANSITION`.
-2. `install-tools --owner OWNER --drain --drain-timeout-ms 300000` waits at most
-   the configured bound for active leases. Timeout rolls back and resumes;
-   nothing is cancelled. Ordinary installs still require an empty queue.
-   Ordinary preflight (npm, discovery and host measurement) runs before the hold
-   and idle check. Drain takes the hold before preflight, leaving the state lock
-   free for running completion. Neither path does network work during the swap.
-3. Rust stage types enforce Check → Hold → WaitIdle → Swap → Verify → Resume.
+2. `install-tools --owner OWNER` atomically replaces compatible binaries while
+   preserving the running scheduler and all leases. `--drain` is accepted for
+   existing callers and bounds publication-lock acquisition, without a queue hold.
+   The wait is at most 30 seconds, shortened by `--drain-timeout-ms` and policy
+   `install_drain_timeout_ms`. Preflight runs before publication locks.
+   An incompatible live store fails before the binary swap.
+3. Rust stage types enforce Check → PublicationLocks → Swap → Verify → Unlock.
    Files are backed up before replacement. A returned failure restores them
    before reopening admission. An unreadable backup fails closed with the hold
    and recovery journal retained, rather than admitting into a mixed install.
-4. A crash retains Held. Explicit `queue resume` restores an uncommitted backup
+4. An interrupted swap retains its journal. Explicit `queue resume` restores an uncommitted backup
    first. A durable committed journal retains the verified replacement. Hold age,
    bound and paused gauges drive `IxBuildQueueHoldOverdue` after one minute
    beyond the configured deadline.
-5. Queued supervisors acknowledge the hold, retain their lifetime lock and exec
-   the successor in place. Environment, PID namespace and stdio survive. The
-   installed scheduler receives the election lock and a commit token. Unsupported
-   old participants refuse drain before swap; the initial rollout needs an
-   ordinary empty-queue install.
+5. Running images and queued workers retain their existing locks, identities
+   and command environments. The scheduler keeps its election lock; subsequent
+   launches use the newly published service binary.
 6. `policy set KEY VALUE` validates the typed policy and cross-field constraints,
    including `max_bytes` requiring `target_root`. Disk reserve accepts any
    nonnegative byte value. It backs up the previous bytes and records the policy hash
@@ -94,18 +92,19 @@ These fields select and explain individual requests:
 | `request_id` | string | Durable store-qualified request identifier |
 | `lifecycle_state` | string | queued, admitted, running, succeeded, failed, timed_out, cancelled or refused |
 | `queued_seconds` | number | Accumulated queue wait in seconds |
-| `blocked_reasons` | array of objects | Recorded queue constraints and their durations |
+| `blocked_reasons` | array of objects | Alias of current status constraints |
 | `current_blocked_reasons` | array of objects | Constraints under the current policy and host sample |
 | `historical_blocked_reasons` | array of objects | Accumulated constraints and blocked durations |
+| `queue_hold` | object or null | Queued request's hold: holder, reason, deadline |
 | `supervision_warning` | string or null | Supervision problem independent of the command result |
 
 Each blocked-reason object has a string `reason` and numeric `seconds`,
 `value` and `limit`. Empty arrays mean no recorded block.
-Reasons persist as history after admission and completion; they are not a list
-of strings or proof that the request remains blocked. Use `lifecycle_state`
-to select current work.
-`blocked_reasons` remains a compatibility alias for history. Current observations
-have `seconds: 0`; use history for durations. `reason` is recomputed for queued work.
+In status, `blocked_reasons` aliases `current_blocked_reasons` and is empty
+after admission. History remains in `historical_blocked_reasons` and event traces.
+Current observations have `seconds: 0`, except holds, which report hold age.
+`reason` is recomputed for queued work. Every held waiter includes `install_drain`
+and the hold's holder, reason and deadline in `queue_hold`.
 An observed successful exit has no failure code or claimed kill, even when
 `supervision_warning` records a supervision problem.
 
@@ -182,11 +181,9 @@ Omit `--dry-run` to apply that release after authorization.
 Observed live worker, watchdog or command evidence refuses release, including after the hold deadline.
 Release requires an expired hold or a provably dead owner worker.
 The `operator_release` event records the operator UID, reason, prior stop and `IB_SUPERVISION_LOST`; release sends no signals.
-During a live queue upgrade, the operator must stop legacy queued `run` callers
-and reattach with `wait`; their old global polling otherwise continues.
-Keep running commands and their callers alive. Other hosts require a drained
-queue before replacing legacy callers. Policy-schema migrations still require
-the drain enforced by `install-tools`.
+During a compatible live queue upgrade, keep queued callers, running commands
+and their callers alive. Publication preserves their store and lock inodes.
+The installer refuses an incompatible store before replacement.
 
 Nested Cargo uses the outer lease's `IX_BUILD_REAL_CARGO`, or PATH discovery,
 without reading policy or state. A failed nested executable returns its own
@@ -797,7 +794,7 @@ Already-started commands retain their allocations.
 
 Native state requires reader version 3 after a write. The legacy coexistence
 projection preserves RSS history and slice metadata in its identity-bound
-sidecar. Drain older runners before upgrading outside that migration mode.
+sidecar. Compatible upgrades preserve existing runners in place.
 Existing policies retain their values, with the new keys defaulted.
 
 ### Live admission and build growth

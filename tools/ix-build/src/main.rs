@@ -183,10 +183,10 @@ enum Action {
         /// Explicitly transfer from the previously recorded rollout owner.
         #[arg(long)]
         transfer_from: Option<String>,
-        /// Hold new admissions and wait for running leases before installation.
+        /// Allow a bounded wait for publication locks while builds continue.
         #[arg(long)]
         drain: bool,
-        /// Maximum drain wait (policy install_drain_timeout_ms bounds this; default 20 min).
+        /// Maximum publication lock wait (bounded by policy install_drain_timeout_ms).
         #[arg(long, requires = "drain", value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
         drain_timeout_ms: Option<u64>,
     },

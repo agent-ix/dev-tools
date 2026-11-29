@@ -149,6 +149,7 @@ fn status_separates_current_policy_blocks_from_accumulated_history() -> Result<(
     );
     assert!(request.historical_blocked_reasons[0].seconds >= 70.0);
     assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
+    assert!(request.trace.blocked_reasons.is_empty());
     config.memory_reserve_bytes = 16_000_000_000;
     std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
     let report = status(&store)?;
@@ -163,6 +164,77 @@ fn status_separates_current_policy_blocks_from_accumulated_history() -> Result<(
         report.requests[0].historical_blocked_reasons[0].limit,
         20_000_000_000.0
     );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-1, FR-005-AC-4, FR-011-AC-7. Provenance: SWM-604.
+#[test]
+fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let running = queued(&store)?;
+    let queued = queued(&store)?;
+    store.transaction(|state, _| {
+        let request = state.find_mut(&running)?;
+        request.observe_blocks(
+            vec![ix_build::wire::BlockObservation {
+                reason: "memory_budget".into(),
+                value: 12.0,
+                limit: 10.0,
+                seconds: 4.0,
+            }],
+            100,
+        );
+        request.phase = Phase::Running;
+        request.reason = Some("memory_budget".into());
+        Ok(())
+    })?;
+    let hold = crate::queue::pause(&store, 60_000)?;
+    let before = std::fs::read(store.path.join("state.json"))?;
+    let report = status_at(&store, hold.since_ms + 2_000, 200)?;
+    let running_report = report
+        .requests
+        .iter()
+        .find(|r| r.request_id == running)
+        .ok_or_else(|| Error::new(ErrorCode::State, "running fixture missing"))?;
+    assert!(running_report.current_blocked_reasons.is_empty());
+    assert!(running_report.trace.blocked_reasons.is_empty());
+    assert_eq!(running_report.reason, None);
+    assert!(running_report.queue_hold.is_none());
+    assert_eq!(
+        running_report.historical_blocked_reasons[0].reason,
+        "memory_budget"
+    );
+    let waiter = report
+        .requests
+        .iter()
+        .find(|r| r.request_id == queued)
+        .ok_or_else(|| Error::new(ErrorCode::State, "queued fixture missing"))?;
+    assert_eq!(waiter.reason.as_deref(), Some("install_drain"));
+    let json = serde_json::to_value(waiter)?;
+    assert_eq!(json["queue_hold"]["holder"], hold.holder);
+    assert_eq!(json["queue_hold"]["deadline_ms"], hold.deadline_ms);
+    assert_eq!(json["queue_hold"]["reason"], hold.reason);
+    assert!(
+        waiter
+            .trace
+            .blocked_reasons
+            .iter()
+            .any(|b| b.reason == "install_drain" && b.seconds == 2.0)
+    );
+    assert_eq!(
+        serde_json::to_value(&waiter.trace.blocked_reasons)?,
+        serde_json::to_value(&waiter.current_blocked_reasons)?
+    );
+    assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
+    crate::queue::resume(&store)?;
+    let resumed = status(&store)?;
+    assert!(resumed.requests.iter().all(|r| r.queue_hold.is_none()));
+    assert!(resumed.requests.iter().all(|r| {
+        r.current_blocked_reasons
+            .iter()
+            .all(|b| b.reason != "install_drain")
+    }));
     Ok(())
 }
 
