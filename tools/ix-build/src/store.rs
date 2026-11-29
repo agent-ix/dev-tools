@@ -184,7 +184,7 @@ impl Store {
         self.read_member(&format!("{}.notice.json", id.0), 16_384)
     }
 
-    fn read_member<T: serde::de::DeserializeOwned>(
+    pub(crate) fn read_member<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
         limit: u64,

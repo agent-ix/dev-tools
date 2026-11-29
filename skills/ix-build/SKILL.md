@@ -175,6 +175,29 @@ retain the originally observed classification.
 
 Use `ix-build policy show` to inspect effective values and their `provenance` (`default` or `configured`, plus the supplying key). Inherited per-class reservation/limit values and the automatic explicit-request ceiling are resolved in the output. `ix-build policy init` writes visible defaults only when absent and preserves existing policies; it has no overwrite flag. Every memory setting can be overridden by a file edit or `policy set` and is reread on admission; running grants remain fixed. Disk reserve accepts any nonnegative byte value through either edit path.
 
+Memory admission uses PSI and paging activity. Linux memory `full avg60`
+above `memory_pressure_full_avg60_max` (default 20%) blocks with
+`psi_memory_full`; `some avg10` above `memory_pressure_some_avg10_max`
+(default 20%) blocks with `psi_memory_some`. Combined `pswpin`/`pswpout`
+activity above `swap_io_rate_max` (default 1024 kernel pages/second) blocks
+with `swap_io_rate`. Its measurement window, `swap_io_window_ms`, defaults
+to 10000 ms and accepts 1000 through 60000 ms. Equality passes.
+
+Swap occupancy above `swap_used_fraction_max` (default 0.5) blocks with
+`swap_used_fraction` only when available RAM is below
+`memory_available_floor_bytes` (default 8000000000). Quiet high occupancy
+admits and appears in `status.memory_pressure_warnings` as
+`swap_occupied_quiet`. High occupancy waits with `swap_io_warming_up` while
+the first activity window is collected. Missing paging interfaces skip
+activity gating and warn with `swap_activity_unavailable` instead.
+Warnings stay separate from request `blocked_reasons` and blocked-time metrics.
+
+Set any threshold or window in `~/.ix/ix-build/policy.json` or with
+`policy set`; each admission rereads the file. `policy show` includes each
+effective value and its default/configured provenance. Existing policy
+values are preserved. See [memory pressure](../../tools/ix-build/reference.md#memory-pressure-and-measured-reservations)
+for window recovery and external sample fields.
+
 Tool manifest versions are minimums: an installed version at or above the pin passes, with SemVer prerelease ordering and build metadata ignored. Entries without `version` require only an executable on PATH; `check-install` never runs their help/version commands. Missing executables fail.
 
 An explicit `CARGO_TARGET_DIR` is preserved by `ix-build run` and the Cargo shim, is excluded from per-lease trimming, and is cleaned by worktree hygiene.

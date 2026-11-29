@@ -84,6 +84,10 @@ impl BlockReason {
             | "memory_available_floor"
             | "memory_pressure_full_avg60"
             | "memory_pressure_some_avg10"
+            | "psi_memory_full"
+            | "psi_memory_some"
+            | "swap_io_rate"
+            | "swap_io_warming_up"
             | "swap_used_fraction" => Some(Self::Memory),
             "disk_reserve" => Some(Self::TargetDisk),
             "host_load" => Some(Self::HostLoad),
@@ -591,6 +595,13 @@ pub(crate) mod tests {
     fn blocked_reason_mapping_is_closed_to_current_resource_checks() {
         for (source, expected) in [
             ("memory_reserve", Some(BlockReason::Memory)),
+            ("psi_memory_full", Some(BlockReason::Memory)),
+            ("psi_memory_some", Some(BlockReason::Memory)),
+            ("swap_io_rate", Some(BlockReason::Memory)),
+            ("swap_io_warming_up", Some(BlockReason::Memory)),
+            ("swap_used_fraction", Some(BlockReason::Memory)),
+            ("swap_occupied_quiet", None),
+            ("swap_activity_unavailable", None),
             ("disk_reserve", Some(BlockReason::TargetDisk)),
             ("host_load", Some(BlockReason::HostLoad)),
             ("host_sample_unavailable", Some(BlockReason::Probe)),

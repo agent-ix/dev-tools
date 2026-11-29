@@ -15,6 +15,12 @@ pub struct MemoryPressure {
     pub some_avg10: Option<f64>,
     /// Used swap divided by total swap; zero when swap is disabled.
     pub swap_used_fraction: Option<f64>,
+    /// Combined swap-in/out kernel pages per second; absent until a window completes.
+    #[serde(default)]
+    pub swap_io_rate: Option<f64>,
+    /// A readable paging source is collecting its first complete window.
+    #[serde(default)]
+    pub swap_io_window_pending: bool,
 }
 
 impl MemoryPressure {
@@ -26,6 +32,7 @@ impl MemoryPressure {
         self.full_avg60 = self.full_avg60.or(local.full_avg60);
         self.some_avg10 = self.some_avg10.or(local.some_avg10);
         self.swap_used_fraction = self.swap_used_fraction.or(local.swap_used_fraction);
+        self.swap_io_rate = self.swap_io_rate.or(local.swap_io_rate);
     }
 
     pub(crate) fn status(sample: Option<&Self>) -> &'static str {
@@ -102,8 +109,13 @@ impl MemoryPressure {
         Ok(result)
     }
 
-    pub(crate) fn block_reason(&self, policy: &crate::config::Config) -> Option<&'static str> {
-        self.checks(policy)
+    /// Implements: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-502.
+    pub(crate) fn block_reason(
+        &self,
+        policy: &crate::config::Config,
+        available: u64,
+    ) -> Option<&'static str> {
+        self.checks(policy, available)
             .into_iter()
             .find(|(_, value, limit)| {
                 value.is_some_and(|value| !value.is_finite() || value > *limit)
@@ -120,25 +132,42 @@ impl MemoryPressure {
         .into_iter()
         .all(|(value, max)| {
             value.is_none_or(|value| value.is_finite() && (0.0..=max).contains(&value))
-        })
+        }) && self
+            .swap_io_rate
+            .is_none_or(|value| value.is_finite() && value >= 0.0)
     }
 
-    fn checks(&self, policy: &crate::config::Config) -> [(&'static str, Option<f64>, f64); 3] {
+    fn checks(
+        &self,
+        policy: &crate::config::Config,
+        available: u64,
+    ) -> [(&'static str, Option<f64>, f64); 5] {
         [
             (
-                "memory_pressure_full_avg60",
+                "psi_memory_full",
                 self.full_avg60,
                 policy.memory_pressure_full_avg60_max,
             ),
             (
-                "memory_pressure_some_avg10",
+                "psi_memory_some",
                 self.some_avg10,
                 policy.memory_pressure_some_avg10_max,
             ),
             (
                 "swap_used_fraction",
-                self.swap_used_fraction,
+                self.swap_used_fraction
+                    .filter(|_| available < policy.memory_available_floor_bytes),
                 policy.swap_used_fraction_max,
+            ),
+            ("swap_io_rate", self.swap_io_rate, policy.swap_io_rate_max),
+            (
+                "swap_io_warming_up",
+                (self.swap_io_window_pending
+                    && self
+                        .swap_used_fraction
+                        .is_some_and(|v| v > policy.swap_used_fraction_max))
+                .then_some(1.0),
+                0.0,
             ),
         ]
     }
@@ -146,8 +175,9 @@ impl MemoryPressure {
     pub(crate) fn blockers(
         &self,
         policy: &crate::config::Config,
+        available: u64,
     ) -> Vec<ix_build::wire::BlockObservation> {
-        self.checks(policy)
+        self.checks(policy, available)
             .into_iter()
             .filter_map(|(reason, value, limit)| {
                 value
@@ -161,11 +191,67 @@ impl MemoryPressure {
             })
             .collect()
     }
+
+    /// Implements: FR-015-AC-8. Provenance: SWM-502.
+    pub(crate) fn warnings(
+        &self,
+        policy: &crate::config::Config,
+        available: u64,
+    ) -> Vec<ix_build::wire::BlockObservation> {
+        let Some(value) = self
+            .swap_used_fraction
+            .filter(|value| *value > policy.swap_used_fraction_max)
+        else {
+            return Vec::new();
+        };
+        if !self.blockers(policy, available).is_empty() {
+            return Vec::new();
+        }
+        vec![ix_build::wire::BlockObservation {
+            reason: if self.swap_io_rate.is_some() {
+                "swap_occupied_quiet"
+            } else {
+                "swap_activity_unavailable"
+            }
+            .into(),
+            value,
+            limit: policy.swap_used_fraction_max,
+            seconds: 0.0,
+        }]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trace: FR-005-AC-1, FR-005-AC-4, FR-015-AC-8. Provenance: SWM-502.
+    #[test]
+    fn swap_missing_activity_warns_and_occupancy_limit_can_disable_the_combined_gate() {
+        let mut policy = crate::config::Config::default();
+        let mut observed = MemoryPressure {
+            full_avg60: Some(0.0),
+            some_avg10: Some(0.0),
+            swap_used_fraction: Some(1.0),
+            ..MemoryPressure::default()
+        };
+        assert!(observed.blockers(&policy, u64::MAX).is_empty());
+        assert_eq!(
+            observed.warnings(&policy, u64::MAX)[0].reason,
+            "swap_activity_unavailable"
+        );
+        assert_eq!(
+            observed.block_reason(&policy, 0),
+            Some("swap_used_fraction")
+        );
+        policy.swap_used_fraction_max = 1.0;
+        assert!(observed.blockers(&policy, 0).is_empty());
+        assert!(observed.warnings(&policy, u64::MAX).is_empty());
+        for invalid in [f64::NAN, f64::INFINITY, -0.1] {
+            observed.swap_io_rate = Some(invalid);
+            assert!(!observed.valid());
+        }
+    }
 
     /// Trace: FR-005-AC-1, FR-005-AC-4
     #[test]
@@ -185,26 +271,22 @@ mod tests {
         assert_eq!(observed.some_avg10, Some(20.0));
         assert_eq!(observed.swap_used_fraction, Some(0.5));
         let mut policy = crate::config::Config::default();
-        assert!(observed.blockers(&policy).is_empty());
+        assert!(observed.blockers(&policy, 0).is_empty());
         policy.memory_pressure_full_avg60_max = 19.99;
         policy.memory_pressure_some_avg10_max = 19.99;
         policy.swap_used_fraction_max = 0.49;
         assert_eq!(
             observed
-                .blockers(&policy)
+                .blockers(&policy, 0)
                 .iter()
                 .map(|b| b.reason.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "memory_pressure_full_avg60",
-                "memory_pressure_some_avg10",
-                "swap_used_fraction"
-            ]
+            ["psi_memory_full", "psi_memory_some", "swap_used_fraction"]
         );
         policy.memory_pressure_full_avg60_max = 21.0;
         policy.memory_pressure_some_avg10_max = 21.0;
         policy.swap_used_fraction_max = 0.51;
-        assert!(observed.blockers(&policy).is_empty());
+        assert!(observed.blockers(&policy, 0).is_empty());
         Ok(())
     }
 

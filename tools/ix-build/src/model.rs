@@ -932,7 +932,10 @@ impl State {
                     config.memory_available_floor_bytes as f64,
                 );
             }
-            for block in sample.memory_pressure.blockers(config) {
+            for block in sample
+                .memory_pressure
+                .blockers(config, sample.memory_available_bytes)
+            {
                 add(&block.reason, block.value, block.limit);
             }
         } else {

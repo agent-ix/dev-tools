@@ -667,27 +667,58 @@ floor queues the request with `memory_available_floor`.
 On Linux, `/proc/pressure/memory` supplies memory PSI stall percentages.
 A request queues when `full avg60` exceeds
 `memory_pressure_full_avg60_max` (default 20), or `some avg10` exceeds
-`memory_pressure_some_avg10_max` (default 20). Swap use comes from
-`/proc/meminfo`; `swap_used_fraction_max` defaults to 0.5. A host without
-swap reports zero use. Equality passes all three pressure thresholds.
-Queued requests retain their identity and report the breached key in
-`blocked_reasons`, with its observed value and limit.
+`memory_pressure_some_avg10_max` (default 20). Their blocking reasons are
+`psi_memory_full` and `psi_memory_some`.
+
+Swap occupancy comes from `/proc/meminfo`; `swap_used_fraction_max` defaults
+to 0.5. Occupancy above this threshold blocks with `swap_used_fraction` only
+when available RAM is also below `memory_available_floor_bytes`. A host
+without swap reports zero occupancy. Setting the occupancy threshold to 1
+disables that combined gate; the independent RAM floor still applies.
+
+Paging activity comes from the increase in `/proc/vmstat` counters `pswpin`
+and `pswpout`. Their combined rate is measured in kernel pages per second.
+`swap_io_rate_max` defaults to 1024 pages/second and accepts finite,
+nonnegative values. `swap_io_window_ms` defaults to 10000 ms and accepts
+1000 through 60000 ms. Completed, consecutive windows supply the rate;
+equality passes each rate, occupancy, and PSI threshold. Active paging
+above the rate limit blocks with `swap_io_rate`, regardless of occupancy.
+
+The scheduler retains one window and its last completed rate in
+`swap-io.json` under the shared state directory. Status reads this history
+without writing it. Boot changes, counter decreases, clock rollback,
+window edits, and gaps exceeding the window plus 5000 ms restart measurement.
+High occupancy waits with `swap_io_warming_up` until the first window
+completes. PSI and the available-memory floor continue to apply during
+measurement. Queued requests retain their identity and expose active
+signals in `blocked_reasons`, with observed values and limits.
+
+Quiet high occupancy appears in `status.memory_pressure_warnings` as
+`swap_occupied_quiet`, with occupancy as `value` and its threshold as `limit`.
+Warnings never enter `blocked_reasons` or accumulate blocked-time metrics.
+If the paging interface is absent, high occupancy instead warns with
+`swap_activity_unavailable`; the combined occupancy/RAM gate still applies.
 
 Missing kernel PSI files skip those gates, including on macOS.
 `status.memory_pressure_status` explains whether PSI was observed or skipped.
 Malformed present telemetry blocks admission. External `sample_file` producers
-can supply a `memory_pressure` object with `full_avg60`, `some_avg10`, and
-`swap_used_fraction`. Missing readings are supplemented from local kernel
-interfaces. A gate is skipped only when its interface is unavailable.
+can supply a `memory_pressure` object with `full_avg60`, `some_avg10`,
+`swap_used_fraction`, and `swap_io_rate`. An externally supplied rate is
+authoritative and must be finite and nonnegative. Missing readings are
+supplemented from local kernel interfaces. `swap_io_window_pending` identifies
+an incomplete local window. An absent interface skips its gate.
 
 Each completed request contributes its observed peak command-tree RSS divided
 by its granted jobs, rounded upward. Admission uses the nearest-rank p95
 of recent per-job observations for the request's class, bounded below by
 its configured reservation. `memory_rss_window_requests` defaults to 20
 and accepts 1 through 1000. History survives request pruning and restarts.
-Pressure thresholds, the available-memory floor, and the history window are
+PSI, swap activity and occupancy thresholds, both measurement windows, and the available-memory floor are
 reread from policy for each admission decision. `policy show` lists their
-values and default/configured provenance. `status.memory_reserve_per_job_effective`
+values and default/configured provenance. Override each key in
+`~/.ix/ix-build/policy.json`, or with `policy set`. Existing values are
+preserved; new keys use defaults when omitted.
+`status.memory_reserve_per_job_effective`
 shows the resulting class reservations. Learning changes admission reservations;
 per-job hard limits keep their configured values.
 

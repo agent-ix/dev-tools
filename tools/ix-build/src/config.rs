@@ -238,8 +238,12 @@ pub struct Config {
     pub memory_pressure_full_avg60_max: f64,
     /// Maximum Linux memory PSI some avg10 percent for new leases.
     pub memory_pressure_some_avg10_max: f64,
-    /// Maximum fraction of swap used for new leases.
+    /// Swap occupancy threshold; blocks only together with RAM below the floor.
     pub swap_used_fraction_max: f64,
+    /// Maximum combined swap-in/out pages per second over a completed window.
+    pub swap_io_rate_max: f64,
+    /// Duration of each swap activity measurement window, in milliseconds.
+    pub swap_io_window_ms: u64,
     /// Minimum live available RAM required in either admission mode.
     pub memory_available_floor_bytes: u64,
     /// Recent completed requests per class used for nearest-rank p95 RSS.
@@ -330,6 +334,8 @@ impl Default for Config {
             memory_pressure_full_avg60_max: 20.0,
             memory_pressure_some_avg10_max: 20.0,
             swap_used_fraction_max: 0.5,
+            swap_io_rate_max: 1024.0,
+            swap_io_window_ms: 10_000,
             memory_available_floor_bytes: 8_000_000_000,
             memory_rss_window_requests: 20,
             memory_per_unit_bytes: 0,
@@ -552,6 +558,18 @@ impl Config {
             return Err(invalid(
                 "memory_rss_window_requests",
                 "must be between 1 and 1000",
+            ));
+        }
+        if !self.swap_io_rate_max.is_finite() || self.swap_io_rate_max < 0.0 {
+            return Err(invalid(
+                "swap_io_rate_max",
+                "must be finite and nonnegative",
+            ));
+        }
+        if !(1000..=60_000).contains(&self.swap_io_window_ms) {
+            return Err(invalid(
+                "swap_io_window_ms",
+                "must be between 1000 and 60000",
             ));
         }
         if self.hold_ms == 0 {
@@ -851,11 +869,14 @@ impl HostSample {
             if let Some(reason) = BlockReason::select(&reasons) {
                 return Some(reason.admission_reason());
             }
+            if let Some(reason) = self
+                .memory_pressure
+                .block_reason(config, self.memory_available_bytes)
+            {
+                return Some(reason);
+            }
             if self.memory_available_bytes < config.memory_available_floor_bytes {
                 return Some("memory_available_floor");
-            }
-            if let Some(reason) = self.memory_pressure.block_reason(config) {
-                return Some(reason);
             }
             if config.memory_admission == MemoryAdmissionMode::LiveAvailable {
                 let needed = u64::from(leased)
@@ -1182,6 +1203,8 @@ mod tests {
                 full_avg60: Some(0.0),
                 some_avg10: Some(0.0),
                 swap_used_fraction: Some(0.0),
+                swap_io_rate: Some(0.0),
+                swap_io_window_pending: false,
             },
             load_one: f64::MAX,
         };
@@ -1257,7 +1280,7 @@ mod tests {
         assert_eq!(sample.memory_pressure.swap_used_fraction, Some(0.8));
         assert_eq!(
             sample.block_reason(&policy, 100, 0, 1),
-            Some("memory_pressure_full_avg60")
+            Some("psi_memory_full")
         );
         std::fs::write(&path, serde_json::to_vec(&sample)?)?;
         let same = policy.sample_with_readers(
