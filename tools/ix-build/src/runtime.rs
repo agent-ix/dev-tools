@@ -2785,7 +2785,7 @@ fn start_command(
         let cache_launch = if prepared_cache.enabled_for(&config.cache) {
             crate::cache_publish::launch(
                 store,
-                request,
+                &request,
                 config,
                 prepared_cache
                     .binary()

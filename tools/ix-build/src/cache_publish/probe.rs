@@ -124,7 +124,10 @@ pub(super) fn run(path: &Path) -> Result<i32> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, cancelled.clone())?;
     // Keep child exits waitable even if the supervising shell ignored SIGCHLD.
     // This handler observes the signal but never reaps the pinned leader.
-    signal_hook::flag::register(signal_hook::consts::SIGCHLD, Arc::new(AtomicBool::new(false)))?;
+    signal_hook::flag::register(
+        signal_hook::consts::SIGCHLD,
+        Arc::new(AtomicBool::new(false)),
+    )?;
     let input = std::io::stdin();
     nix::fcntl::fcntl(
         &input,
