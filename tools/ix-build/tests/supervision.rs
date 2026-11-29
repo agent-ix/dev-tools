@@ -2539,3 +2539,25 @@ fn nested_gate_reuses_one_lease_and_streams_both_outputs() -> TestResult {
     assert_eq!(report["used_units"], 0);
     Ok(())
 }
+
+/// Trace: FR-005-AC-4. Provenance: SWM-561.
+#[test]
+fn status_exits_cleanly_when_downstream_stdout_is_closed() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let (reader, writer) = nix::unistd::pipe()?;
+    drop(reader);
+    let output = harness
+        .cli()
+        .arg("status")
+        .stdout(Stdio::from(writer))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("IB_STATE_UNAVAILABLE"), "{stderr}");
+    Ok(())
+}

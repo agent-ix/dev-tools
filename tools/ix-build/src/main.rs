@@ -507,7 +507,10 @@ fn execute(cli: Cli) -> Result<i32> {
             wait_and_report(&store, &id, workers)
         }
         Action::Status => {
-            println!("{}", serde_json::to_string(&runtime::status(&store)?)?);
+            write_stdout(format_args!(
+                "{}\n",
+                serde_json::to_string(&runtime::status(&store)?)?
+            ))?;
             Ok(0)
         }
         Action::Queue { command } => {
@@ -584,6 +587,17 @@ fn execute(cli: Cli) -> Result<i32> {
             watchdog::run(&store, &RequestId(request), generation)?;
             Ok(0)
         }
+    }
+}
+
+/// A downstream reader ending its input is a successful end of a status stream.
+/// Provenance: SWM-561. Implements: FR-005-AC-4.
+fn write_stdout(arguments: std::fmt::Arguments<'_>) -> Result<()> {
+    use std::io::Write;
+    match std::io::stdout().lock().write_fmt(arguments) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
