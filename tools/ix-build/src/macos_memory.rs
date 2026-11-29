@@ -49,14 +49,15 @@ pub(crate) fn parse_vm_stat(text: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const DRACO: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 12207.\nPages active: 1000000.\nPages inactive: 1220703.\nPages speculative: 0.\nPages wired down: 300000.\nPages purgeable: 6104.\nPages occupied by compressor: 1000000.\n";
+    const RECLAIMABLE_PAGES: &str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 12207.\nPages active: 1000000.\nPages inactive: 1220703.\nPages speculative: 0.\nPages wired down: 300000.\nPages purgeable: 6104.\nPages occupied by compressor: 1000000.\n";
 
     /// Trace: FR-005-AC-1. Provenance: SWM-529.
     #[test]
     fn vm_stat_counts_reclaimable_pages_using_kernel_page_size() -> Result<()> {
         // Incident fixture: 0.2 GB free + 20 GB inactive + 0.1 GB purgeable.
-        assert_eq!(parse_vm_stat(DRACO)?, 20_300_005_376);
-        let speculative = DRACO.replace("Pages speculative: 0.", "Pages speculative: 123.");
+        assert_eq!(parse_vm_stat(RECLAIMABLE_PAGES)?, 20_300_005_376);
+        let speculative =
+            RECLAIMABLE_PAGES.replace("Pages speculative: 0.", "Pages speculative: 123.");
         assert_eq!(parse_vm_stat(&speculative)?, 20_300_005_376 + 123 * 16384);
         let small_pages = speculative.replace("16384 bytes", "4096 bytes");
         assert_eq!(parse_vm_stat(&small_pages)?, (1_239_014 + 123) * 4096);
@@ -68,18 +69,18 @@ mod tests {
     fn vm_stat_missing_malformed_and_overflowing_readings_are_errors() {
         for text in [
             String::new(),
-            DRACO.replace("16384 bytes", "0 bytes"),
-            DRACO.replace("Pages inactive: 1220703.\n", ""),
-            DRACO.replace("1220703.", "unreadable"),
-            DRACO.replace("1220703.", "18446744073709551615."),
-            DRACO.replace("16384 bytes", "18446744073709551615 bytes"),
-            format!("{DRACO}Pages free: 1.\n"),
+            RECLAIMABLE_PAGES.replace("16384 bytes", "0 bytes"),
+            RECLAIMABLE_PAGES.replace("Pages inactive: 1220703.\n", ""),
+            RECLAIMABLE_PAGES.replace("1220703.", "unreadable"),
+            RECLAIMABLE_PAGES.replace("1220703.", "18446744073709551615."),
+            RECLAIMABLE_PAGES.replace("16384 bytes", "18446744073709551615 bytes"),
+            format!("{RECLAIMABLE_PAGES}Pages free: 1.\n"),
         ] {
             assert!(parse_vm_stat(&text).is_err(), "accepted {text:?}");
         }
         assert_eq!(
             parse_vm_stat(
-                &DRACO
+                &RECLAIMABLE_PAGES
                     .replace("12207.", "0.")
                     .replace("1220703.", "0.")
                     .replace("6104.", "0.")

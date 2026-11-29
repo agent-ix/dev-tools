@@ -97,7 +97,7 @@
     },
     {
       "id": 2,
-      "title": "Kache up",
+      "title": "Kache availability and observation",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -114,6 +114,11 @@
           "refId": "A",
           "expr": "ix_kache_up{host=~\"$host\"} and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"}",
           "legendFormat": "{{host}} {{store}}"
+        },
+        {
+          "refId": "B",
+          "expr": "ix_kache_observation_ok{host=~\"$host\"} and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"}",
+          "legendFormat": "{{host}} observation {{reason}}"
         }
       ],
       "fieldConfig": {
@@ -590,6 +595,34 @@
       "fieldConfig": {
         "defaults": {
           "unit": "percent"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 100,
+      "title": "Kache observation age",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 99,
+        "w": 24,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ix_kache_observation_age_seconds{host=~\"$host\"} and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"}",
+          "legendFormat": "{{host}} observation age"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
         },
         "overrides": []
       }

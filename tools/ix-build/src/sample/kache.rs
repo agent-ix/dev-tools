@@ -15,7 +15,32 @@ use std::time::{Duration, Instant};
 const LIMIT: u64 = 1_048_576;
 const EXPLAIN_OUTPUT_LIMIT: u64 = 8 * 1_048_576;
 const FULL_OUTPUT_LIMIT: u64 = 8 * LIMIT;
+#[cfg(test)]
 const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LastGood {
+    host: String,
+    binary: PathBuf,
+    role: String,
+    observed_at_ms: u64,
+    daemon_seen: bool,
+    exposition: String,
+}
+
+fn last_good(path: &Path, host: &str, binary: &Path, role: &str) -> Option<LastGood> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())
+        .open(path.with_extension("last-good.json"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() || file.metadata().ok()?.len() > FULL_OUTPUT_LIMIT {
+        return None;
+    }
+    let good: LastGood = serde_json::from_reader(file.take(FULL_OUTPUT_LIMIT)).ok()?;
+    (good.host == host && good.binary == binary && good.role == role).then_some(good)
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +107,7 @@ pub(super) fn append_with_binary(
         ledger_path,
         binary.as_deref(),
         expectation_override(),
-        Instant::now() + TIMEOUT,
+        Instant::now() + Duration::from_millis(policy.observation_timeout_ms),
         policy,
     );
 }
@@ -118,7 +143,64 @@ fn append_for_policy(
         deadline,
         policy,
     );
+    let failure = result.as_ref().err().map(|error| match error.code {
+        ErrorCode::ObservationDeadline => "deadline",
+        ErrorCode::ObservationLockBusy => "lock_busy",
+        _ => "kache_error",
+    });
     settle_observation(&mut observed, result, host, known_store);
+    let good = last_good(ledger_path, host, binary, policy.role_label());
+    if failure.is_some()
+        && let Some(good) = &good
+    {
+        observed = good.exposition.clone();
+        daemon_seen = good.daemon_seen;
+    }
+    // Always replace probe health; retained cache series do not imply freshness.
+    observed = observed
+        .lines()
+        .filter(|line| {
+            !line.starts_with("ix_kache_scrape_error{")
+                && !line.starts_with("# HELP ix_kache_scrape_error ")
+                && !line.starts_with("# TYPE ix_kache_scrape_error ")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    emit(
+        &mut observed,
+        "scrape_error",
+        "gauge",
+        host,
+        "",
+        "",
+        u8::from(failure.is_some()),
+    );
+    emit(
+        &mut observed,
+        "observation_ok",
+        "gauge",
+        host,
+        "",
+        &format!(",reason=\"{}\"", failure.unwrap_or("none")),
+        u8::from(failure.is_none()),
+    );
+    let age = good
+        .as_ref()
+        .and_then(|good| {
+            crate::runtime::now_ms()
+                .ok()
+                .map(|now| now.saturating_sub(good.observed_at_ms) as f64 / 1000.0)
+        })
+        .unwrap_or(-1.0);
+    emit(
+        &mut observed,
+        "observation_age_seconds",
+        "gauge",
+        host,
+        "",
+        "",
+        age,
+    );
     text.push_str(&with_role(&observed, policy.role_label()));
     text.push_str(&format!("# HELP ix_kache_daemon_expected This host expects a kache daemon.\n# TYPE ix_kache_daemon_expected gauge\nix_kache_daemon_expected{{host=\"{}\"}} {}\n", crate::metrics::escape_label(host), u8::from(expected.unwrap_or(daemon_seen))));
 }
@@ -126,7 +208,6 @@ fn append_for_policy(
 fn settle_observation(observed: &mut String, result: Result<()>, host: &str, store: &str) {
     if result.is_err() {
         observed.clear();
-        emit(observed, "up", "gauge", host, store, "", 0);
         emit(observed, "scrape_error", "gauge", host, store, "", 1);
     }
 }
@@ -186,7 +267,10 @@ fn command_with_limit(
     limit: u64,
 ) -> Result<Value> {
     if Instant::now() >= deadline {
-        return Err(unavailable());
+        return Err(Error::new(
+            ErrorCode::ObservationDeadline,
+            "kache observation deadline exceeded",
+        ));
     }
     let mut command = Command::new(binary);
     command
@@ -224,7 +308,10 @@ fn command_with_limit(
         let mut buffer = [0; 8192];
         loop {
             if Instant::now() >= deadline {
-                return Err(unavailable());
+                return Err(Error::new(
+                    ErrorCode::ObservationDeadline,
+                    "kache observation deadline exceeded",
+                ));
             }
             match stdout.read(&mut buffer) {
                 Ok(0) => {
@@ -293,6 +380,12 @@ fn observe(
     deadline: Instant,
     policy: &crate::config::CachePolicy,
 ) -> Result<()> {
+    if Instant::now() >= deadline {
+        return Err(Error::new(
+            ErrorCode::ObservationDeadline,
+            "kache observation deadline exceeded",
+        ));
+    }
     if !binary.is_absolute() {
         return Err(unavailable());
     }
@@ -325,6 +418,18 @@ fn observe(
     );
     *daemon_seen = ledger.daemon_seen;
     crate::metrics::write_atomic(path, &serde_json::to_string(&ledger)?)?;
+    let good = LastGood {
+        host: host.into(),
+        binary: binary.into(),
+        role: policy.role_label().into(),
+        observed_at_ms: crate::runtime::now_ms()?,
+        daemon_seen: ledger.daemon_seen,
+        exposition: text.clone(),
+    };
+    crate::metrics::write_atomic(
+        &path.with_extension("last-good.json"),
+        &serde_json::to_string(&good)?,
+    )?;
     Ok(())
 }
 
@@ -340,7 +445,16 @@ fn read_ledger(path: &Path) -> Result<(std::fs::File, Ledger)> {
     if !lock.metadata()?.is_file() {
         return Err(unavailable());
     }
-    lock.try_lock().map_err(|_| unavailable())?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(Error::new(
+                ErrorCode::ObservationLockBusy,
+                "kache observation lock busy",
+            ));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
     let ledger = match OpenOptions::new()
         .read(true)
         .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits() | nix::fcntl::OFlag::O_NONBLOCK.bits())

@@ -116,18 +116,41 @@
       "name": "durable queue hold alerts only after its bound",
       "interval": "1m",
       "input_series": [
-        {"series": "ix_build_queue_paused{host=\"fixture\"}", "values": "1+0x10"},
-        {"series": "ix_build_queue_hold_age_seconds{host=\"fixture\"}", "values": "0+60x10"},
-        {"series": "ix_build_queue_hold_alert_after_seconds{host=\"fixture\"}", "values": "120+0x10"}
+        {
+          "series": "ix_build_queue_paused{host=\"fixture\"}",
+          "values": "1+0x10"
+        },
+        {
+          "series": "ix_build_queue_hold_age_seconds{host=\"fixture\"}",
+          "values": "0+60x10"
+        },
+        {
+          "series": "ix_build_queue_hold_alert_after_seconds{host=\"fixture\"}",
+          "values": "120+0x10"
+        }
       ],
       "alert_rule_test": [
-        {"eval_time": "1m", "alertname": "IxBuildQueueHoldOverdue", "exp_alerts": []},
-        {"eval_time": "4m", "alertname": "IxBuildQueueHoldOverdue", "exp_alerts": [
-          {"exp_labels": {"host": "fixture", "severity": "warning"}, "exp_annotations": {
-            "summary": "Build admission hold overdue on fixture",
-            "description": "Admission is held past its configured deadline. Inspect status and use queue resume after resolving the cause."
-          }}
-        ]}
+        {
+          "eval_time": "1m",
+          "alertname": "IxBuildQueueHoldOverdue",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "4m",
+          "alertname": "IxBuildQueueHoldOverdue",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "host": "fixture",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Build admission hold overdue on fixture",
+                "description": "Admission is held past its configured deadline. Inspect status and use queue resume after resolving the cause."
+              }
+            }
+          ]
+        }
       ]
     },
     {
@@ -835,6 +858,10 @@
         {
           "series": "ix_kache_daemon_expected{host=\"host_b\"}",
           "values": "1+0x120"
+        },
+        {
+          "series": "ix_kache_observation_ok{host=\"host_b\",reason=\"lock_busy\"}",
+          "values": "0+0x120"
         }
       ],
       "alert_rule_test": [
@@ -916,7 +943,7 @@
                 "severity": "warning"
               },
               "exp_annotations": {
-                "summary": "Kache unavailable while this host expects its daemon"
+                "summary": "Kache observation failing while this host expects its daemon"
               }
             }
           ]
@@ -1214,6 +1241,116 @@
           "eval_time": "20m",
           "alertname": "IxBuildVersionSkew",
           "exp_alerts": []
+        }
+      ]
+    },
+    {
+      "name": "missed observation retains up and store without a false daemon-down alert",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "ix_kache_up{host=\"host_b\",store=\"local\"}",
+          "values": "1+0x30"
+        },
+        {
+          "series": "ix_kache_store_bytes{host=\"host_b\",store=\"local\"}",
+          "values": "80+0x30"
+        },
+        {
+          "series": "ix_kache_daemon_expected{host=\"host_b\"}",
+          "values": "1+0x30"
+        },
+        {
+          "series": "ix_kache_observation_ok{host=\"host_b\",reason=\"deadline\"}",
+          "values": "0+0x30"
+        },
+        {
+          "series": "ix_kache_observation_age_seconds{host=\"host_b\"}",
+          "values": "0+60x30"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "20m",
+          "alertname": "KacheScrapeFailing",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "host": "host_b",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Kache observation failing while this host expects its daemon"
+              }
+            }
+          ]
+        },
+        {
+          "eval_time": "20m",
+          "alertname": "KacheDaemonDown",
+          "exp_alerts": []
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "ix_kache_store_bytes",
+          "eval_time": "20m",
+          "exp_samples": [
+            {
+              "labels": "{__name__=\"ix_kache_store_bytes\",host=\"host_b\",store=\"local\"}",
+              "value": 80
+            }
+          ]
+        },
+        {
+          "expr": "ix_kache_observation_age_seconds",
+          "eval_time": "20m",
+          "exp_samples": [
+            {
+              "labels": "{__name__=\"ix_kache_observation_age_seconds\",host=\"host_b\"}",
+              "value": 1200
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "successful down observation alerts only daemon-down",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "ix_kache_up{host=\"host_b\",store=\"local\"}",
+          "values": "0+0x30"
+        },
+        {
+          "series": "ix_kache_daemon_expected{host=\"host_b\"}",
+          "values": "1+0x30"
+        },
+        {
+          "series": "ix_kache_observation_ok{host=\"host_b\",reason=\"none\"}",
+          "values": "1+0x30"
+        }
+      ],
+      "alert_rule_test": [
+        {
+          "eval_time": "20m",
+          "alertname": "KacheScrapeFailing",
+          "exp_alerts": []
+        },
+        {
+          "eval_time": "20m",
+          "alertname": "KacheDaemonDown",
+          "exp_alerts": [
+            {
+              "exp_labels": {
+                "host": "host_b",
+                "severity": "warning"
+              },
+              "exp_annotations": {
+                "summary": "Kache daemon confirmed down by a successful observation"
+              }
+            }
+          ]
         }
       ]
     }

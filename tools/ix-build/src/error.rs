@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 /// Stable error discriminants, independent of diagnostic text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
+    /// The bounded cache observation exhausted its deadline.
+    ObservationDeadline,
+    /// Another observer owns the cache observation ledger.
+    ObservationLockBusy,
     /// An explicit state-machine transition is illegal.
     Transition,
     /// Store data requires a newer reader protocol.

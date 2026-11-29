@@ -297,6 +297,8 @@ fn telemetry_every_dashboard_question_matches_hand_written_replay_values() -> Re
             "ix_kache:evicted_bytes_1h",
             "ix_kache:permit_wait_share",
             "ix_kache_up",
+            "ix_kache_observation_ok",
+            "ix_kache_observation_age_seconds",
         ]
         .map(str::to_owned),
     );

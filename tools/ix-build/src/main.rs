@@ -408,7 +408,10 @@ fn execute(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
         if matches!(&cli.command, Action::MetricsCollect) {
-            let sampling_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let started = std::time::Instant::now();
+            let policy = config::Config::read(&config)?;
+            let sampling_deadline =
+                started + std::time::Duration::from_millis(policy.cache.observation_timeout_ms);
             let store = store::Store::open_existing(&state, &config)?;
             print!("{}", runtime::metrics_before(&store, sampling_deadline)?);
             return Ok(0);
