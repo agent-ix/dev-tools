@@ -540,6 +540,7 @@ impl Ledger {
         let mut active_memory = BTreeMap::<(&str, &str), (u64, u64)>::new();
         if let Some(head) = state.next(config, clock) {
             let reservation = crate::runtime::admission_reservation(
+                state,
                 head,
                 config,
                 state.used().saturating_add(head.units),

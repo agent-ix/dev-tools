@@ -204,7 +204,7 @@ impl Store {
                 let mut bytes = Vec::new();
                 file.take(limit).read_to_end(&mut bytes)?;
                 if name == "state.json" {
-                    check_state_header(&bytes, 2)?;
+                    check_state_header(&bytes, 3)?;
                 }
                 Ok(Some(serde_json::from_slice(&bytes)?))
             }
@@ -226,7 +226,7 @@ impl Store {
         {
             let mut state = snapshot.state;
             state.metrics = snapshot.metrics;
-            check_version(state.schema_version, state.min_reader_version, 2)?;
+            check_version(state.schema_version, state.min_reader_version, 3)?;
             if state.host != config.host {
                 return Err(Error::new(
                     ErrorCode::State,
@@ -255,12 +255,13 @@ impl Store {
                     next_sequence: 1,
                     next_event: 1,
                     pruned_events: 0,
+                    memory_history: Default::default(),
                     metrics: Default::default(),
                     requests: Vec::new(),
                     events: Vec::new(),
                 },
             };
-            check_version(state.schema_version, state.min_reader_version, 2)?;
+            check_version(state.schema_version, state.min_reader_version, 3)?;
             if state.host != config.host {
                 return Err(Error::new(
                     ErrorCode::State,
@@ -397,7 +398,7 @@ impl Store {
                 }
                 let mut bytes = Vec::new();
                 file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
-                check_state_header(&bytes, 2)?;
+                check_state_header(&bytes, 3)?;
                 serde_json::from_slice(&bytes)?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => State {
@@ -411,13 +412,14 @@ impl Store {
                 next_sequence: 1,
                 next_event: 1,
                 pruned_events: 0,
+                memory_history: Default::default(),
                 metrics: crate::metrics::MetricsState::default(),
                 requests: Vec::new(),
                 events: Vec::new(),
             },
             Err(error) => return Err(error.into()),
         };
-        check_version(state.schema_version, state.min_reader_version, 2)?;
+        check_version(state.schema_version, state.min_reader_version, 3)?;
         if state.host != config.host {
             return Err(Error::new(
                 ErrorCode::State,
@@ -425,7 +427,7 @@ impl Store {
             ));
         }
         state.schema_version = 2;
-        state.min_reader_version = 2;
+        state.min_reader_version = 3;
         let coexisting = self.coexisting()?;
         let mut extensions = coexisting
             .then(|| coexistence::Extensions::load(self, &state))
@@ -749,7 +751,7 @@ mod version_tests {
         store.transaction(|_, _| Ok(()))?;
         let mut cache: serde_json::Value =
             serde_json::from_slice(&std::fs::read(store.path.join("snapshot.json"))?)?;
-        cache["state"]["min_reader_version"] = 3.into();
+        cache["state"]["min_reader_version"] = 4.into();
         std::fs::write(
             store.path.join("snapshot.json"),
             serde_json::to_vec(&cache)?,

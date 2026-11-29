@@ -20,6 +20,7 @@ fn stable_boot_identity_prevents_timestamp_drift_from_expiring_live_leases() {
 pub(crate) fn policy() -> Config {
     let mut config = Config::default();
     config.host = "test-host".into();
+    config.memory_available_floor_bytes = 0;
     config.capacity_units = 2;
     config.maximum_units = 4;
     config.memory_per_unit_bytes = 100;
@@ -41,6 +42,11 @@ fn sample() -> HostSample {
         observed_at_ms: 500,
         memory_available_bytes: 10_000,
         disk_available_bytes: 10_000,
+        memory_pressure: crate::memory_pressure::MemoryPressure {
+            full_avg60: Some(0.0),
+            some_avg10: Some(0.0),
+            swap_used_fraction: Some(0.0),
+        },
         load_one: 0.0,
     }
 }
@@ -55,6 +61,7 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         command_started_clock_ms: None,
         blocked_at_clock_ms: None,
         active_blocked_reasons: Vec::new(),
+        peak_rss_bytes: None,
         measured_memory_bytes: None,
         pid_namespace: None,
         id: RequestId(format!("r{sequence}")),
@@ -108,6 +115,7 @@ fn state(requests: Vec<Request>) -> State {
         next_sequence: 100,
         next_event: 1,
         pruned_events: 0,
+        memory_history: Default::default(),
         metrics: MetricsState::default(),
         requests,
         events: Vec::new(),

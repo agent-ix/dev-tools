@@ -190,6 +190,16 @@ pub struct Config {
     pub max_queued_per_owner: Option<u32>,
     /// Maximum explicit request memory; absent uses half the admission budget.
     pub max_request_memory: Option<u64>,
+    /// Maximum Linux memory PSI full avg60 percent for new leases.
+    pub memory_pressure_full_avg60_max: f64,
+    /// Maximum Linux memory PSI some avg10 percent for new leases.
+    pub memory_pressure_some_avg10_max: f64,
+    /// Maximum fraction of swap used for new leases.
+    pub swap_used_fraction_max: f64,
+    /// Minimum live available RAM required in either admission mode.
+    pub memory_available_floor_bytes: u64,
+    /// Recent completed requests per class used for nearest-rank p95 RSS.
+    pub memory_rss_window_requests: usize,
     /// Memory budget charged for each resource unit.
     pub memory_per_unit_bytes: u64,
     /// Free memory kept outside build leases.
@@ -273,6 +283,11 @@ impl Default for Config {
             maximum_units: 1,
             max_queued_per_owner: None,
             max_request_memory: None,
+            memory_pressure_full_avg60_max: 20.0,
+            memory_pressure_some_avg10_max: 20.0,
+            swap_used_fraction_max: 0.5,
+            memory_available_floor_bytes: 8_000_000_000,
+            memory_rss_window_requests: 20,
             memory_per_unit_bytes: 0,
             memory_reserve_bytes,
             disk_reserve_bytes: 0,
@@ -451,6 +466,32 @@ impl Config {
                 "must be positive and fit the priority range",
             ));
         }
+        for (key, value, maximum) in [
+            (
+                "memory_pressure_full_avg60_max",
+                self.memory_pressure_full_avg60_max,
+                100.0,
+            ),
+            (
+                "memory_pressure_some_avg10_max",
+                self.memory_pressure_some_avg10_max,
+                100.0,
+            ),
+            ("swap_used_fraction_max", self.swap_used_fraction_max, 1.0),
+        ] {
+            if !value.is_finite() || !(0.0..=maximum).contains(&value) {
+                return Err(invalid(
+                    key,
+                    "must be finite and within the measurement range",
+                ));
+            }
+        }
+        if !(1..=1000).contains(&self.memory_rss_window_requests) {
+            return Err(invalid(
+                "memory_rss_window_requests",
+                "must be between 1 and 1000",
+            ));
+        }
         if self.hold_ms == 0 {
             return Err(invalid("hold_ms", "must be positive"));
         }
@@ -602,9 +643,23 @@ impl Config {
         now: u64,
         read_memory: impl FnOnce() -> Result<u64>,
     ) -> Result<HostSample> {
+        self.sample_with_readers(now, read_memory, || {
+            crate::memory_pressure::MemoryPressure::read(Path::new("/proc"))
+        })
+    }
+
+    fn sample_with_readers(
+        &self,
+        now: u64,
+        read_memory: impl FnOnce() -> Result<u64>,
+        read_pressure: impl FnOnce() -> Result<crate::memory_pressure::MemoryPressure>,
+    ) -> Result<HostSample> {
         if let Some(path) = &self.sample_file {
-            let sample: HostSample =
+            let mut sample: HostSample =
                 serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+            if !sample.memory_pressure.complete() {
+                sample.memory_pressure.supplement(read_pressure()?);
+            }
             return Ok(sample);
         }
         let path = self.disk_path.canonicalize()?;
@@ -622,6 +677,7 @@ impl Config {
             memory_available_bytes,
             disk_available_bytes: disk.available_space(),
             load_one: System::load_average().one,
+            memory_pressure: read_pressure()?,
         })
     }
 }
@@ -649,6 +705,9 @@ fn available_memory() -> Result<u64> {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostSample {
+    /// Kernel stall and swap measurements; absent fields skip unavailable gates.
+    #[serde(default)]
+    pub memory_pressure: crate::memory_pressure::MemoryPressure,
     /// Host identity must match the configured host.
     pub host: String,
     /// Unix UTC timestamp in milliseconds.
@@ -710,7 +769,8 @@ impl HostSample {
         leased: u32,
         requested: u32,
     ) -> Option<&'static str> {
-        let sample_is_invalid = self.host != config.host
+        let sample_is_invalid = !self.memory_pressure.valid()
+            || self.host != config.host
             || self.observed_at_ms > now
             || now.saturating_sub(self.observed_at_ms) > SAMPLE_MAX_AGE_MS;
         let mut reasons = Vec::with_capacity(4);
@@ -725,6 +785,15 @@ impl HostSample {
             }
             if self.disk_available_bytes < config.disk_reserve_bytes {
                 reasons.push(BlockReason::TargetDisk);
+            }
+            if let Some(reason) = BlockReason::select(&reasons) {
+                return Some(reason.admission_reason());
+            }
+            if self.memory_available_bytes < config.memory_available_floor_bytes {
+                return Some("memory_available_floor");
+            }
+            if let Some(reason) = self.memory_pressure.block_reason(config) {
+                return Some(reason);
             }
             if config.memory_admission == MemoryAdmissionMode::LiveAvailable {
                 let needed = u64::from(leased)
@@ -876,6 +945,7 @@ mod tests {
     fn config() -> Result<Config> {
         let mut config: Config = serde_json::from_str(include_str!("../policy.example.json"))?;
         config.memory_admission = MemoryAdmissionMode::LiveAvailable;
+        config.memory_available_floor_bytes = 0;
         Ok(config)
     }
 
@@ -1046,6 +1116,11 @@ mod tests {
             observed_at_ms: 100,
             memory_available_bytes: 0,
             disk_available_bytes: 0,
+            memory_pressure: crate::memory_pressure::MemoryPressure {
+                full_avg60: Some(0.0),
+                some_avg10: Some(0.0),
+                swap_used_fraction: Some(0.0),
+            },
             load_one: f64::MAX,
         };
         sample.host = "different-host".to_owned();
@@ -1089,5 +1164,57 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+    /// Trace: FR-005-AC-1, FR-005-AC-4
+    #[test]
+    fn external_samples_supplement_missing_pressure_from_the_local_kernel_fixture() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join("pressure"))?;
+        std::fs::write(
+            root.path().join("pressure/memory"),
+            "some avg10=30 avg60=0\nfull avg10=0 avg60=40\n",
+        )?;
+        std::fs::write(
+            root.path().join("meminfo"),
+            "SwapTotal: 1000 kB\nSwapFree: 200 kB\n",
+        )?;
+        let path = root.path().join("sample.json");
+        std::fs::write(&path, br#"{"host":"fixture","observed_at_ms":100,"memory_available_bytes":9000000000,"disk_available_bytes":100000000000,"load_one":0}"#)?;
+        let policy = Config {
+            host: "fixture".into(),
+            sample_file: Some(path.clone()),
+            ..Config::default()
+        };
+        let sample = policy.sample_with_readers(
+            100,
+            || panic!("external RAM is authoritative"),
+            || crate::memory_pressure::MemoryPressure::read(root.path()),
+        )?;
+        assert_eq!(sample.memory_pressure.full_avg60, Some(40.0));
+        assert_eq!(sample.memory_pressure.some_avg10, Some(30.0));
+        assert_eq!(sample.memory_pressure.swap_used_fraction, Some(0.8));
+        assert_eq!(
+            sample.block_reason(&policy, 100, 0, 1),
+            Some("memory_pressure_full_avg60")
+        );
+        std::fs::write(&path, serde_json::to_vec(&sample)?)?;
+        let same = policy.sample_with_readers(
+            100,
+            || panic!("external RAM"),
+            || panic!("complete external pressure is authoritative"),
+        )?;
+        assert_eq!(same.memory_pressure.full_avg60, Some(40.0));
+        let absent = tempfile::tempdir()?;
+        std::fs::write(&path, br#"{"host":"fixture","observed_at_ms":100,"memory_available_bytes":9000000000,"disk_available_bytes":100000000000,"load_one":0}"#)?;
+        let sample = policy.sample_with_readers(
+            100,
+            || panic!("external RAM"),
+            || crate::memory_pressure::MemoryPressure::read(absent.path()),
+        )?;
+        assert_eq!(
+            crate::memory_pressure::MemoryPressure::status(Some(&sample.memory_pressure)),
+            "skipped: kernel memory PSI interface absent from sample"
+        );
+        Ok(())
     }
 }

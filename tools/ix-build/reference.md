@@ -549,3 +549,77 @@ Store garbage collection and target deletion reclaim different references to clo
 The build reads Git metadata or accepts `IX_BUILD_COMMIT` and `IX_BUILD_DIRTY` from the build environment.
 Use a full commit SHA and true/false dirty value for release builds. Unavailable or invalid commit provenance becomes unknown and dirty=true.
 The installed executable performs no Git call for provenance. Version-skew detection compares compiled commit, dirty state, and package version.
+
+## Memory pressure and measured reservations
+
+Admission checks live available RAM in both memory modes. The default
+`memory_available_floor_bytes` is 8000000000 (8 GB). A sample below that
+floor queues the request with `memory_available_floor`.
+
+On Linux, `/proc/pressure/memory` supplies memory PSI stall percentages.
+A request queues when `full avg60` exceeds
+`memory_pressure_full_avg60_max` (default 20), or `some avg10` exceeds
+`memory_pressure_some_avg10_max` (default 20). Swap use comes from
+`/proc/meminfo`; `swap_used_fraction_max` defaults to 0.5. A host without
+swap reports zero use. Equality passes all three pressure thresholds.
+Queued requests retain their identity and report the breached key in
+`blocked_reasons`, with its observed value and limit.
+
+Missing kernel PSI files skip those gates, including on macOS.
+`status.memory_pressure_status` explains whether PSI was observed or skipped.
+Malformed present telemetry blocks admission. External `sample_file` producers
+can supply a `memory_pressure` object with `full_avg60`, `some_avg10`, and
+`swap_used_fraction`. Missing readings are supplemented from local kernel
+interfaces. A gate is skipped only when its interface is unavailable.
+
+Each completed request contributes its observed peak command-tree RSS divided
+by its granted jobs, rounded upward. Admission uses the nearest-rank p95
+of recent per-job observations for the request's class, bounded below by
+its configured reservation. `memory_rss_window_requests` defaults to 20
+and accepts 1 through 1000. History survives request pruning and restarts.
+Pressure thresholds, the available-memory floor, and the history window are
+reread from policy for each admission decision. `policy show` lists their
+values and default/configured provenance. `status.memory_reserve_per_job_effective`
+shows the resulting class reservations. Learning changes admission reservations;
+per-job hard limits keep their configured values.
+
+## Aggregate build memory confinement
+
+Linux leases use a common user systemd slice for their durable state store.
+The slice has `MemoryMax=memory_budget_bytes`. Each lease's scope retains its
+own `MemoryMax` and `MemorySwapMax=0`. Slice names include the store identity,
+so an isolated state store cannot change a live store's ceiling.
+The runner updates the slice budget before launching each scoped command.
+`status` reports the slice name, budget, and enforcement status; each lease
+records the slice limit applied when it started.
+
+When user systemd scopes or the slice are unavailable, `on_missing_cgroup`
+selects RSS watchdog enforcement or refusal. The lease's `memory_fallback_reason`
+explains that the aggregate slice ceiling is unavailable. The watchdog retains
+per-lease enforcement. On macOS it uses RSS; on Linux it uses anonymous PSS.
+
+Legacy queued records without allocations receive current per-job reservations
+and caps. Pre-command recovery checks the remaining budget before launch.
+Already-started commands retain their allocations.
+
+Native state requires reader version 3 after a write. The legacy coexistence
+projection preserves RSS history and slice metadata in its identity-bound
+sidecar. Drain older runners before upgrading outside that migration mode.
+Existing policies retain their values, with the new keys defaulted.
+
+### Protecting other services
+
+Host owners can add a systemd drop-in to a critical service to reserve memory
+and reduce its preference for kernel OOM termination. For example:
+
+```ini
+[Service]
+MemoryAccounting=yes
+MemoryLow=256M
+OOMScoreAdjust=-500
+```
+
+`MemoryLow` protects charged memory during cgroup reclaim, subject to ancestor
+limits. `OOMScoreAdjust` changes the kernel's victim preference. Host owners
+choose values for each service and apply the drop-in through their host
+configuration. ix-build installs neither this snippet nor service changes.

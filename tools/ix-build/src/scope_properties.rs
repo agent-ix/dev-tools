@@ -33,10 +33,11 @@ struct ProbeContext {
 }
 
 pub(crate) fn cached(
+    root: &Path,
     probe: impl FnMut(ScopeProperties) -> bool,
 ) -> Result<Option<ScopeProperties>> {
     cached_at(
-        &crate::writable::shared_root()?,
+        root,
         ProbeContext {
             boot_id: crate::process::boot_id(),
             pid_namespace: crate::process::pid_namespace()?,

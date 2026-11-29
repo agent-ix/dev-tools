@@ -123,6 +123,15 @@ pub enum CacheWrapperStatus {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseRecord {
+    /// Aggregate slice, when systemd confinement was established.
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub memory_slice: Option<String>,
+    /// Aggregate MemoryMax in force when this lease started.
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub memory_slice_limit_bytes: Option<u64>,
+    /// Clear explanation when scopes/slice are unavailable.
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub memory_fallback_reason: Option<String>,
     /// Effective kache executable, absent when caching was skipped.
     #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub cache_wrapper: Option<PathBuf>,
@@ -245,6 +254,9 @@ pub(crate) struct Request {
     pub active_blocked_reasons: Vec<String>,
     #[serde(default)]
     pub measured_memory_bytes: Option<u64>,
+    /// Largest observed command-tree RSS, independent from enforcement metrics.
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub peak_rss_bytes: Option<u64>,
     /// Linux PID namespace in which worker/watchdog IDs are meaningful.
     #[serde(default)]
     pub pid_namespace: Option<String>,
@@ -313,6 +325,8 @@ pub(crate) struct Request {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct State {
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub memory_history: crate::memory_history::MemoryHistory,
     #[serde(serialize_with = "ix_build::wire::persistence::schema")]
     pub schema_version: u32,
     #[serde(
@@ -756,12 +770,14 @@ impl State {
                 .saturating_sub(self.memory_used(config));
             let backfill = config.memory_admission == MemoryAdmissionMode::LeaseAccounted
                 && crate::runtime::admission_reservation(
+                    self,
                     next,
                     config,
                     self.used().saturating_add(next.units),
                 )? > free
                 && clock.saturating_sub(next.enqueued_clock_ms) < reservation_ms
                 && crate::runtime::admission_reservation(
+                    self,
                     request,
                     config,
                     self.used().saturating_add(request.units),
@@ -783,6 +799,7 @@ impl State {
         if config.memory_admission == MemoryAdmissionMode::LeaseAccounted {
             let budget = config.memory_budget_bytes.unwrap_or(0);
             let cap = crate::runtime::admission_reservation(
+                self,
                 request,
                 config,
                 used.saturating_add(request.units),
@@ -868,6 +885,7 @@ impl State {
             let value =
                 self.memory_used(config)
                     .saturating_add(crate::runtime::admission_reservation(
+                        self,
                         request,
                         config,
                         self.used().saturating_add(request.units),
@@ -902,6 +920,16 @@ impl State {
                         limit as f64,
                     );
                 }
+            }
+            if sample.memory_available_bytes < config.memory_available_floor_bytes {
+                add(
+                    "memory_available_floor",
+                    sample.memory_available_bytes as f64,
+                    config.memory_available_floor_bytes as f64,
+                );
+            }
+            for block in sample.memory_pressure.blockers(config) {
+                add(&block.reason, block.value, block.limit);
             }
         } else {
             add("telemetry_unavailable", 0.0, 1.0);
@@ -990,6 +1018,13 @@ impl State {
         request.ended_at_ms = Some(now);
         request.ended_clock_ms = Some(clock);
         request.trace.diagnostic = crate::diagnostics::for_request(request, config, clock);
+        let request = self
+            .requests
+            .iter()
+            .find(|request| request.id == *id)
+            .ok_or_else(|| Error::new(ErrorCode::Request, "unknown request"))?;
+        self.memory_history
+            .record(request, config.memory_rss_window_requests);
         self.event(id, config, now, clock)
     }
 }
