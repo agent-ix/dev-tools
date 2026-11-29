@@ -735,7 +735,7 @@ pub(crate) fn run(path: &Path) -> Result<i32> {
         if plan
             .lease_deadline_ms
             .saturating_sub(crate::runtime::clock_ms().unwrap_or(u64::MAX))
-            > 6000
+            > 7000
         {
             plan.cleanup(config);
         }
