@@ -2890,7 +2890,10 @@ fn start_command(
         lease_record.cargo_target_dir_overwrote_caller = target_overwrote_caller;
         let (mut cache_wrapper, mut cache_wrapper_status) =
             prepared_cache.apply(&mut command, &config.cache);
-        if config.cache.shared_enabled() && cache_launch.is_none() {
+        if config.cache.shared_enabled()
+            && cache_launch.is_none()
+            && cache_wrapper_status == crate::model::CacheWrapperStatus::Enabled
+        {
             let key = format!(
                 "{:x}",
                 Sha256::digest(request.cwd.as_os_str().as_encoded_bytes())
