@@ -441,9 +441,12 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             PolicyAction::Init => {
-                ensure_policy(&config)?;
                 writable::private_directory(&state)?;
-                policy::baseline(&state, &config, "init")?;
+                let store = store::Store {
+                    path: state,
+                    config_path: config.clone(),
+                };
+                policy::init(&store, || ensure_policy(&config))?;
                 return Ok(0);
             }
             PolicyAction::Set { key, value } => {

@@ -101,18 +101,9 @@ pub(crate) fn adopt_runtime(runtime: &Path, durable: &Path, apply: bool) -> Resu
     };
     // Serialize with installations and policy set; dry-run creates no lock files.
     let _locks = if apply {
-        let admission = store.try_lock_member("admission.lock")?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Transition,
-                "policy adoption busy: retry after admission publication",
-            )
-        })?;
-        let state = store.try_lock_member("lock")?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::Transition,
-                "policy adoption busy: retry after state publication",
-            )
-        })?;
+        let wait = WriterWait::new(&store)?;
+        let admission = wait.lock(&store, "admission.lock")?;
+        let state = wait.lock(&store, "lock")?;
         Some((admission, state))
     } else {
         None
@@ -240,8 +231,8 @@ mod adoption_tests {
         let root = tempfile::tempdir()?;
         let runtime = root.path().join("policy.json");
         let durable = root.path().join("durable.json");
-        let runtime_bytes = b"{\"hold_ms\":500}";
-        let durable_bytes = b"{\"hold_ms\":900}";
+        let runtime_bytes = b"{\"hold_ms\":500,\"policy_writer_wait_ms\":30}";
+        let durable_bytes = b"{\"hold_ms\":900,\"policy_writer_wait_ms\":30}";
         std::fs::write(&runtime, runtime_bytes)?;
         std::fs::write(&durable, durable_bytes)?;
         let store = Store {

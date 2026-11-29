@@ -264,6 +264,8 @@ pub struct Config {
     pub hold_ms: u64,
     /// Maximum installer drain wait; callers may choose a shorter timeout.
     pub install_drain_timeout_ms: u64,
+    /// Maximum time policy writers retry a contended lock.
+    pub policy_writer_wait_ms: u64,
     /// Grace after SIGTERM before SIGKILL.
     pub termination_grace_ms: u64,
     /// Optional host-agent JSON measurement; absent uses local live telemetry.
@@ -348,6 +350,7 @@ impl Default for Config {
             aging_ms: 60_000,
             hold_ms: 5_400_000,
             install_drain_timeout_ms: 1_200_000,
+            policy_writer_wait_ms: 10_000,
             termination_grace_ms: 10_000,
             sample_file: None,
             cargo_build_jobs: None,
@@ -580,6 +583,9 @@ impl Config {
         }
         if self.install_drain_timeout_ms == 0 || self.install_drain_timeout_ms > 86_400_000 {
             return Err(invalid("install_drain_timeout_ms", "must be 1..=86400000"));
+        }
+        if self.policy_writer_wait_ms == 0 || self.policy_writer_wait_ms > 86_400_000 {
+            return Err(invalid("policy_writer_wait_ms", "must be 1..=86400000"));
         }
         if self.termination_grace_ms == 0
             || std::time::Instant::now()
@@ -1321,10 +1327,17 @@ mod drain_policy_tests {
             Config::from_slice(path, b"{}")?.install_drain_timeout_ms,
             1_200_000
         );
+        assert_eq!(
+            Config::from_slice(path, b"{}")?.policy_writer_wait_ms,
+            10_000
+        );
         for bytes in [
             b"{\"install_drain_timeout_ms\":0}".as_slice(),
             b"{\"install_drain_timeout_ms\":86400001}",
             b"{\"install_drain_timeout_ms\":\"100\"}",
+            b"{\"policy_writer_wait_ms\":0}",
+            b"{\"policy_writer_wait_ms\":86400001}",
+            b"{\"policy_writer_wait_ms\":\"100\"}",
         ] {
             assert!(Config::from_slice(path, bytes).is_err());
         }
