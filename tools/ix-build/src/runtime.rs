@@ -182,6 +182,9 @@ pub(crate) fn enqueue_with_memory(
         caller_cargo_build_jobs.as_deref(),
         caller_rust_test_threads.as_deref(),
     )?;
+    if let Some(warning) = nested_scope_warning(command) {
+        eprintln!("ix-build: warning: {warning}");
+    }
     let now = now_ms()?;
     let clock = clock_ms()?;
     store.transaction(|state, config| {
@@ -3136,6 +3139,7 @@ pub(crate) fn terminate_supervision_group(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Implements: FR-005-AC-4.
 fn supervise_command_loop(
     store: &Store,
     request: &Request,
@@ -3174,7 +3178,7 @@ fn supervise_command_loop(
         let watchdog_exited =
             watchdog_reaped || crate::process::owned_child_exited(watchdog_child)?;
         let mut scope_rss = None;
-        if enforcement == Some(MemoryEnforcement::SystemdScope) {
+        if cfg!(target_os = "linux") {
             let processes = Processes::read();
             scope_rss = command_root
                 .as_ref()
@@ -3183,14 +3187,14 @@ fn supervise_command_loop(
                 cgroup_oom_evidence
                     .event_files
                     .extend(processes.command_memory_events_files(root));
-                cgroup_oom_evidence.retain_owned_scope();
             }
             observe_oom(&mut cgroup_oom_evidence, &processes, watchdog.pid);
+            cgroup_oom_evidence.read_nested_evidence(store, &request.id)?;
         }
         if status.is_none() {
             status = child.try_wait()?;
         }
-        if status.is_some() && enforcement == Some(MemoryEnforcement::SystemdScope) {
+        if status.is_some() && cfg!(target_os = "linux") {
             observe_oom(&mut cgroup_oom_evidence, &Processes::read(), watchdog.pid);
             cgroup_oom_evidence.read_known_files();
             let evidence_path = store.path.join(format!("{}.scope-oom.json", request.id.0));
@@ -3209,8 +3213,10 @@ fn supervise_command_loop(
             if let Some(scope) = &scope {
                 cgroup_oom_evidence.observe_scope_result(scope);
             }
+            cgroup_oom_evidence.read_nested_evidence(store, &request.id)?;
         }
         if status.is_none()
+            && enforcement == Some(MemoryEnforcement::SystemdScope)
             && cgroup_oom_evidence.scope_vanished()
             && !cgroup_oom_evidence.detected()
         {
@@ -3299,7 +3305,7 @@ fn supervise_command_loop(
                 if !group_absent(watchdog.pid) {
                     return Ok(Some(crate::config::POLL_INTERVAL_MS));
                 }
-                if enforcement == Some(MemoryEnforcement::SystemdScope) {
+                if cfg!(target_os = "linux") {
                     cgroup_oom_evidence.read_known_files();
                     record_scope_oom(
                         state.find_mut(&request.id)?,
@@ -3501,6 +3507,22 @@ fn start_command(
             .command
             .first()
             .ok_or_else(|| Error::new(ErrorCode::State, "persisted empty command"))?;
+        let direct_scope_launcher = if cfg!(target_os = "linux")
+            && Path::new(program).is_absolute()
+            && Path::new(program)
+                .file_name()
+                .is_some_and(|name| name == "systemd-run")
+        {
+            Some(
+                crate::nested_scope::shim_directory(store, &request.id)
+                    .join("systemd-run")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            None
+        };
+        let program = direct_scope_launcher.as_ref().unwrap_or(program);
         let group = i32::try_from(watchdog.pid)
             .map_err(|_| Error::new(ErrorCode::State, "command group out of range"))?;
         // Creation and every quiescence decision share the durable store lock.
@@ -3641,7 +3663,19 @@ fn start_command(
             enforcement,
             probe_launch_spec.scope_properties,
         );
-        let mut command = Command::new(launch_spec.program);
+        let launch_program = if launch_spec.program == "systemd-run"
+            && enforcement == MemoryEnforcement::SystemdScope
+        {
+            std::env::var_os("PATH")
+                .and_then(|path| {
+                    crate::nested_scope::find_real(&path, &std::env::current_exe().ok()?)
+                })
+                .map(std::ffi::OsString::from)
+                .unwrap_or(launch_spec.program)
+        } else {
+            launch_spec.program
+        };
+        let mut command = Command::new(launch_program);
         if enforcement == MemoryEnforcement::SystemdScope {
             let scope = format!("ix-build-{}.scope", crate::store::random_id()?);
             command.arg(format!("--unit={scope}"));
@@ -3663,6 +3697,13 @@ fn start_command(
             .env("IX_BUILD_CONFIG", &store.config_path);
         if let Some(real_cargo) = &config.real_cargo {
             command.env("IX_BUILD_REAL_CARGO", real_cargo);
+        }
+        if cfg!(target_os = "linux") {
+            let explicit =
+                request.command.first().map(Path::new).filter(|p| {
+                    p.is_absolute() && p.file_name().is_some_and(|n| n == "systemd-run")
+                });
+            crate::nested_scope::prepare(store, &request.id, &mut command, explicit)?;
         }
         if let Some(value) = environment.cargo_build_jobs_env {
             command.env("CARGO_BUILD_JOBS", value);
@@ -3969,10 +4010,10 @@ fn select_lease_launch(
 }
 
 fn cgroup_cap_kill_reason(
-    enforcement: Option<MemoryEnforcement>,
+    _enforcement: Option<MemoryEnforcement>,
     oom_kill_observed: bool,
 ) -> Option<&'static str> {
-    (enforcement == Some(MemoryEnforcement::SystemdScope) && oom_kill_observed).then_some("rss_cap")
+    oom_kill_observed.then_some("rss_cap")
 }
 
 fn record_scope_oom(
@@ -3992,7 +4033,22 @@ fn record_scope_oom(
     }
 }
 
+/// Implements: FR-005-AC-4, FR-005-AC-5.
 fn record_scope_peak(request: &mut Request, evidence: &CgroupOomEvidence) {
+    if let Some(record) = &mut request.lease_record {
+        if evidence.oom_scope.is_some() {
+            record.oom_scope.clone_from(&evidence.oom_scope);
+            record.oom_scope_limit_bytes = evidence.oom_scope_limit_bytes;
+        }
+        if evidence
+            .oom_scope
+            .as_ref()
+            .is_some_and(|scope| Some(scope) != evidence.scope.as_ref())
+            && evidence.peak_bytes.is_none()
+        {
+            record.memory_sample = None;
+        }
+    }
     if let (Some(record), Some(bytes)) = (&mut request.lease_record, evidence.peak_bytes) {
         record.memory_sample = Some(crate::model::MemorySample {
             contributors: Vec::new(),
@@ -4010,11 +4066,29 @@ struct CgroupOomEvidence {
     event_files: std::collections::BTreeSet<std::path::PathBuf>,
     detected: bool,
     peak_bytes: Option<u64>,
+    oom_scope: Option<String>,
+    oom_scope_limit_bytes: Option<u64>,
+    event_handles: std::collections::BTreeMap<std::path::PathBuf, (std::fs::File, Option<u64>)>,
 }
 
-fn scope_result_output(scope: &str) -> Option<std::process::Output> {
-    let mut child = Command::new("systemctl")
-        .args(["--user", "show", scope, "-p", "Result", "-p", "MemoryPeak"])
+pub(crate) fn scope_result_output(
+    scope: &str,
+    systemctl: Option<&Path>,
+) -> Option<std::process::Output> {
+    let mut child = Command::new(systemctl.unwrap_or(Path::new("systemctl")))
+        .args([
+            "--user",
+            "show",
+            scope,
+            "-p",
+            "Result",
+            "-p",
+            "MemoryPeak",
+            "-p",
+            "MemoryMax",
+            "-p",
+            "Description",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -4037,19 +4111,35 @@ fn scope_result_output(scope: &str) -> Option<std::process::Output> {
 }
 
 impl CgroupOomEvidence {
-    fn retain_owned_scope(&mut self) {
-        if let Some(scope) = &self.scope {
-            self.event_files.retain(|path| {
-                path.parent()
-                    .and_then(|parent| parent.file_name())
-                    .is_some_and(|name| name == scope.as_str())
-            });
+    // Paths enter this set only through a birth-verified command tree or the
+    // owned watchdog group, with the inherited cgroup excluded. Do not discard
+    // sibling scopes: systemd-run can move descendants outside the lease slice.
+    /// Implements: FR-005-AC-4.
+    fn read_nested_evidence(&mut self, store: &Store, id: &RequestId) -> Result<()> {
+        let entries = match std::fs::read_dir(store.path.join(format!("{}.scope-evidence", id.0))) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries.take(256) {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let bytes = std::fs::read(path)?;
+            let evidence: crate::nested_scope::Evidence = serde_json::from_slice(&bytes)?;
+            self.detected = true;
+            self.scope_oom_killed = true;
+            self.oom_scope = Some(evidence.scope);
+            self.oom_scope_limit_bytes = evidence.memory_max;
+            self.peak_bytes = evidence.memory_peak;
         }
+        Ok(())
     }
     fn observe_scope_result(&mut self, scope: &str) {
         // Failed scopes retain Result=oom-kill even if systemd already removed
         // their cgroup before the parent's first process snapshot completed.
-        if let Some(output) = scope_result_output(scope) {
+        if let Some(output) = scope_result_output(scope, None) {
             let text = String::from_utf8_lossy(&output.stdout);
             self.observe_scope_text(&text);
         }
@@ -4070,12 +4160,22 @@ impl CgroupOomEvidence {
         }
     }
     fn scope_vanished(&self) -> bool {
-        !self.event_files.is_empty() && self.event_files.iter().all(|path| !path.is_file())
+        self.scope.as_ref().is_some_and(|scope| {
+            let mut owned = self
+                .event_files
+                .iter()
+                .filter(|path| {
+                    path.parent()
+                        .and_then(|parent| parent.file_name())
+                        .is_some_and(|name| name == scope.as_str())
+                })
+                .peekable();
+            owned.peek().is_some() && owned.all(|path| !path.is_file())
+        })
     }
     fn observe_group(&mut self, processes: &Processes, group: u32) {
         self.event_files
             .extend(processes.group_memory_events_files(group));
-        self.retain_owned_scope();
         self.read_known_files();
     }
 
@@ -4085,10 +4185,59 @@ impl CgroupOomEvidence {
         self.read_known_files();
     }
 
+    /// Implements: FR-005-AC-4.
     fn read_known_files(&mut self) {
+        use std::os::unix::fs::{FileExt, MetadataExt};
         for path in &self.event_files {
-            if let Some(count) = crate::process::oom_kill_count_from_file(path) {
+            if !self.event_handles.contains_key(path)
+                && let Ok(file) = std::fs::File::open(path)
+            {
+                let limit = path
+                    .parent()
+                    .and_then(|p| std::fs::read_to_string(p.join("memory.max")).ok())
+                    .and_then(|s| s.trim().parse().ok());
+                self.event_handles.insert(path.clone(), (file, limit));
+            }
+            let Some((file, limit)) = self.event_handles.get(path) else {
+                continue;
+            };
+            let mut bytes = [0_u8; 4096];
+            if let Ok(count) = file.read_at(&mut bytes, 0) {
+                let text = String::from_utf8_lossy(&bytes[..count]);
+                let count = text
+                    .lines()
+                    .find_map(|l| l.strip_prefix("oom_kill "))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
                 self.oom_kill_count = self.oom_kill_count.max(count);
+                if count > 0 {
+                    let source = path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned);
+                    if self.oom_scope != source {
+                        self.peak_bytes = None;
+                    }
+                    self.oom_scope = source;
+                    self.oom_scope_limit_bytes = *limit;
+                }
+            }
+            // Do not reopen a reused pathname or read its replacement's peak.
+            if !file
+                .metadata()
+                .ok()
+                .zip(std::fs::metadata(path).ok())
+                .is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino())
+            {
+                continue;
+            }
+            if self.oom_scope.as_ref().is_some_and(|scope| {
+                path.parent()
+                    .and_then(|p| p.file_name())
+                    .is_none_or(|name| name != scope.as_str())
+            }) {
+                continue;
             }
             if let Some(peak) = path
                 .parent()
@@ -4104,6 +4253,28 @@ impl CgroupOomEvidence {
     fn detected(&self) -> bool {
         self.detected
     }
+}
+
+/// Admission hint only: recognize both direct argv and a shell's command text.
+fn nested_scope_warning(command: &[String]) -> Option<&'static str> {
+    let mut systemd_run = false;
+    for word in command.iter().flat_map(|arg| {
+        arg.split(|c: char| {
+            c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '|' | '&' | '(' | ')')
+        })
+    }) {
+        if Path::new(word)
+            .file_name()
+            .is_some_and(|name| name == "systemd-run")
+        {
+            systemd_run = true;
+        } else if systemd_run && word == "--scope" {
+            return Some(
+                "systemd-run --scope can move children outside the lease cgroup and its memory cap; use ix-build run --memory <size> -- <command> instead",
+            );
+        }
+    }
+    None
 }
 
 struct PreparedBuildEnvironment {
@@ -4781,6 +4952,16 @@ pub(crate) fn prune_exported(store: &Store, exported_only: bool) -> Result<usize
         Ok(terminal)
     })?;
     for id in &terminal {
+        for directory in [
+            crate::nested_scope::shim_directory(store, id),
+            store.path.join(format!("{}.scope-evidence", id.0)),
+        ] {
+            match std::fs::remove_dir_all(directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         for extension in [
             "stdout",
             "stderr",

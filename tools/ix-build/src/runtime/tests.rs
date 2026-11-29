@@ -401,21 +401,42 @@ fn owned_oom_result_does_not_invent_a_memory_events_counter() -> Result<()> {
     Ok(())
 }
 
-/// Provenance: SWM-400, OOM proof. Trace: FR-005-AC-4
+/// Provenance: SWM-590. Trace: FR-005-AC-4
 #[test]
-fn only_owned_scope_evidence_can_identify_a_kernel_memory_kill() {
+fn descendant_scope_evidence_survives_leaving_the_lease() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owned = root.path().join("owned.scope/memory.events");
+    let nested = root.path().join("nested-16GB.scope/memory.events");
+    std::fs::create_dir_all(
+        owned
+            .parent()
+            .ok_or_else(|| Error::new(ErrorCode::State, "parent"))?,
+    )?;
+    std::fs::create_dir_all(
+        nested
+            .parent()
+            .ok_or_else(|| Error::new(ErrorCode::State, "parent"))?,
+    )?;
+    std::fs::write(&owned, "oom_kill 0\n")?;
+    std::fs::write(&nested, "oom_kill 1\n")?;
     let mut evidence = CgroupOomEvidence {
         scope: Some("owned.scope".into()),
         ..Default::default()
     };
-    evidence.event_files.extend([
-        Path::new("/cgroup/owned.scope/memory.events").to_owned(),
-        Path::new("/cgroup/nested-16GB.scope/memory.events").to_owned(),
-    ]);
-    evidence.retain_owned_scope();
-    assert_eq!(
-        evidence.event_files.into_iter().collect::<Vec<_>>(),
-        [Path::new("/cgroup/owned.scope/memory.events").to_owned()]
+    evidence.event_files.extend([owned.clone(), nested.clone()]);
+    evidence.read_known_files();
+    assert!(evidence.detected());
+    assert_eq!(evidence.oom_kill_count, 1);
+    std::fs::remove_file(nested)?;
+    assert!(
+        !evidence.scope_vanished(),
+        "the lease scope is still present"
+    );
+    std::fs::remove_file(owned)?;
+    assert!(evidence.scope_vanished());
+    assert!(
+        evidence.detected(),
+        "retain OOM evidence after cgroup removal"
     );
     let mut evidence = CgroupOomEvidence::default();
     evidence.observe_scope_text("Result=success\nMemoryPeak=67108864\n");
@@ -425,6 +446,119 @@ fn only_owned_scope_evidence_can_identify_a_kernel_memory_kill() {
     assert_eq!(evidence.oom_kill_count, 0);
     assert!(evidence.scope_oom_killed);
     assert_eq!(evidence.peak_bytes, Some(67_112_960));
+    Ok(())
+}
+
+/// Provenance: SWM-590. Trace: FR-005-AC-4
+#[test]
+fn nested_scope_admission_warns_for_direct_and_shell_commands() {
+    for command in [
+        vec!["/usr/bin/systemd-run", "--user", "--scope", "true"],
+        vec![
+            "sh",
+            "-c",
+            "exec systemd-run --user --scope -p MemoryMax=10G cargo test",
+        ],
+    ] {
+        let warning =
+            nested_scope_warning(&command.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert!(warning.is_some_and(|text| text.contains("ix-build run --memory")));
+    }
+    for command in [vec!["cargo", "test"], vec!["systemd-run", "--user", "true"]] {
+        assert!(
+            nested_scope_warning(&command.into_iter().map(str::to_owned).collect::<Vec<_>>())
+                .is_none()
+        );
+    }
+}
+
+/// Provenance: SWM-590. Trace: FR-005-AC-4
+#[test]
+fn reused_scope_path_cannot_contribute_another_requests_oom() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let events = root.path().join("memory.events");
+    std::fs::write(&events, "oom_kill 0\n")?;
+    let mut evidence = CgroupOomEvidence::default();
+    evidence.observe_file(&events);
+    assert!(!evidence.detected());
+    std::fs::remove_file(&events)?;
+    std::fs::write(&events, "oom_kill 1\n")?;
+    std::fs::write(root.path().join("memory.peak"), "999999\n")?;
+    evidence.read_known_files();
+    assert!(!evidence.detected());
+    assert_eq!(evidence.peak_bytes, None);
+    Ok(())
+}
+
+/// Provenance: SWM-590. Trace: FR-005-AC-4, FR-005-AC-5
+#[test]
+fn nested_oom_without_peak_does_not_report_the_outer_scopes_peak() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let own = root.path().join("own.scope");
+    std::fs::create_dir(&own)?;
+    let events = own.join("memory.events");
+    std::fs::write(&events, "oom_kill 0\n")?;
+    std::fs::write(own.join("memory.peak"), "123456\n")?;
+    let mut evidence = CgroupOomEvidence {
+        scope: Some("own.scope".into()),
+        ..Default::default()
+    };
+    evidence.observe_file(&events);
+    assert_eq!(evidence.peak_bytes, Some(123456));
+    let directory = store.path.join(format!("{}.scope-evidence", id.0));
+    std::fs::create_dir(&directory)?;
+    std::fs::write(
+        directory.join("nested.json"),
+        serde_json::to_vec(&crate::nested_scope::Evidence {
+            scope: "nested.scope".into(),
+            memory_max: Some(67108864),
+            memory_peak: None,
+        })?,
+    )?;
+    evidence.read_nested_evidence(&store, &id)?;
+    evidence.read_known_files();
+    assert_eq!(evidence.peak_bytes, None);
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.lease_record = Some(LeaseRecord {
+            memory_sample: Some(crate::model::MemorySample {
+                bytes: 123456,
+                contributors: Vec::new(),
+                metric: crate::model::MemoryMetric::CgroupMemoryPeak,
+            }),
+            ..Default::default()
+        });
+        record_scope_peak(request, &evidence);
+        assert!(request.lease_record.as_ref().is_some_and(
+            |r| r.memory_sample.is_none() && r.oom_scope.as_deref() == Some("nested.scope")
+        ));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Provenance: SWM-590. Trace: FR-005-AC-4, FR-005-AC-5
+#[test]
+fn nested_scope_counter_without_peak_clears_the_earlier_outer_peak() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let own = root.path().join("own.scope");
+    let nested = root.path().join("nested.scope");
+    std::fs::create_dir(&own)?;
+    std::fs::create_dir(&nested)?;
+    std::fs::write(own.join("memory.events"), "oom_kill 0\n")?;
+    std::fs::write(own.join("memory.peak"), "123456\n")?;
+    std::fs::write(nested.join("memory.events"), "oom_kill 0\n")?;
+    let mut evidence = CgroupOomEvidence::default();
+    evidence.observe_file(&own.join("memory.events"));
+    evidence.observe_file(&nested.join("memory.events"));
+    assert_eq!(evidence.peak_bytes, Some(123456));
+    std::fs::write(nested.join("memory.events"), "oom_kill 1\n")?;
+    evidence.read_known_files();
+    assert_eq!(evidence.oom_scope.as_deref(), Some("nested.scope"));
+    assert_eq!(evidence.peak_bytes, None);
+    Ok(())
 }
 
 /// Provenance: SWM-400. Trace: FR-005-AC-4, FR-005-AC-7
@@ -3351,12 +3485,14 @@ fn supervision_loss_scenario(lease_ends: bool) -> Result<()> {
         request.watchdog = Some(watchdog.clone());
         request.lease_record = Some(LeaseRecord {
             memory_enforcement: MemoryEnforcement::SystemdScope,
+            memory_scope: Some("owned.scope".into()),
             ..LeaseRecord::default()
         });
         Ok(())
     })?;
     let request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
-    let events = root.path().join("memory.events");
+    std::fs::create_dir(root.path().join("owned.scope"))?;
+    let events = root.path().join("owned.scope/memory.events");
     std::fs::write(&events, "oom 0\noom_kill 0\n")?;
     if lease_ends {
         store.transaction(|state, config| {

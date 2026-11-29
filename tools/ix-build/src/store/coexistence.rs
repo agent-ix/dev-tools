@@ -154,6 +154,10 @@ impl Extensions {
                     current.memory_scope = previous.memory_scope.clone();
                 }
                 current.scope_oom_killed |= previous.scope_oom_killed;
+                if current.oom_scope.is_none() {
+                    current.oom_scope.clone_from(&previous.oom_scope);
+                    current.oom_scope_limit_bytes = previous.oom_scope_limit_bytes;
+                }
                 if current.memory_slice.is_none() {
                     current.memory_slice = previous.memory_slice.clone();
                 }
@@ -383,6 +387,8 @@ mod tests {
                 memory_slice_limit_bytes: Some(4000000000),
                 memory_fallback_reason: Some("fixture unavailable".into()),
                 scope_oom_killed: true,
+                oom_scope: Some("nested.scope".into()),
+                oom_scope_limit_bytes: Some(67108864),
                 ..Default::default()
             });
             Ok(())
@@ -397,6 +403,8 @@ mod tests {
             "cache_wrapper_status",
             "memory_scope",
             "scope_oom_killed",
+            "oom_scope",
+            "oom_scope_limit_bytes",
             "memory_slice",
             "memory_slice_limit_bytes",
             "memory_fallback_reason",
@@ -421,6 +429,8 @@ mod tests {
             Some("fixture unavailable")
         );
         assert!(record.scope_oom_killed);
+        assert_eq!(record.oom_scope.as_deref(), Some("nested.scope"));
+        assert_eq!(record.oom_scope_limit_bytes, Some(67108864));
         // Simulate the old writer's terminal update and loss of unknown fields.
         let mut legacy: State = serde_json::from_slice(&raw)?;
         let request = legacy.find_mut(&id)?;
