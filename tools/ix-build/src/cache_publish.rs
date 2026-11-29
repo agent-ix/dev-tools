@@ -227,10 +227,10 @@ fn source(cwd: &Path, args: &[String], main_ref: &str) -> Result<Source> {
         } else {
             arg.strip_prefix("--manifest-path=")
         };
-        if let Some(manifest) = manifest {
-            if manifest_argument.replace(manifest).is_some() {
-                return Err(unavailable());
-            }
+        if let Some(manifest) = manifest
+            && manifest_argument.replace(manifest).is_some()
+        {
+            return Err(unavailable());
         }
     }
     if !valid_main_ref(main_ref) {
