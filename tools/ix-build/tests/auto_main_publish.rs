@@ -804,13 +804,10 @@ fn real_concurrent_publisher_and_reader_keep_separate_runtimes() -> TestResult {
 #[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
 fn real_recovered_queued_request_preserves_caller_restrictions() -> TestResult {
     let case = Case::new()?;
-    assert!(
-        case.command()
-            .args(["queue", "pause"])
-            .output()?
-            .status
-            .success()
-    );
+    // Capacity zero leaves supervisors running; an operator hold suppresses their launch.
+    case.update_policy(|policy| {
+        policy["capacity_units"] = json!(0);
+    })?;
     let mut caller = case
         .build_command("recovered-target")
         .env("KACHE_LOCAL_ONLY", "1")
@@ -824,9 +821,12 @@ fn real_recovered_queued_request_preserves_caller_restrictions() -> TestResult {
         let state = std::fs::read(case.state.join("state.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if let Some(worker) = state
-            .as_ref()
-            .and_then(|state| state["requests"][0]["worker"]["pid"].as_u64())
+        if let Some(state) = state.as_ref()
+            && let Some(id) = state["requests"][0]["id"].as_str()
+            && let Ok(bytes) = std::fs::read(case.state.join(format!("{id}.launch.json")))
+            && let Ok(claim) = serde_json::from_slice::<Value>(&bytes)
+            && claim["worker"] == state["requests"][0]["worker"]
+            && let Some(worker) = claim["worker"]["pid"].as_u64()
         {
             break worker;
         }
@@ -856,15 +856,22 @@ fn real_recovered_queued_request_preserves_caller_restrictions() -> TestResult {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(
-        case.command()
-            .args(["queue", "resume"])
-            .output()?
-            .status
-            .success()
-    );
+    case.update_policy(|policy| {
+        policy["capacity_units"] = json!(4);
+    })?;
     assert!(caller.wait()?.success(), "{}", case.diagnostics());
     assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
     assert_eq!(packs(&case.remote)?, 0);
+    let request = case.request()?;
+    let id = request["request_id"].as_str().ok_or("request id")?;
+    let plan: Value = serde_json::from_slice(&std::fs::read(
+        case.state.join(format!("{id}.cache-plan.json")),
+    )?)?;
+    for restriction in ["recorded", "local_only", "read_only", "incremental"] {
+        assert_eq!(
+            plan["intent"][restriction], true,
+            "recovered request lost {restriction}"
+        );
+    }
     Ok(())
 }
