@@ -5821,6 +5821,35 @@ fn temporary_directory_ignores_empty_and_incomplete_git_markers() -> Result<()> 
 
 /// Provenance: SWM-606. Trace: FR-011-AC-7.
 #[test]
+fn temporary_directory_ignores_read_only_empty_git_marker() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir_in("/tmp")?;
+    let root = root.path().canonicalize()?;
+    let store = store(&root)?;
+    let id = queued(&store)?;
+    let (state, policy) = store.snapshot()?;
+    let request = state.find(&id)?;
+    let marker = root.join(".git");
+    std::fs::create_dir(&marker)?;
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o555))?;
+    let mut command = Command::new("/usr/bin/env");
+    apply_target_environment(&mut command, &policy, request)?;
+    let tmp = request_tmp_directory(&policy, request)?;
+    assert!(tmp.starts_with(&root));
+    assert!(tmp.is_dir());
+    assert_eq!(worktree_git_marker(&tmp), None);
+    assert_eq!(std::fs::read_dir(&marker)?.count(), 0);
+    assert!(
+        command
+            .get_envs()
+            .any(|(key, value)| { key == "TMPDIR" && value == Some(tmp.as_os_str()) })
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-606. Trace: FR-011-AC-7.
+#[test]
 fn temporary_directory_preserves_git_safeguard_and_names_both_markers() -> Result<()> {
     let root = tempfile::tempdir_in("/tmp")?;
     let primary = root.path().join("primary");
