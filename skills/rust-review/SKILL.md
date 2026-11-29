@@ -28,7 +28,8 @@ choose a representation whose coverage can be audited directly.
 1. Record the changed crates and files, repository conventions, and CI
    workflow diff. Check whether the change narrows a gate before drawing
    conclusions from a green suite.
-2. Answer the alignment questions, then apply the core checks below. Open the linked `rust-style` references and
+2. Answer the alignment questions, then apply the core checks below. Open
+   the linked `rust-style` references and
    [detailed review checks](references/review-checks.md) for the parts of the
    change they cover. Inspect callers and tests needed to establish behavior.
 3. Find concrete failure scenarios: malformed or untrusted input reaching a
