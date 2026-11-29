@@ -4624,7 +4624,7 @@ fn apply_target_environment(
     Ok((None, false))
 }
 
-/// Provenance: SWM-469. Trace: FR-011-AC-7
+/// Provenance: SWM-469, SWM-606. Implements: FR-011-AC-7.
 fn request_tmp_directory(config: &Config, request: &Request) -> Result<std::path::PathBuf> {
     if let Some(path) = &config.tmpdir {
         return Ok(if path.is_absolute() {
@@ -4639,25 +4639,74 @@ fn request_tmp_directory(config: &Config, request: &Request) -> Result<std::path
         .join(format!("ib-tmp-{}", nix::unistd::geteuid()));
     let hash = Sha256::digest(request.owner.as_bytes());
     let path = root.join(&format!("{hash:x}")[..12]);
+    let fallback = Path::new("/tmp")
+        .join(format!("ib-tmp-{}", nix::unistd::geteuid()))
+        .join(&format!("{hash:x}")[..12]);
+    default_tmp_directory(path, fallback)
+}
+
+/// Provenance: SWM-606. Implements: FR-011-AC-7.
+fn worktree_git_marker(path: &Path) -> Option<std::path::PathBuf> {
+    use std::io::Read;
+
+    path.ancestors().find_map(|ancestor| {
+        let marker = ancestor.join(".git");
+        let repository = if marker.is_dir() {
+            marker.join("HEAD").is_file()
+        } else if marker.is_file() {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(&marker)
+                .and_then(|file| {
+                    if !file.metadata()?.is_file() {
+                        return Ok(false);
+                    }
+                    // A marker only needs an ASCII prefix and a path; bound input
+                    // and preserve non-UTF-8 Unix path bytes.
+                    let mut contents = Vec::new();
+                    file.take(8192).read_to_end(&mut contents)?;
+                    Ok(contents
+                        .strip_prefix(b"gitdir:")
+                        .is_some_and(|gitdir| !gitdir.trim_ascii().is_empty()))
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        repository.then_some(marker)
+    })
+}
+
+/// Provenance: SWM-606. Implements: FR-011-AC-7.
+fn default_tmp_directory(
+    path: std::path::PathBuf,
+    fallback: std::path::PathBuf,
+) -> Result<std::path::PathBuf> {
+    let initial_marker = worktree_git_marker(&path);
     // Leave socket filenames room under the native sun_path limit.
-    let path = if path.as_os_str().len() < 70 && !path.ancestors().any(|p| p.join(".git").exists())
-    {
+    let path = if path.as_os_str().len() < 70 && initial_marker.is_none() {
         path
     } else {
-        Path::new("/tmp")
-            .join(format!("ib-tmp-{}", nix::unistd::geteuid()))
-            .join(&format!("{hash:x}")[..12])
+        fallback
     };
-    if path.ancestors().any(|p| p.join(".git").exists()) {
+    if let Some(marker) = worktree_git_marker(&path) {
+        let initial = initial_marker
+            .map(|marker| format!("; initial candidate Git marker: {}", marker.display()))
+            .unwrap_or_default();
         return Err(Error::new(
             ErrorCode::TargetUnavailable,
-            "default TMPDIR is inside a Git worktree; configure policy.tmpdir outside Git",
+            format!(
+                "default TMPDIR {} is inside a Git worktree at {}{initial}; caller TMPDIR does not override per-request isolation; configure policy.tmpdir outside Git",
+                path.display(),
+                marker.display()
+            ),
         ));
     }
     Ok(path)
 }
 
-/// Provenance: SWM-469. Trace: FR-011-AC-7
+/// Provenance: SWM-469, SWM-606. Implements: FR-011-AC-7.
 fn apply_request_tmp_environment(
     command: &mut Command,
     config: &Config,
@@ -4674,10 +4723,16 @@ fn apply_request_tmp_environment(
     }
     crate::writable::private_directory(&tmp)?;
     let actual = tmp.canonicalize()?;
-    if config.tmpdir.is_none() && actual.ancestors().any(|p| p.join(".git").exists()) {
+    if config.tmpdir.is_none()
+        && let Some(marker) = worktree_git_marker(&actual)
+    {
         return Err(Error::new(
             ErrorCode::TargetUnavailable,
-            "default TMPDIR resolves inside a Git worktree",
+            format!(
+                "default TMPDIR {} resolves inside a Git worktree at {}; caller TMPDIR does not override per-request isolation; configure policy.tmpdir outside Git",
+                actual.display(),
+                marker.display()
+            ),
         ));
     }
     command.env("TMPDIR", actual);
