@@ -5780,7 +5780,100 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
     Ok(())
 }
 
-/// Provenance: SWM-469. Trace: FR-011-AC-7
+/// Provenance: SWM-606. Trace: FR-011-AC-7.
+#[test]
+fn temporary_directory_ignores_empty_and_incomplete_git_markers() -> Result<()> {
+    let root = tempfile::tempdir_in("/tmp")?;
+    let root = root.path().canonicalize()?;
+    let store = store(&root)?;
+    let id = queued(&store)?;
+    let (state, policy) = store.snapshot()?;
+    let request = state.find(&id)?;
+    let marker = root.join(".git");
+    let expected = request_tmp_directory(&policy, request)?;
+    assert!(expected.starts_with(&root));
+    std::fs::create_dir(&marker)?;
+    for incomplete in [false, true] {
+        if incomplete {
+            std::fs::write(marker.join("config"), "[core]\n")?;
+        }
+        assert_eq!(worktree_git_marker(&expected), None);
+        let mut command = Command::new("/usr/bin/env");
+        apply_target_environment(&mut command, &policy, request)?;
+        assert_eq!(request_tmp_directory(&policy, request)?, expected);
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| { key == "TMPDIR" && value == Some(expected.as_os_str()) })
+        );
+    }
+    std::fs::remove_dir_all(&marker)?;
+    for contents in ["", "not a gitdir: file", "gitdir: \n"] {
+        std::fs::write(&marker, contents)?;
+        assert_eq!(worktree_git_marker(&expected), None);
+        assert_eq!(request_tmp_directory(&policy, request)?, expected);
+    }
+    std::fs::remove_file(&marker)?;
+    nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::S_IRUSR)?;
+    assert_eq!(worktree_git_marker(&expected), None);
+    Ok(())
+}
+
+/// Provenance: SWM-606. Trace: FR-011-AC-7.
+#[test]
+fn temporary_directory_preserves_git_safeguard_and_names_both_markers() -> Result<()> {
+    let root = tempfile::tempdir_in("/tmp")?;
+    let primary = root.path().join("primary");
+    let fallback = root.path().join("fallback");
+    let primary_marker = primary.join(".git");
+    let fallback_marker = fallback.join(".git");
+    std::fs::create_dir_all(&primary_marker)?;
+    std::fs::write(primary_marker.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::create_dir(&fallback)?;
+    assert_eq!(
+        default_tmp_directory(primary.join("tmp"), fallback.join("tmp"))?,
+        fallback.join("tmp")
+    );
+    std::fs::write(&fallback_marker, "gitdir: /repo/.git/worktrees/topic\n")?;
+    assert_eq!(
+        worktree_git_marker(&fallback.join("tmp")),
+        Some(fallback_marker.clone())
+    );
+    let error = default_tmp_directory(primary.join("tmp"), fallback.join("tmp"))
+        .err()
+        .ok_or_else(|| Error::new(ErrorCode::State, "expected Git refusal"))?;
+    assert_eq!(error.code, ErrorCode::TargetUnavailable);
+    let message = error.to_string();
+    for path in [&primary_marker, &fallback_marker] {
+        assert!(message.contains(&path.display().to_string()), "{message}");
+    }
+    assert!(message.contains("caller TMPDIR does not override per-request isolation"));
+    assert!(message.contains("policy.tmpdir"));
+    std::fs::write(&fallback_marker, b"gitdir: /repo/\xff/worktree\n")?;
+    assert_eq!(
+        worktree_git_marker(&fallback.join("tmp")),
+        Some(fallback_marker)
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-606. Trace: FR-011-AC-7.
+#[test]
+fn temporary_directory_finds_real_repository_above_placeholder() -> Result<()> {
+    let root = tempfile::tempdir_in("/tmp")?;
+    let marker = root.path().join(".git");
+    std::fs::create_dir_all(&marker)?;
+    std::fs::write(marker.join("HEAD"), "ref: refs/heads/main\n")?;
+    let nested = root.path().join("nested");
+    std::fs::create_dir_all(nested.join(".git"))?;
+    assert_eq!(
+        worktree_git_marker(&nested.join("not-created-yet")),
+        Some(marker)
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-469, SWM-606. Trace: FR-011-AC-7
 #[test]
 fn temporary_directory_is_short_outside_worktree_and_override_is_honored() -> Result<()> {
     use std::os::unix::net::UnixListener;
@@ -5791,6 +5884,8 @@ fn temporary_directory_is_short_outside_worktree_and_override_is_honored() -> Re
     let mut request = state.find(&id)?.clone();
     let repo = root.path().join("repo");
     std::fs::create_dir_all(repo.join(".git"))?;
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    policy.disk_path = repo.clone();
     request.cwd = repo.clone();
     request.caller_cargo_target_dir = Some(repo.join("target").to_string_lossy().into_owned());
     let mut command = Command::new("/usr/bin/env");
