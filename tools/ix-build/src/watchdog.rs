@@ -243,23 +243,25 @@ fn observe_with_clock(
                 rss_fallback_cap(record.memory_enforcement, request.memory_cap_bytes)
             });
             if let Some(cap) = cap {
-                let sample = request
+                if let Some(root) = request
                     .lease_record
                     .as_ref()
                     .and_then(|record| record.command.as_ref())
-                    .and_then(|root| processes.command_memory_sample(root));
-                if let Some(sample) = sample {
-                    observe_memory_sample(request, sample, cap);
-                } else if processes.group_has_live_members(watchdog.pid, Some(watchdog.pid)) {
-                    return Err(Error::new(
-                        ErrorCode::State,
-                        processes.memory_unavailable_detail(
-                            request
-                                .lease_record
-                                .as_ref()
-                                .and_then(|r| r.command.as_ref()),
-                        ),
-                    ));
+                {
+                    let sample = processes.command_memory_sample_result(root);
+                    // A reaped command may precede outcome publication. A live or
+                    // unverifiable root still needs sampling after changing groups.
+                    if sample.is_ok()
+                        || !processes.birth_identity_absent(root)
+                        || processes.group_has_live_members(watchdog.pid, Some(watchdog.pid))
+                    {
+                        observe_memory_result(
+                            request,
+                            sample,
+                            cap,
+                            config.memory_sample_failure_limit,
+                        )?;
+                    }
                 }
             }
         }
@@ -320,18 +322,55 @@ fn observe_with_clock(
     })
 }
 
+fn observe_memory_result(
+    request: &mut crate::model::Request,
+    sample: Result<crate::model::MemorySample>,
+    cap: u64,
+    failure_limit: u32,
+) -> Result<()> {
+    match sample {
+        Ok(sample) => observe_memory_sample(request, sample, cap),
+        Err(error) => {
+            request.memory_sample_failures = request.memory_sample_failures.saturating_add(1);
+            eprintln!(
+                "request={} memory_sample_unavailable consecutive={} limit={} detail={error}",
+                request.id.0, request.memory_sample_failures, failure_limit
+            );
+            if request.memory_sample_failures >= failure_limit {
+                return Err(Error::new(
+                    ErrorCode::State,
+                    format!(
+                        "{} consecutive command-tree memory samples unavailable (policy.memory_sample_failure_limit={failure_limit}); {}",
+                        request.memory_sample_failures, error.message
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn observe_memory_sample(
     request: &mut crate::model::Request,
     sample: crate::model::MemorySample,
     cap: u64,
 ) {
+    request.memory_sample_failures = 0;
     request.measured_memory_bytes = Some(sample.bytes);
     if let Some(record) = &mut request.lease_record {
+        record.latest_memory_sample = Some(sample.clone());
         if record.memory_sample.is_none() {
             let contributions = sample
                 .contributors
                 .iter()
-                .map(|row| format!("{}:{}", row.pid, row.bytes))
+                .map(|row| {
+                    format!(
+                        "{}:{}:{}",
+                        row.pid,
+                        row.bytes,
+                        row.metric.unwrap_or(sample.metric).as_str()
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             eprintln!(

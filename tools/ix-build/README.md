@@ -258,7 +258,8 @@ the kernel boot UUID to distinguish a reboot from boot-timestamp drift.
 Host-side recovery drains provably extinct PID namespaces and retains live or unverifiable leases.
 Use `recover --dry-run` to preview decisions and `recover --release <request-id> --reason <text>` for an authorized, audited operator release.
 The fallback watchdog counts only the command tree:
-Linux proportional anonymous memory (`Pss_Anon`) or macOS RSS. Its initial
+Linux proportional anonymous memory (`Pss_Anon`), with conservative status RSS
+fallbacks for unreadable processes, or macOS RSS. Its initial
 sample logs each contributing PID and bytes; cap diagnostics name the metric,
 measured bytes, and cap.
 A required systemd scope that cannot start with

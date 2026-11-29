@@ -118,7 +118,9 @@ Nested Cargo inherits `IX_BUILD_REAL_CARGO` from the admitted outer runner.
 Its success or failure passes directly to that command without state access,
 additional supervision, or signalling the outer lease. Linux memory sampling
 rechecks children that disappear during a procfs read. Zombies contribute zero;
-unreadable live processes retain the supervision-failure cleanup rule.
+unreadable live processes fall back to status anonymous RSS, then total RSS.
+Only consecutive wholly unavailable tree samples exhaust `memory_sample_failure_limit`
+(default 8); readable samples reset it.
 
 The generated `hold_ms` default is 5,400,000 ms (90 minutes), the ceiling for
 any command; tune it in each host's policy. If the limit ends a command,
@@ -144,7 +146,7 @@ hard limits keep the 8 GB/job fallback. Existing policies keep their values.
 
 Use `ix-build recover --dry-run` to inspect foreign leases without writing state, policy, aliases or failure logs. For an uncertain lease, preview an explicit operator decision with `ix-build recover --dry-run --release <request-id> --reason "owner confirmed ended sandbox"`. Omit `--dry-run` only when authorized to release it. Release refuses observed live worker, watchdog or command evidence. It requires an expired hold or a provably dead owner worker. An accepted release sends no signals and records the operator UID, reason and prior stop in an `operator_release` event with `IB_SUPERVISION_LOST`.
 
-The fallback watchdog counts only the launched command and its descendants, validated against the command's birth identity. Linux thread tasks are excluded so each address space is counted once. Linux uses summed `Pss_Anon` bytes from `/proc/<pid>/smaps_rollup`, proportionally accounting shared anonymous pages and excluding file/tmpfs mappings; macOS uses RSS. Each lease logs one initial sample with contributing PIDs/bytes; the sample that crosses the cap is saved in `lease_record.memory_sample`. A cap diagnostic includes measured bytes, cap bytes, and metric. Cgroup OOM diagnostics use `memory.peak` when available.
+The fallback watchdog counts only the launched command and its descendants, validated against the command's birth identity. Linux thread tasks are excluded so each address space is counted once. Linux uses summed `Pss_Anon` bytes from `/proc/<pid>/smaps_rollup`, proportionally accounting shared anonymous pages and excluding file/tmpfs mappings; unreadable Linux processes use conservative `status/RssAnon` or `status/VmRSS` fallbacks; macOS uses RSS. Exact per-process metrics are recorded in `lease_record.latest_memory_sample`, alongside the peak in `memory_sample`. Each lease logs one initial sample with contributing PIDs/bytes; the sample that crosses the cap is saved in `lease_record.memory_sample`. A cap diagnostic includes measured bytes, cap bytes, and metric. Cgroup OOM diagnostics use `memory.peak` when available.
 
 Each refusal or abnormal completion prints one diagnostic line to the caller
 and saves that same text as `message` in the event ledger and status JSON:
@@ -155,7 +157,7 @@ ix-build: <CODE> request=<id> limit=<policy key>=<value> measured=<value> (<what
 
 | Code | Limit source and measurement |
 |---|---|
-| `IB_RSS_CAP` | `policy.memory_limit_per_job_bytes*parallelism` (or the class override); measured command-tree `pss_anon` bytes on Linux, RSS on macOS |
+| `IB_RSS_CAP` | `policy.memory_limit_per_job_bytes*parallelism` (or the class override); measured command-tree proportional anonymous memory or conservative RSS fallback on Linux, RSS on macOS |
 | `IB_OOM_KILLED` | The same memory cap; the owned scope's `memory.events` counter or retained systemd `Result=oom-kill`. Reports sampled RSS and the actual counter, or counter unavailable with the Result source. `killed` names the owned scope when recorded. |
 | `IB_HOLD_TIMEOUT` | `policy.hold_ms`; elapsed lease milliseconds |
 | `IB_SUPERVISION_LOST` | Built-in `policy.supervision_required=true`; worker/watchdog evidence, or degraded supervision with observed exit 0 |

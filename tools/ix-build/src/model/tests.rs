@@ -61,6 +61,7 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         client: None,
         client_pid_namespace: None,
         supervision_detail: None,
+        memory_sample_failures: 0,
         trace: Default::default(),
         command_started_clock_ms: None,
         blocked_at_clock_ms: None,

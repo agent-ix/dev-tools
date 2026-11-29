@@ -239,6 +239,7 @@ pub(crate) fn enqueue_with_memory(
                 client: Some(Processes::self_identity()?),
                 client_pid_namespace: crate::process::pid_namespace()?,
                 supervision_detail: None,
+                memory_sample_failures: 0,
                 pid_namespace: crate::process::pid_namespace()?,
                 trace: ix_build::wire::RequestTrace {
                     lifecycle_state: "queued".to_owned(),
@@ -3498,6 +3499,7 @@ fn prepare_build_environment(
         rust_test_threads_env,
         record: LeaseRecord {
             memory_sample: None,
+            latest_memory_sample: None,
             cargo_build_jobs,
             cargo_build_jobs_clamped,
             rust_test_threads,

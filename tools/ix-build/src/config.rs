@@ -285,6 +285,8 @@ pub struct Config {
     pub policy_writer_wait_ms: u64,
     /// Grace after SIGTERM before SIGKILL.
     pub termination_grace_ms: u64,
+    /// Consecutive wholly unavailable command-tree samples before supervision is lost.
+    pub memory_sample_failure_limit: u32,
     /// Optional host-agent JSON measurement; absent uses local live telemetry.
     pub sample_file: Option<PathBuf>,
     /// Maximum cargo jobs for an otherwise idle host, divided by active leased units.
@@ -371,6 +373,7 @@ impl Default for Config {
             install_drain_timeout_ms: 1_200_000,
             policy_writer_wait_ms: 10_000,
             termination_grace_ms: 10_000,
+            memory_sample_failure_limit: 8,
             sample_file: None,
             cargo_build_jobs: None,
             rust_test_threads: None,
@@ -602,6 +605,9 @@ impl Config {
         }
         if self.hold_ms == 0 {
             return Err(invalid("hold_ms", "must be positive"));
+        }
+        if self.memory_sample_failure_limit == 0 {
+            return Err(invalid("memory_sample_failure_limit", "must be positive"));
         }
         if self.install_drain_timeout_ms == 0 || self.install_drain_timeout_ms > 86_400_000 {
             return Err(invalid("install_drain_timeout_ms", "must be 1..=86400000"));
@@ -1460,6 +1466,27 @@ mod drain_policy_tests {
                 .install_drain_timeout_ms,
             86_400_000
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod memory_sample_policy_tests {
+    use super::*;
+
+    /// Provenance: SWM-554 (3). Trace: FR-005-AC-4
+    #[test]
+    fn missing_failure_limit_defaults_to_eight_and_zero_is_rejected() -> Result<()> {
+        let mut config: Config = serde_json::from_str(include_str!("../policy.example.json"))?;
+        assert_eq!(config.memory_sample_failure_limit, 8);
+        config.memory_sample_failure_limit = 0;
+        let error = config
+            .validate()
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "expected invalid limit"))?;
+        assert!(error.message.contains("memory_sample_failure_limit"));
+        config.memory_sample_failure_limit = 3;
+        config.validate()?;
         Ok(())
     }
 }

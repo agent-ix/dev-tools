@@ -173,7 +173,7 @@ Nested Cargo uses the outer lease's `IX_BUILD_REAL_CARGO`, or PATH discovery,
 without reading policy or state. A failed nested executable returns its own
 status to the command. The outer runner owns outcome recording and cleanup.
 Linux memory sampling rechecks a disappearing child's procfs state; zombies
-contribute zero. An unreadable live process still fails supervision safely.
+contribute zero. Unreadable live processes use the [memory fallbacks](#command-tree-memory-fallbacks).
 
 ## Fields
 
@@ -402,12 +402,27 @@ The host must match the policy; stale or future samples block admission.
 
 Status reports measured `memory_available_bytes` in both admission modes.
 
-Linux memory sampling uses the lease's namespace-local `/proc` and the recorded
-command birth identity. A short-lived child can lose its address space while
-`stat` still says running. `smaps_rollup` ESRCH means there is no address space
-to charge at that instant. Empty or failed samples also recheck zombie/exited
-state and kernel-proven process disappearance. An unreadable or malformed live
-address space remains unavailable; it does not silently disable the cap.
+### Command-tree memory fallbacks
+
+Linux measures each live process with `smaps_rollup/Pss_Anon`. If that value is
+unreadable or missing, it uses `status/RssAnon`; older kernels without that field
+use `status/VmRSS`. Anonymous RSS counts shared anonymous pages in full, and
+VmRSS also includes resident file mappings, so these fallbacks are conservative.
+`lease_record.latest_memory_sample` retains the latest readable sample alongside
+the peak in `memory_sample`. Contributors name their individual metric (`pss_anon`,
+`rss_anon`, or `rss`). Aggregate metrics retain the existing `pss_anon` and `rss`
+spellings for compatibility with running workers. Any RSS fallback makes the
+aggregate `rss`, even when other contributors use proportional memory. The startup
+probe uses the same fallback reader. Zombies and processes proven gone are skipped.
+
+Readable members continue enforcing the cap even if another member is unavailable.
+Only polls with no measurable live member count toward
+`memory_sample_failure_limit` (positive integer, default 8). A successful sample,
+including a measured zero, resets the counter. At the default 250 ms poll interval,
+eight consecutive unavailable polls cause supervision loss. Diagnostics identify
+the PID, attempted procfs paths, OS errno for failed reads, and missing or malformed
+fields.
+
 Local sampling reads RAM counters without enumerating host processes.
 Lease-accounted admission uses reservations and the configured budget;
 low available RAM does not add a memory-pressure admission gate.
