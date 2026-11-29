@@ -30,8 +30,11 @@ Use a persistent shared state directory and an installed ix-build. Read the [hos
 
 The checks exit successfully. `ix_build_export_timestamp_seconds` advances and `ix_build_export_error` remains zero.
 The Build storage and cache dashboard has three rows: kache health, builds and queue health, and storage.
-Select the build filesystem mountpoint and device before interpreting the storage panels.
-Use cache_role to inspect cache servers or build clients.
+Storage panels select the verified build mounts in `alerts.yml`; update those selectors when host policy moves storage.
+Disk used percentage rises toward 100% as available space runs out.
+Host, cache-role, mountpoint, and device selectors are Grafana variables.
+Keep successful and abnormal outcomes in separate charts. Stack one dimension per chart, such as hosts for successes or diagnostic types for failures, so the top edge shows the total without a mixed host/outcome color key.
+Remote health is unknown until a read-only remote probe is available.
 Build-time trends describe daily performance; one-off marketing comparisons are separate data mining.
 
 Collection runs with low CPU and I/O priority. The collector allows the configured cache observation budget plus one second. Publication has a 64-second deadline, and Linux limits the service to 70 seconds.
