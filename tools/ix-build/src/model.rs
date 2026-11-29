@@ -151,12 +151,18 @@ pub struct LeaseRecord {
     /// Exact systemd scope owned by this lease, excluding nested caller scopes.
     #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_scope: Option<String>,
-    /// Observed kernel OOM-kill counter for this command's memory scope.
+    /// Maximum observed OOM-kill counter across verified command cgroups.
     #[serde(default)]
     pub oom_kill_count: u64,
-    /// The owned systemd unit reported Result=oom-kill; not a counter sample.
+    /// An owned or verified descendant unit reported Result=oom-kill.
     #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub scope_oom_killed: bool,
+    /// Actual OOM source, including a nested scope outside the lease.
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub oom_scope: Option<String>,
+    /// MemoryMax of the OOM source, when readable.
+    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
+    pub oom_scope_limit_bytes: Option<u64>,
     /// Identity of the launched command; memory accounting starts here.
     #[serde(default)]
     pub command: Option<ProcessIdentity>,

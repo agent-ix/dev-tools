@@ -832,6 +832,245 @@ fn deliberate_scope_oom_reports_limit_and_measured_memory() -> TestResult {
     Ok(())
 }
 
+/// Provenance: SWM-590. Trace: FR-005-AC-4
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "native Linux user bus; deliberate nested-scope 64 MiB OOM"]
+fn nested_scope_oom_is_attributed_to_the_request() -> TestResult {
+    for lease_scope in [true, false] {
+        let harness = Harness::new(1, 120_000)?;
+        let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
+        if lease_scope {
+            policy["memory_admission"] = json!("lease_accounted");
+            policy["memory_budget_bytes"] = json!(1_000_000_000_u64);
+            policy["memory_reserve_per_job_bytes"] = json!(1_000_000);
+            policy["memory_limit_per_job_bytes"] = json!(268_435_456);
+            policy["on_missing_cgroup"] = json!("refuse");
+        }
+        fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
+        let unit = format!(
+            "ix-build-nested-{}-{}.scope",
+            std::process::id(),
+            lease_scope
+        );
+        let marker = harness.root.path().join("membership");
+        let stderr = harness.root.path().join("caller.stderr");
+        let mut invocation = harness.cli();
+        if !lease_scope {
+            let empty = harness.root.path().join("empty-path");
+            fs::create_dir(&empty)?;
+            invocation.env("PATH", empty);
+        }
+        let mut child = invocation
+            .args([
+                "run",
+                "--owner",
+                "nested-fixture",
+                "--ticket",
+                "SWM-590",
+                "--",
+            ])
+            .args([
+                if lease_scope {
+                    "systemd-run"
+                } else {
+                    "/usr/bin/systemd-run"
+                },
+                "--user",
+                "--scope",
+                "--quiet",
+                "--unit",
+                &unit,
+                "-p",
+                "MemoryMax=67108864",
+                "-p",
+                "MemorySwapMax=0",
+                "--",
+            ])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "subprocess_fixture",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=4",
+            ])
+            .env("IX_BUILD_FIXTURE_MODE", "oom-fast")
+            .env("IX_BUILD_FIXTURE_MARKER", &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(fs::File::create(&stderr)?))
+            .spawn()?;
+        let outcome = complete_before(&mut child, Duration::from_secs(60))?;
+        let row = harness.request(0)?;
+        if row["code"] != "IB_OOM_KILLED" {
+            let unit_state = Command::new("systemctl")
+                .args([
+                    "--user",
+                    "show",
+                    &unit,
+                    "-p",
+                    "Result",
+                    "-p",
+                    "Leader",
+                    "-p",
+                    "InvocationID",
+                    "-p",
+                    "MemoryMax",
+                ])
+                .output()?;
+            eprintln!(
+                "NESTED_DIAGNOSTIC: {}\nCALLER: {}",
+                String::from_utf8_lossy(&unit_state.stdout),
+                fs::read_to_string(&stderr)?
+            );
+        }
+        // Release only this fixture's retained failed unit, never host state.
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", &unit])
+            .output()?;
+        assert!(!outcome.success());
+        assert_eq!(row["code"], "IB_OOM_KILLED", "{row}");
+        assert_eq!(row["limit_key"], "cgroup.memory.max", "{row}");
+        assert_eq!(row["limit_value"], 67_108_864, "{row}");
+        assert!(
+            row["killed"]
+                .as_str()
+                .is_some_and(|text| text.contains(&unit)),
+            "{row}"
+        );
+        assert_eq!(row["reason"], "rss_cap", "{row}");
+        assert!(
+            row["lease_record"]["oom_kill_count"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+                || row["lease_record"]["scope_oom_killed"] == true,
+            "{row}"
+        );
+        let membership = fs::read_to_string(marker)?;
+        assert!(membership.contains(&unit), "{membership}");
+        if lease_scope {
+            assert_eq!(row["lease_record"]["memory_enforcement"], "systemd_scope");
+            let owned = row["lease_record"]["memory_scope"]
+                .as_str()
+                .ok_or("no lease scope")?;
+            assert!(
+                !membership.contains(owned),
+                "fixture failed to escape lease scope"
+            );
+        }
+        let output = fs::read_to_string(stderr)?;
+        assert!(output.contains("warning: systemd-run --scope"), "{output}");
+        assert!(output.contains("ix-build run --memory"), "{output}");
+        assert!(output.contains("IB_OOM_KILLED"), "{output}");
+        assert!(!output.contains("IB_EXTERNAL_SIGNAL"), "{output}");
+        assert_eq!(harness.report()?["used_units"], 0);
+        eprintln!("NESTED_OOM lease_scope={lease_scope}: {}", row["message"]);
+    }
+    Ok(())
+}
+
+/// Provenance: SWM-590. Trace: FR-005-AC-4, FR-005-AC-7
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "native Linux user bus; nested success and manual-signal controls"]
+fn nested_scope_success_and_signal_do_not_invent_an_oom() -> TestResult {
+    for (payload, expected_code, expected_signal) in [
+        ("exit 0", None, None),
+        ("kill -TERM $$", Some("IB_EXTERNAL_SIGNAL"), Some(15)),
+    ] {
+        let harness = Harness::new(1, 30_000)?;
+        let unit = format!(
+            "ix-build-nested-control-{}-{}.scope",
+            std::process::id(),
+            expected_signal.unwrap_or(0)
+        );
+        let output = harness
+            .cli()
+            .args([
+                "run",
+                "--owner",
+                "control",
+                "--ticket",
+                "SWM-590",
+                "--",
+                "sh",
+                "-c",
+                "exec systemd-run --user --scope --quiet --unit=\"$1\" -- /bin/sh -c \"$2\"",
+                "--",
+                &unit,
+                payload,
+            ])
+            .output()?;
+        let row = harness.request(0)?;
+        let _ = Command::new("systemctl")
+            .args(["--user", "reset-failed", &unit])
+            .output()?;
+        assert_eq!(row["code"].as_str(), expected_code, "{row}");
+        assert_eq!(row["signal"].as_i64(), expected_signal, "{row}");
+        assert_eq!(output.status.success(), expected_code.is_none(), "{row}");
+        assert_eq!(row["lease_record"]["oom_kill_count"], 0);
+        assert_eq!(row["lease_record"]["scope_oom_killed"], false);
+        assert_eq!(harness.report()?["used_units"], 0);
+    }
+    Ok(())
+}
+
+/// Provenance: SWM-590. Trace: FR-005-AC-4, FR-005-AC-7
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "native Linux user bus; sequential scope and absolute-launch controls"]
+fn nested_scope_success_keeps_the_parent_and_absolute_launcher_working() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let output = harness
+        .cli()
+        .args([
+            "run",
+            "--owner",
+            "sequential",
+            "--ticket",
+            "SWM-590",
+            "--",
+            "/bin/sh",
+            "-c",
+            "systemd-run --user --scope --quiet /bin/sleep 1 && /bin/sleep 1",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(harness.request(0)?["state"], "succeeded");
+    let isolated = Harness::new(1, 30_000)?;
+    let empty_path = isolated.root.path().join("empty-path");
+    fs::create_dir(&empty_path)?;
+    let output = isolated
+        .cli()
+        .env("PATH", &empty_path)
+        .args([
+            "run",
+            "--owner",
+            "absolute",
+            "--ticket",
+            "SWM-590",
+            "--",
+            "/usr/bin/systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--",
+            "/bin/true",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(isolated.request(0)?["state"], "succeeded");
+    Ok(())
+}
+
 /// Provenance: SWM-421. Trace: FR-005-AC-4
 #[cfg(target_os = "linux")]
 #[test]
@@ -2208,15 +2447,21 @@ fn subprocess_fixture() -> TestResult {
         "workload inherited a coordination lock as stdin"
     );
     let mode = std::env::var("IX_BUILD_FIXTURE_MODE")?;
-    if mode == "oom" {
+    if mode == "oom" || mode == "oom-fast" {
+        #[cfg(target_os = "linux")]
+        if let Some(marker) = std::env::var_os("IX_BUILD_FIXTURE_MARKER") {
+            fs::write(marker, fs::read_to_string("/proc/self/cgroup")?)?;
+        }
         let mut allocations = Vec::new();
         for index in 0..32 {
             allocations.push(vec![42_u8; 4 * 1024 * 1024]);
             std::hint::black_box(&allocations);
-            if index == 3 {
+            if mode == "oom" && index == 3 {
                 std::thread::sleep(Duration::from_secs(12));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            if mode == "oom" {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
         return Err("cgroup did not enforce the 64 MiB cap".into());
     }

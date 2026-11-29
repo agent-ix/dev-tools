@@ -22,6 +22,7 @@ mod memory_policy_tests;
 mod memory_pressure;
 mod metrics;
 mod model;
+mod nested_scope;
 mod policy;
 mod process;
 mod provenance;
@@ -1088,6 +1089,16 @@ fn cargo_shim_class(mut read_env: impl FnMut(&str) -> Option<String>) -> String 
 
 fn main() {
     let arguments: Vec<_> = std::env::args_os().collect();
+    if nested_scope::invoked_as_shim(&arguments) {
+        let code = match nested_scope::run(&arguments) {
+            Ok(code) => code,
+            Err(error) => {
+                eprintln!("ix-build: nested scope: {error}");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
     if is_cargo_invocation(&arguments) {
         let code = match cargo_shim(&arguments) {
             Ok(code) => code,

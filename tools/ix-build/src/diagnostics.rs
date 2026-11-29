@@ -88,6 +88,7 @@ pub(crate) fn process(request: &Request, refused: bool) -> String {
     )
 }
 
+/// Implements: FR-005-AC-5.
 pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Diagnostic {
     let id = &request.id.0;
     if request.reason.as_deref() == Some("operator_release") {
@@ -141,14 +142,16 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
             request
                 .lease_record
                 .as_ref()
-                .and_then(|record| record.memory_scope.as_ref())
+                .and_then(|record| record.oom_scope.as_ref().or(record.memory_scope.as_ref()))
                 .map(|scope| format!("scope:{scope}/{}", command_name(request)))
                 .unwrap_or_else(|| killed.clone())
         } else {
             killed.clone()
         };
         let advice = if matches!(code, Code::RssCap | Code::OomKilled) {
-            let advice = if key == "request.memory_bytes" {
+            let advice = if key == "cgroup.memory.max" {
+                "cap source=nested scope MemoryMax; remove the nested cap and use ix-build run --memory within policy ceilings"
+            } else if key == "request.memory_bytes" {
                 "cap source=--memory; increase run --memory within policy.max_request_memory and the class cap"
             } else {
                 "cap source=per-job policy; increase the named per-job limit or request run --memory within the request and class ceilings"
@@ -197,10 +200,24 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
         .as_ref()
         .filter(|record| record.oom_kill_count > 0 || record.scope_oom_killed)
     {
+        let nested = record
+            .oom_scope
+            .as_ref()
+            .is_some_and(|scope| Some(scope) != record.memory_scope.as_ref());
         return finish(
             Code::OomKilled,
-            &memory_key,
-            request.memory_cap_bytes.unwrap_or(0).into(),
+            if nested {
+                "cgroup.memory.max"
+            } else {
+                &memory_key
+            },
+            if nested {
+                record
+                    .oom_scope_limit_bytes
+                    .map_or_else(|| Value::from("unavailable"), Value::from)
+            } else {
+                request.memory_cap_bytes.unwrap_or(0).into()
+            },
             request
                 .measured_memory_bytes
                 .map_or_else(|| Value::from("unavailable"), Value::from),
