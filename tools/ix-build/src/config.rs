@@ -372,7 +372,7 @@ impl Default for Config {
             owner_running_share: None,
             tmpdir: None,
             max_request_memory: None,
-            memory_expected_peak_percent: 100,
+            memory_expected_peak_percent: 50,
             memory_cap_overcommit_percent: 100,
             total_memory_bytes: total_memory,
             memory_pressure_full_avg60_max: 20.0,
@@ -429,9 +429,25 @@ impl Config {
             .unwrap_or(self.maximum_units.div_ceil(4).max(1))
     }
 
+    /// An allocation must also fit the live gates on an otherwise idle host.
+    /// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
     pub(crate) fn request_memory_cap(&self) -> Option<u64> {
-        self.max_request_memory
-            .or_else(|| self.build_memory_limit().map(|budget| budget / 2))
+        let configured = self
+            .max_request_memory
+            .or_else(|| self.build_memory_limit().map(|budget| budget / 2))?;
+        if self.memory_admission != MemoryAdmissionMode::LiveAvailable {
+            return Some(configured);
+        }
+        let reserve = self
+            .memory_reserve_bytes
+            .max(self.memory_available_floor_bytes);
+        let idle_peak_cap = u128::from(self.total_memory_bytes.saturating_sub(reserve)) * 100
+            / u128::from(self.memory_expected_peak_percent.max(1));
+        Some(
+            configured
+                .min(self.memory_cap_sum_limit())
+                .min(u64::try_from(idle_peak_cap).unwrap_or(u64::MAX)),
+        )
     }
 
     /// Keep the host reserve even when a configured budget exceeds physical RAM.
@@ -1560,7 +1576,7 @@ mod overcommit_tests {
     #[test]
     fn legacy_policies_get_safe_defaults_and_fraction_limits_are_bounded() -> Result<()> {
         let config = Config::from_slice(Path::new("/fixture/policy.json"), br#"{"memory_admission":"live_available","memory_per_unit_bytes":100,"memory_budget_bytes":null}"#)?;
-        assert_eq!(config.memory_expected_peak_percent, 100);
+        assert_eq!(config.memory_expected_peak_percent, 50);
         assert_eq!(config.memory_cap_overcommit_percent, 100);
         assert!(config.total_memory_bytes > 0);
         assert!(config.request_memory_cap().is_some_and(|cap| cap > 0));
@@ -1626,5 +1642,34 @@ mod overcommit_tests {
         assert_eq!(config.memory_cap_sum_limit(), u64::MAX);
         config.memory_expected_peak_percent = 100;
         assert_eq!(config.expected_memory_peak(u64::MAX), u64::MAX);
+    }
+
+    /// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
+    #[test]
+    fn live_request_ceiling_fits_idle_cap_sum_and_growth_without_changing_policy() {
+        let mut config = Config {
+            total_memory_bytes: 64_000_000_000,
+            memory_reserve_bytes: 20_000_000_000,
+            memory_available_floor_bytes: 8_000_000_000,
+            memory_budget_bytes: None,
+            max_request_memory: Some(64_000_000_000),
+            memory_admission: MemoryAdmissionMode::LiveAvailable,
+            ..Config::default()
+        };
+        // Cap sum: 64 - 20 = 44 GB, even with a 64 GB configured ceiling.
+        assert_eq!(config.request_memory_cap(), Some(44_000_000_000));
+        assert_eq!(config.max_request_memory, Some(64_000_000_000));
+        config.memory_cap_overcommit_percent = 200;
+        config.memory_expected_peak_percent = 100;
+        // Cap-sum permits 88 GB, but idle growth still permits only 44 GB.
+        assert_eq!(config.request_memory_cap(), Some(44_000_000_000));
+        config.memory_available_floor_bytes = 30_000_000_000;
+        assert_eq!(config.request_memory_cap(), Some(34_000_000_000));
+        config.memory_expected_peak_percent = 50;
+        assert_eq!(config.request_memory_cap(), Some(64_000_000_000));
+        config.memory_available_floor_bytes = 64_000_000_001;
+        assert_eq!(config.request_memory_cap(), Some(0));
+        config.memory_admission = MemoryAdmissionMode::LeaseAccounted;
+        assert_eq!(config.request_memory_cap(), Some(64_000_000_000));
     }
 }

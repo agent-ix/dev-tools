@@ -863,6 +863,7 @@ fn owner_turn_uses_ledger_order_across_reboot_and_wall_clock_step() -> Result<()
 #[test]
 fn live_growth_headroom_uses_current_usage_and_preserves_the_reserve() -> Result<()> {
     let mut config = policy();
+    config.memory_expected_peak_percent = 100;
     config.total_memory_bytes = 1000;
     config.memory_budget_bytes = Some(900);
     config.memory_reserve_bytes = 100;
@@ -937,6 +938,96 @@ fn live_growth_headroom_uses_current_usage_and_preserves_the_reserve() -> Result
     assert_eq!(
         state.admission_reason(&RequestId("r2".into()), &config, Some(&host), 500, 500)?,
         Some("memory_growth_headroom")
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
+#[test]
+fn live_memory_backfill_fits_both_bounds_and_stops_at_the_reservation_deadline() -> Result<()> {
+    const GB: u64 = 1_000_000_000;
+    let mut config = policy();
+    config.total_memory_bytes = 64 * GB;
+    config.memory_reserve_bytes = 20 * GB;
+    config.capacity_units = 8;
+    config.maximum_units = 8;
+    let mut first = request(1, 0, 1, 0);
+    first.phase = Phase::Running;
+    first.memory_cap_bytes = Some(12 * GB);
+    first.lease_record = Some(LeaseRecord {
+        latest_memory_sample: Some(MemorySample {
+            bytes: 2 * GB,
+            metric: MemoryMetric::Rss,
+            contributors: Vec::new(),
+        }),
+        ..Default::default()
+    });
+    let mut second = first.clone();
+    second.id = RequestId("r2".into());
+    second.sequence = 2;
+    let mut head = request(3, 2, 1, 0);
+    head.memory_cap_bytes = Some(40 * GB);
+    let mut small = request(4, 0, 1, 1);
+    small.memory_cap_bytes = Some(20 * GB);
+    let mut state = state(vec![first, second, head, small]);
+    let mut host = sample();
+    host.memory_available_bytes = Some(39_600_000_000);
+    // Head: caps 24 + 40 = 64 > 44; growth 4 + 4 + 20 + 20 = 48 > 39.6.
+    let blocks =
+        state.block_observations(&RequestId("r3".into()), &config, Some(&host), 500, 10)?;
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b.reason == "memory_cap_sum" && b.value == 64e9 && b.limit == 44e9)
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b.reason == "memory_growth_headroom" && b.value == 48e9 && b.limit == 39.6e9)
+    );
+    // Backfill: caps 24 + 20 = 44; growth 4 + 4 + 10 + 20 = 38 <= 39.6.
+    assert_eq!(
+        state.admission_reason(&RequestId("r4".into()), &config, Some(&host), 500, 10)?,
+        None
+    );
+    host.memory_available_bytes = Some(38 * GB - 1);
+    assert_eq!(
+        state.admission_reason(&RequestId("r4".into()), &config, Some(&host), 500, 10)?,
+        Some("memory_growth_headroom")
+    );
+    host.memory_available_bytes = Some(38 * GB);
+    assert_eq!(
+        state.admission_reason(&RequestId("r4".into()), &config, Some(&host), 500, 10)?,
+        None
+    );
+    state.requests[3].memory_cap_bytes = Some(20 * GB + 1);
+    assert_eq!(
+        state.admission_reason(&RequestId("r4".into()), &config, Some(&host), 500, 10)?,
+        Some("memory_cap_sum")
+    );
+    state.requests[3].memory_cap_bytes = Some(20 * GB);
+    let deadline = (u64::from(config.max_priority()) + 1) * config.aging_ms;
+    assert_eq!(
+        state.admission_reason(
+            &RequestId("r4".into()),
+            &config,
+            Some(&host),
+            500,
+            deadline - 1
+        )?,
+        None
+    );
+    assert_eq!(
+        state.admission_reason(&RequestId("r4".into()), &config, Some(&host), 500, deadline)?,
+        Some("fifo_or_priority_reservation")
+    );
+    // Ending running leases releases the bounded reservation and lets the head run.
+    state.requests[0].phase = Phase::Succeeded;
+    state.requests[1].phase = Phase::Succeeded;
+    host.memory_available_bytes = Some(64 * GB);
+    assert_eq!(
+        state.admission_reason(&RequestId("r3".into()), &config, Some(&host), 500, deadline)?,
+        None
     );
     Ok(())
 }
@@ -1029,5 +1120,66 @@ fn live_incident_ten_large_caps_cannot_grow_together_on_a_64_gb_host() -> Result
     }
     config.max_request_memory = None;
     assert_eq!(config.request_memory_cap(), Some(26 * GB));
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
+#[test]
+fn live_mitigated_five_running_builds_allow_growth_blocked_head_backfill() -> Result<()> {
+    const GB: u64 = 1_000_000_000;
+    let mut config = policy();
+    config.total_memory_bytes = 64 * GB;
+    config.memory_reserve_bytes = 12 * GB;
+    config.capacity_units = 16;
+    config.maximum_units = 16;
+    config.memory_expected_peak_percent = 40;
+    config.memory_cap_overcommit_percent = 150;
+    let mut requests = Vec::new();
+    for n in 1..=5 {
+        let mut r = request(n, 0, 1, 0);
+        r.phase = Phase::Running;
+        r.memory_cap_bytes = Some(12 * GB);
+        r.lease_record = Some(LeaseRecord {
+            latest_memory_sample: Some(MemorySample {
+                bytes: GB,
+                metric: MemoryMetric::Rss,
+                contributors: Vec::new(),
+            }),
+            ..Default::default()
+        });
+        requests.push(r);
+    }
+    let mut head = request(6, 2, 1, 0);
+    head.memory_cap_bytes = Some(18 * GB);
+    requests.push(head);
+    let mut small = request(7, 0, 1, 1);
+    small.memory_cap_bytes = Some(8 * GB);
+    requests.push(small);
+    let state = state(requests);
+    let mut host = sample();
+    host.memory_available_bytes = Some(35 * GB);
+    // Cap sum: 60 + 18 = 78 == (64 - 12) * 1.5, so only growth blocks.
+    // Unused growth: 5 * (4.8 - 1) + 7.2 + 12 = 38.2 GB > 35 GB.
+    assert_eq!(
+        state.admission_reason(&RequestId("r6".into()), &config, Some(&host), 500, 10)?,
+        Some("memory_growth_headroom")
+    );
+    let blocks =
+        state.block_observations(&RequestId("r6".into()), &config, Some(&host), 500, 10)?;
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(
+        (&*blocks[0].reason, blocks[0].value, blocks[0].limit),
+        ("memory_growth_headroom", 38.2e9, 35e9)
+    );
+    // Smaller candidate: 60 + 8 = 68 <= 78; 19 + 3.2 + 12 = 34.2 <= 35.
+    assert_eq!(
+        state.admission_reason(&RequestId("r7".into()), &config, Some(&host), 500, 10)?,
+        None
+    );
+    let deadline = (u64::from(config.max_priority()) + 1) * config.aging_ms;
+    assert_eq!(
+        state.admission_reason(&RequestId("r7".into()), &config, Some(&host), 500, deadline)?,
+        Some("fifo_or_priority_reservation")
+    );
     Ok(())
 }

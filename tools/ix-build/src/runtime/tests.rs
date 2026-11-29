@@ -6110,3 +6110,185 @@ fn class_ceiling_reduces_jobs_but_one_impossible_job_still_refuses() -> Result<(
     assert_eq!(parallelism, 4);
     Ok(())
 }
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
+#[test]
+fn live_idle_impossible_heads_are_refused_and_automatic_jobs_fit_before_grant() -> Result<()> {
+    const GB: u64 = 1_000_000_000;
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let head = queued(&store)?;
+    let next = queued(&store)?;
+    store.transaction(|state, original| {
+        let mut config = original.clone();
+        config.total_memory_bytes = 64 * GB;
+        config.capacity_units = 8;
+        config.maximum_units = 8;
+        config.memory_reserve_bytes = 20 * GB;
+        config.memory_available_floor_bytes = 8 * GB;
+        config.max_request_memory = Some(64 * GB);
+        config.memory_limit_per_job_bytes = 16 * GB;
+        config.cargo_build_jobs = Some(4);
+        let request = state.find_mut(&head)?;
+        // A fixed legacy or explicit cap cannot be silently resized.
+        request.memory_cap_bytes = Some(64 * GB);
+        request.memory_parallelism = None;
+        request.memory_limit_key = Some("request.memory_bytes".into());
+        assert!(refuse_impossible_head(state, &config, 100, 100)?);
+        let refused = state.find(&head)?;
+        assert!(refused.phase.terminal());
+        assert_eq!(refused.trace.lifecycle_state, "refused");
+        assert_eq!(
+            refused.trace.diagnostic.measured_value,
+            Some((64 * GB).into())
+        );
+        assert_eq!(refused.trace.diagnostic.limit_value, Some((44 * GB).into()));
+        assert!(
+            refused
+                .trace
+                .diagnostic
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("reduce memory or jobs"))
+        );
+        assert_eq!(state.next(&config, 100).map(|r| &r.id), Some(&next));
+        let request = state.find_mut(&next)?;
+        request.command = vec![
+            "cargo".into(),
+            "test".into(),
+            "-j4".into(),
+            "--".into(),
+            "--test-threads=4".into(),
+        ];
+        request.memory_parallelism = Some(4);
+        assert!(!refuse_impossible_head(state, &config, 100, 100)?);
+        grant_memory_fixture(state, &config, &next, 100, 100)?;
+        let request = state.find(&next)?;
+        // Four 16 GB workers become two: 32 <= the 44 GB idle bound.
+        assert_eq!(request.memory_cap_bytes, Some(32 * GB));
+        assert_eq!(request.memory_cargo_jobs, Some(2));
+        assert_eq!(request.memory_rust_test_threads, Some(2));
+        assert_eq!(
+            request
+                .lease_record
+                .as_ref()
+                .and_then(|r| r.cargo_build_jobs),
+            Some(2)
+        );
+        // The independent per-unit reserve can also be impossible while caps fit.
+        let mut impossible_units = request.clone();
+        impossible_units.units = 8;
+        config.memory_per_unit_bytes = 8 * GB;
+        let error = admission_memory_cap(&impossible_units, &config, 8)
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "impossible units accepted"))?;
+        let failure = crate::diagnostics::unscoped(&error, impossible_units.id.0);
+        assert_eq!(failure.diagnostic.limit_value, Some((64 * GB).into()));
+        assert_eq!(failure.diagnostic.measured_value, Some((84 * GB).into()));
+        assert!(
+            failure
+                .diagnostic
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("reduce request units"))
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-572.
+#[test]
+fn live_four_job_queue_drains_under_the_cap_sum_and_host_reserve() -> Result<()> {
+    const GB: u64 = 1_000_000_000;
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let mut ids = Vec::new();
+    for _ in 0..14 {
+        ids.push(queued(&store)?);
+    }
+    store.transaction(|state, original| {
+        let mut config = original.clone();
+        config.total_memory_bytes = 64 * GB;
+        config.capacity_units = 8;
+        config.maximum_units = 8;
+        config.memory_reserve_bytes = 20 * GB;
+        config.memory_available_floor_bytes = 8 * GB;
+        config.max_request_memory = None;
+        config.memory_limit_per_job_bytes = 10 * GB;
+        config.cargo_build_jobs = Some(4);
+        for id in &ids[..2] {
+            grant_memory_fixture(state, &config, id, 100, 100)?;
+            let r = state.find_mut(id)?;
+            r.memory_cap_bytes = Some(12 * GB);
+            r.lease_record
+                .as_mut()
+                .ok_or_else(|| Error::new(ErrorCode::State, "missing lease"))?
+                .latest_memory_sample = Some(crate::model::MemorySample {
+                bytes: 2 * GB,
+                metric: crate::model::MemoryMetric::Rss,
+                contributors: Vec::new(),
+            });
+        }
+        for id in &ids[2..] {
+            let r = state.find_mut(id)?;
+            r.class = "block".into();
+            r.command = vec![
+                "cargo".into(),
+                "test".into(),
+                "-j4".into(),
+                "--".into(),
+                "--test-threads=4".into(),
+            ];
+            r.memory_parallelism = Some(4);
+            r.memory_cap_bytes = Some(40 * GB);
+        }
+        let mut host = HostSample {
+            host: config.host.clone(),
+            observed_at_ms: 500,
+            memory_available_bytes: Some(39_600_000_000),
+            memory_available_error: None,
+            disk_available_bytes: u64::MAX,
+            memory_pressure: Default::default(),
+            load_one: 0.0,
+        };
+        for id in &ids[2..] {
+            assert!(!refuse_impossible_head(state, &config, 500, 500)?);
+            assert_eq!(
+                state.admission_reason(id, &config, Some(&host), 500, 500)?,
+                None
+            );
+            grant_memory_fixture(state, &config, id, 500, 500)?;
+            assert_eq!(state.find(id)?.memory_cap_bytes, Some(20 * GB));
+            assert_eq!(state.find(id)?.memory_cargo_jobs, Some(2));
+            // The first grant fills the cap-sum exactly: 12 + 12 + 20 = 44.
+            assert!(state.active_memory().memory_hard_cap_sum_bytes <= 44 * GB);
+            assert!(state.used() <= 8);
+            // Even every running tree at its cap leaves the full 20 GB reserve.
+            assert!(64 * GB - state.active_memory().memory_hard_cap_sum_bytes >= 20 * GB);
+            // Complete all running work, as the real scheduler will observe later.
+            let running: Vec<_> = state
+                .requests
+                .iter()
+                .filter(|r| r.phase == Phase::Running)
+                .map(|r| r.id.clone())
+                .collect();
+            for done in running {
+                state.finish(
+                    &done,
+                    Completion {
+                        code: Some(0),
+                        ..Default::default()
+                    },
+                    &config,
+                    500,
+                    500,
+                )?;
+            }
+            host.memory_available_bytes = Some(64 * GB);
+        }
+        assert!(state.requests.iter().all(|r| r.phase == Phase::Succeeded));
+        Ok(())
+    })?;
+    Ok(())
+}
