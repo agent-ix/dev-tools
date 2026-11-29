@@ -286,7 +286,7 @@ fn owned_oom_result_does_not_invent_a_memory_events_counter() -> Result<()> {
             request.lease_record = Some(LeaseRecord {memory_scope:scope.map(str::to_owned),memory_enforcement:MemoryEnforcement::SystemdScope,..Default::default()});
             record_scope_oom(request, Some(MemoryEnforcement::SystemdScope), count, result);
             state.finish(&id, Completion {signal:Some(9),..Completion::default()}, config, now_ms()?, clock_ms()?)?;
-            assert_eq!(state.find(&id)?.trace.diagnostic.message, Some(format!("ix-build: IB_OOM_KILLED request={} limit=policy.memory_limit_per_job_bytes*parallelism=67108864 measured=12345678 (rss_bytes; cgroup_oom_kill={counter}; cgroup_memory_peak_bytes=unavailable) killed={killed}", id.0)));
+            assert_eq!(state.find(&id)?.trace.diagnostic.message.as_deref().and_then(|message| message.split_once("; cap source=")).map(|parts| parts.0.to_owned()), Some(format!("ix-build: IB_OOM_KILLED request={} limit=policy.memory_limit_per_job_bytes*parallelism=67108864 measured=12345678 (rss_bytes; cgroup_oom_kill={counter}; cgroup_memory_peak_bytes=unavailable) killed={killed}", id.0)));
             assert_eq!(state.find(&id)?.lease_record.as_ref().map(|record|record.oom_kill_count), Some(count));
             assert_eq!(state.find(&id)?.reason.as_deref(), Some("rss_cap"));
             Ok(())
@@ -3041,7 +3041,13 @@ fn supervise_scope_exit(
     assert_eq!(report.requests[0].reason.as_deref(), Some(expected_reason));
     if expected_stop == Some(StopReason::MemoryCap) {
         assert_eq!(
-            report.requests[0].trace.diagnostic.message,
+            report.requests[0]
+                .trace
+                .diagnostic
+                .message
+                .as_deref()
+                .and_then(|message| message.split_once("; cap source="))
+                .map(|parts| parts.0.to_owned()),
             Some(format!(
                 "ix-build: IB_OOM_KILLED request={} limit=policy.memory_limit_per_job_bytes*parallelism=1000000 measured=123456 (rss_bytes; cgroup_oom_kill=1; cgroup_memory_peak_bytes=unavailable) killed=scope:owned.scope/true",
                 id.0
@@ -3391,7 +3397,11 @@ fn memory_cap_diagnostic_reports_measured_value_cap_and_metric() -> Result<()> {
         Ok(crate::diagnostics::for_request(&request, config, 100))
     })?;
     assert_eq!(
-        diagnostic.message,
+        diagnostic
+            .message
+            .as_deref()
+            .and_then(|message| message.split_once("; cap source="))
+            .map(|parts| parts.0.to_owned()),
         Some(format!(
             "ix-build: IB_RSS_CAP request={} limit=policy.memory_limit_per_job_bytes*parallelism=24000000000 measured=25000000000 (pss_anon) killed=pgid:42/true",
             id.0
@@ -6290,5 +6300,204 @@ fn live_four_job_queue_drains_under_the_cap_sum_and_host_reserve() -> Result<()>
         assert!(state.requests.iter().all(|r| r.phase == Phase::Succeeded));
         Ok(())
     })?;
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-570.
+#[test]
+fn launch_identity_unreadable_retries_then_matches_without_launching_twice() -> Result<()> {
+    let mut request = crate::metrics::tests::request(1, "fixture".into(), Phase::Running);
+    let watchdog = ProcessIdentity {
+        pid: 77,
+        started_seconds: 42,
+    };
+    request.watchdog = Some(watchdog.clone());
+    let mut reads = 0;
+    let mut pauses = 0;
+    verify_launch_watchdog_with(
+        &request,
+        &watchdog,
+        || {
+            reads += 1;
+            Processes::test_snapshot([(
+                watchdog.clone(),
+                watchdog.pid,
+                if reads < 3 {
+                    vec![]
+                } else {
+                    vec!["watchdog".into(), request.id.0.clone()]
+                },
+            )])
+        },
+        || {
+            pauses += 1;
+        },
+    )?;
+    assert_eq!(reads, 3);
+    assert_eq!(pauses, 2);
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-570.
+#[test]
+fn launch_identity_names_record_mismatch_unreadable_and_absence() -> Result<()> {
+    let mut request = crate::metrics::tests::request(1, "fixture".into(), Phase::Running);
+    let watchdog = ProcessIdentity {
+        pid: 77,
+        started_seconds: 42,
+    };
+    request.watchdog = Some(watchdog.clone());
+    for (arguments, birth, check, expected_reads) in [
+        (vec![], 42, "watchdog_identity_unreadable", 3),
+        (
+            vec!["watchdog".into(), request.id.0.clone()],
+            43,
+            "watchdog_identity_mismatch",
+            1,
+        ),
+    ] {
+        let mut reads = 0;
+        let error = verify_launch_watchdog_with(
+            &request,
+            &watchdog,
+            || {
+                reads += 1;
+                Processes::test_snapshot([(
+                    ProcessIdentity {
+                        pid: 77,
+                        started_seconds: birth,
+                    },
+                    77,
+                    arguments.clone(),
+                )])
+            },
+            || {},
+        )
+        .err()
+        .ok_or_else(|| Error::new(ErrorCode::State, "bad identity allowed launch"))?;
+        assert_eq!(reads, expected_reads);
+        for text in [
+            check,
+            "pid=77",
+            "namespace=",
+            "errno=",
+            "command not started",
+            "retryable",
+        ] {
+            assert!(
+                error.message.contains(text),
+                "{} lacks {text}",
+                error.message
+            );
+        }
+    }
+    let absent =
+        verify_launch_watchdog_with(&request, &watchdog, || Processes::test_snapshot([]), || {})
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "absent watchdog allowed launch"))?;
+    assert!(absent.message.contains("watchdog_identity_absent"));
+    request.watchdog = None;
+    let changed = verify_launch_watchdog_with(
+        &request,
+        &watchdog,
+        || panic!("record change must not read processes"),
+        || {},
+    )
+    .err()
+    .ok_or_else(|| Error::new(ErrorCode::State, "changed record allowed launch"))?;
+    assert!(changed.message.contains("watchdog_record_changed"));
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-570.
+#[test]
+fn launch_record_loss_finishes_once_without_returning_an_unscoped_worker_error() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let worker = ProcessIdentity {
+        pid: u32::MAX - 1,
+        started_seconds: 1,
+    };
+    let fence = claim_worker(&store, &id, &worker)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
+    let mut anchor = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()?;
+    let watchdog = Processes::read()
+        .member_identity(anchor.id())
+        .ok_or_else(|| Error::new(ErrorCode::State, "anchor identity missing"))?;
+    let request = store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.phase = Phase::Running;
+        request.watchdog = None; // The persisted record changed before start.
+        request.started_at_ms = Some(now_ms()?);
+        request.started_clock_ms = Some(clock_ms()?);
+        Ok(request.clone())
+    })?;
+    supervise(
+        &store,
+        &request,
+        &fence,
+        &watchdog,
+        &mut anchor,
+        &AtomicBool::new(false),
+    )?;
+    let (state, _) = store.snapshot()?;
+    let finished = state.find(&id)?;
+    assert_eq!(finished.phase, Phase::Failed);
+    assert!(finished.command_started_clock_ms.is_none());
+    assert_eq!(
+        finished.trace.diagnostic.code,
+        Some(ix_build::wire::Code::SupervisionLost)
+    );
+    let message = finished.trace.diagnostic.message.as_deref().unwrap_or("");
+    assert!(message.contains("watchdog_record_changed"), "{message}");
+    assert!(message.contains("retryable"), "{message}");
+    assert!(message.contains("killed=not-started/true"), "{message}");
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| event.request_id == id && event.trace.diagnostic.code.is_some())
+            .count(),
+        1
+    );
+    assert!(!store.path.join("failures.jsonl").exists());
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-472.
+#[test]
+fn cleanup_eperm_stream_is_deduplicated_and_never_claims_supervision_loss() -> Result<()> {
+    let mut diagnostics = CleanupSignalDiagnostics::default();
+    let mut messages = Vec::new();
+    for _ in 0..100 {
+        messages.extend(diagnostics.observe(nix::errno::Errno::EPERM, false, false));
+    }
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("group still exiting"));
+    assert!(!messages[0].contains("supervision_lost"));
+    assert!(
+        diagnostics
+            .observe(nix::errno::Errno::EPERM, true, true)
+            .is_none()
+    );
+    let expired = diagnostics
+        .observe(nix::errno::Errno::EPERM, true, false)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::State,
+                "missing live group after grace diagnostic",
+            )
+        })?;
+    assert!(expired.contains("remains after termination grace"));
+    assert!(!expired.contains("supervision_lost"));
+    assert!(
+        diagnostics
+            .observe(nix::errno::Errno::EPERM, true, false)
+            .is_none()
+    );
     Ok(())
 }

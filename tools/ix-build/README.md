@@ -315,3 +315,16 @@ for `policy_writer_wait_ms` (default 10,000 ms; valid 1..=86,400,000). The
 bounded blocking wait shares one budget across adoption's two locks. On
 timeout, `policy writer is busy` names the lock, elapsed wait and available
 Linux holder PID/command. Plain file edits with a backup remain supported.
+
+### Long multi-command gates
+
+Launch the entire gate inside one admission, for example
+`ix-build run --class point --memory 24GB -- cargo xtask gate`.
+The outer lease's `hold_ms` bounds the whole gate. Cargo queries (`metadata`,
+`--version`, `locate-project`, `pkgid`, `tree`, `help`) pass through the PATH
+shim with the caller's streams. Builds stream stdout and stderr while retaining
+request logs. Inner `ix-build run` calls and shim builds inherit the outer
+request identity and verify their membership in its live command tree.
+They share its memory budget and process supervision. The outer hold deadline
+also bounds nested commands. Retained
+queued children linked to a parent are cancelled when that parent finishes.

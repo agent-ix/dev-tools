@@ -1938,14 +1938,13 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
     let descendant_pid: i32 = fs::read_to_string(pid_file(&descendant))?.parse()?;
     let group = nix::unistd::getpgid(Some(Pid::from_raw(compiler_pid)))?;
     let cancelled_at = Instant::now();
-    assert!(
-        harness
-            .cli()
-            .args(["cancel", id])
-            .output()?
-            .status
-            .success()
-    );
+    // cancel now reports only after cleanup. Observe TERM grace while that
+    // caller is still waiting, then assert its final terminal confirmation.
+    let cancellation = harness
+        .cli()
+        .args(["cancel", id])
+        .stdout(Stdio::piped())
+        .spawn()?;
     observed(|| {
         pid_file(&marker).with_extension("term").exists()
             && pid_file(&descendant).with_extension("term").exists()
@@ -1957,6 +1956,9 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
         assert_eq!(kill(Pid::from_raw(descendant_pid), None), Ok(()));
         std::thread::sleep(Duration::from_millis(10));
     }
+    let cancelled = cancellation.wait_with_output()?;
+    assert!(cancelled.status.success());
+    assert!(String::from_utf8_lossy(&cancelled.stdout).contains("cancelled: group gone"));
     assert_eq!(complete(&mut child)?.code(), Some(130));
     assert!(
         cancelled_at.elapsed() >= Duration::from_millis(1500),
@@ -2232,6 +2234,75 @@ fn subprocess_fixture() -> TestResult {
     writeln!(file, "invoked")?;
     file.sync_all()?;
     match mode.as_str() {
+        "nested-gate" => {
+            let metadata = Command::new("cargo")
+                .args(["metadata", "--no-deps", "--format-version", "1"])
+                .output()?;
+            assert!(
+                metadata.status.success(),
+                "{}",
+                String::from_utf8_lossy(&metadata.stderr)
+            );
+            let metadata: Value = serde_json::from_slice(&metadata.stdout)?;
+            assert_eq!(metadata["packages"][0]["name"], "nested-smoke");
+            let binary = std::env::var_os("IX_NESTED_BINARY").ok_or("nested binary missing")?;
+            let literal = Command::new(&binary)
+                .args(["run", "--", "/usr/bin/printf", "%s\n", "-j", "99"])
+                .output()?;
+            assert!(
+                literal.status.success(),
+                "{}",
+                String::from_utf8_lossy(&literal.stderr)
+            );
+            assert_eq!(literal.stdout, b"-j\n99\n");
+            for _ in 0..2 {
+                let output = Command::new(&binary)
+                    .args([
+                        "run",
+                        "--owner",
+                        "nested-fixture",
+                        "--",
+                        "cargo",
+                        "check",
+                        "--offline",
+                        "-j",
+                        "3",
+                    ])
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("request="));
+            }
+            fs::write(
+                "build.rs",
+                r#"fn main() {
+                assert_eq!(std::env::var("CARGO_BUILD_JOBS").as_deref(), Ok("1"));
+                assert_eq!(std::env::var("RUST_TEST_THREADS").as_deref(), Ok("1"));
+            }"#,
+            )?;
+            let real_cargo = std::env::var_os("IX_BUILD_REAL_CARGO").ok_or("real cargo missing")?;
+            let limited = Command::new(&binary)
+                .args([
+                    "run",
+                    "--",
+                    "env",
+                    "CARGO_BUILD_JOBS=1",
+                    "RUST_TEST_THREADS=1",
+                ])
+                .arg(real_cargo)
+                .args(["check", "--offline"])
+                .output()?;
+            assert!(
+                limited.status.success(),
+                "{}",
+                String::from_utf8_lossy(&limited.stderr)
+            );
+            println!("nested gate stdout reached caller");
+            eprintln!("nested gate stderr reached caller");
+        }
         "churn" => {
             for _ in 0..12_000 {
                 assert!(Command::new("/usr/bin/true").status()?.success());
@@ -2350,9 +2421,19 @@ fn jobsfit_usual_lane_command_reaches_real_cargo_and_test_child() -> TestResult 
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(String::from_utf8_lossy(&output.stderr).contains(&format!(
-                "jobs requested=4 granted={granted} limit=policy.max_request_memory={ceiling}"
-            )));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("jobs requested=4 granted={granted}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("per_job_limit_bytes={per_job}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("request_memory_ceiling={ceiling}")),
+                "{stderr}"
+            );
             let status = harness.report()?;
             assert_eq!(status["requests"][0]["requested_jobs"], 4);
             assert_eq!(status["requests"][0]["granted_jobs"], granted);
@@ -2362,5 +2443,158 @@ fn jobsfit_usual_lane_command_reaches_real_cargo_and_test_child() -> TestResult 
             );
         }
     }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-571.
+#[test]
+fn shim_metadata_stdout_round_trips_without_admission() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let shim = root.path().join("cargo");
+    std::os::unix::fs::symlink(smoke_binary(), &shim)?;
+    let real = Command::new("rustup").args(["which", "cargo"]).output()?;
+    assert!(real.status.success());
+    let project = root.path().join("project");
+    fs::create_dir_all(project.join("src"))?;
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"metadata-smoke\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(project.join("src/lib.rs"), "")?;
+    let forbidden = root.path().join("must-not-create");
+    let output = Command::new(shim)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(project)
+        .env(
+            "IX_BUILD_REAL_CARGO",
+            String::from_utf8(real.stdout)?.trim(),
+        )
+        .env("IX_BUILD_STATE", &forbidden)
+        .env("IX_BUILD_CONFIG", forbidden.join("policy.json"))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(metadata["packages"][0]["name"], "metadata-smoke");
+    assert!(!forbidden.exists());
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-571.
+#[test]
+fn nested_gate_reuses_one_lease_and_streams_both_outputs() -> TestResult {
+    let harness = Harness::new(3, 30_000)?;
+    let real = Command::new("rustup").args(["which", "cargo"]).output()?;
+    assert!(real.status.success());
+    let real = String::from_utf8(real.stdout)?;
+    let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
+    policy["real_cargo"] = json!(real.trim());
+    policy["owner_running_share"] = json!(1);
+    policy["cargo_build_jobs"] = json!(3);
+    policy["rust_test_threads"] = json!(4);
+    fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
+    let project = harness.root.path().join("project");
+    fs::create_dir_all(project.join("src"))?;
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"nested-smoke\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(project.join("src/lib.rs"), "pub fn smoke() {}\n")?;
+    let shim = harness.root.path().join("shim");
+    fs::create_dir(&shim)?;
+    std::os::unix::fs::symlink(smoke_binary(), shim.join("cargo"))?;
+    let path = std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(
+        &std::env::var_os("PATH").ok_or("PATH missing")?,
+    )))?;
+    let output = harness
+        .cli()
+        .args(["run", "--owner", "nested-fixture", "--units", "3", "--"])
+        .arg(std::env::current_exe()?)
+        .args(["--exact", "subprocess_fixture", "--ignored", "--nocapture"])
+        .current_dir(project)
+        .env("IX_BUILD_FIXTURE_MODE", "nested-gate")
+        .env(
+            "IX_BUILD_FIXTURE_MARKER",
+            harness.root.path().join("marker"),
+        )
+        .env(
+            "IX_BUILD_FIXTURE_RELEASE",
+            harness.root.path().join("release"),
+        )
+        .env("IX_NESTED_BINARY", smoke_binary())
+        .env("PATH", path)
+        .env_remove("IX_BUILD_REQUEST_ID")
+        .env_remove("IX_BUILD_LEASE_STATE")
+        .env_remove("IX_BUILD_LEASE")
+        .env_remove("LOCKED_BUILD_LEASE")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("nested gate stdout reached caller"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nested gate stderr reached caller"));
+    let report = harness.report()?;
+    assert_eq!(
+        report["requests"]
+            .as_array()
+            .ok_or("requests missing")?
+            .len(),
+        1,
+        "{report}"
+    );
+    assert_eq!(report["requests"][0]["state"], "succeeded");
+    assert_eq!(report["used_units"], 0);
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-561.
+#[test]
+fn status_exits_cleanly_when_downstream_stdout_is_closed() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let (reader, writer) = nix::unistd::pipe()?;
+    drop(reader);
+    let output = harness
+        .cli()
+        .arg("status")
+        .stdout(Stdio::from(writer))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("IB_STATE_UNAVAILABLE"), "{stderr}");
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-472.
+#[test]
+fn cancel_prints_group_gone_only_after_terminal_cancelled_state() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let marker = harness.root.path().join("cancel-marker");
+    let mut child = harness.command("block", &marker, &harness.root.path().join("never"), 1)?;
+    observed(|| marker.exists());
+    let row = harness.request(0)?;
+    let id = row["request_id"].as_str().ok_or("id missing")?;
+    let output = harness.cli().args(["cancel", id]).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("cancelled: group gone request={id}\n")
+    );
+    assert_eq!(harness.request(0)?["state"], "cancelled");
+    assert!(!fixture_alive(&marker)?);
+    assert_eq!(complete(&mut child)?.code(), Some(130));
     Ok(())
 }

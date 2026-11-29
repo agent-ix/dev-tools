@@ -252,6 +252,9 @@ pub enum MemoryEnforcement {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Request {
+    /// Inherited lease for queued children retained across launcher versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_request: Option<RequestId>,
     #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub cache_intent: crate::cache_publish::Intent,
     /// Original caller identity, independent of later scheduler launches.
@@ -1279,7 +1282,20 @@ impl State {
             .ok_or_else(|| Error::new(ErrorCode::Request, "unknown request"))?;
         self.memory_history
             .record(request, config.memory_rss_window_requests);
-        self.event(id, config, now, clock)
+        self.event(id, config, now, clock)?;
+        let children: Vec<_> = self
+            .requests
+            .iter()
+            .filter(|request| {
+                request.phase == Phase::Queued && request.parent_request.as_ref() == Some(id)
+            })
+            .map(|request| request.id.clone())
+            .collect();
+        for child in children {
+            self.find_mut(&child)?.stop = Some(StopReason::Cancelled);
+            self.finish(&child, Completion::default(), config, now, clock)?;
+        }
+        Ok(())
     }
 }
 

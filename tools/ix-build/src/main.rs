@@ -485,6 +485,9 @@ fn execute(cli: Cli) -> Result<i32> {
             command,
         } => {
             crate::cargo_home::check_command(&command)?;
+            if let Some(mut nested) = runtime::nested_command(&store, &command)? {
+                return Err(nested.exec().into());
+            }
             let owner = owner.unwrap_or_else(default_owner);
             let ticket = ticket.unwrap_or_else(default_ticket);
             let class_name = class.as_deref().unwrap_or("periodic");
@@ -504,7 +507,10 @@ fn execute(cli: Cli) -> Result<i32> {
             wait_and_report(&store, &id, workers)
         }
         Action::Status => {
-            println!("{}", serde_json::to_string(&runtime::status(&store)?)?);
+            write_stdout(format_args!(
+                "{}\n",
+                serde_json::to_string(&runtime::status(&store)?)?
+            ))?;
             Ok(0)
         }
         Action::Queue { command } => {
@@ -523,7 +529,19 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Cancel { request } => {
-            runtime::cancel(&store, &RequestId(request))?;
+            let id = RequestId(request);
+            runtime::cancel(&store, &id)?;
+            runtime::wait(&store, &id, Vec::new())?;
+            let (state, _) = store.snapshot()?;
+            if state.find(&id)?.phase == model::Phase::Cancelled {
+                write_stdout(format_args!("cancelled: group gone request={}\n", id.0))?;
+            } else {
+                write_stdout(format_args!(
+                    "request={} state={:?}\n",
+                    id.0,
+                    state.find(&id)?.phase
+                ))?;
+            }
             Ok(0)
         }
         Action::Recover { handoff_queued, .. } => {
@@ -584,12 +602,23 @@ fn execute(cli: Cli) -> Result<i32> {
     }
 }
 
+/// A downstream reader ending its input is a successful end of a status stream.
+/// Provenance: SWM-561. Implements: FR-005-AC-4.
+fn write_stdout(arguments: std::fmt::Arguments<'_>) -> Result<()> {
+    use std::io::Write;
+    match std::io::stdout().lock().write_fmt(arguments) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn wait_and_report(
     store: &store::Store,
     id: &RequestId,
     workers: Vec<std::process::Child>,
 ) -> Result<i32> {
-    let (exit_code, _) = runtime::wait(store, id, workers)?;
+    let (exit_code, _) = runtime::wait_with_output(store, id, workers)?;
     let (state, _) = store.snapshot()?;
     let request = state.find(id)?;
     let failure = diagnostics::Failure {
@@ -937,7 +966,33 @@ fn cargo_shim_command(invocation: CargoShimInvocation<'_>) -> Result<Command> {
 }
 
 fn cargo_shim(arguments: &[OsString]) -> Result<i32> {
+    if cargo_read_only(arguments) {
+        let real_cargo = nested_real_cargo()?;
+        let mut command = Command::new(real_cargo);
+        command.arg0("cargo").args(arguments.iter().skip(1));
+        return Err(command.exec().into());
+    }
     crate::cargo_home::check_command(&["cargo".to_owned()])?;
+    if std::env::var_os("IX_BUILD_REQUEST_ID").is_some()
+        && std::env::var_os("IX_BUILD_LEASE_STATE").is_some()
+    {
+        let real_cargo = nested_real_cargo()?;
+        let (state, config) =
+            resolve_paths(None, None, |name| std::env::var_os(name).map(PathBuf::from))?;
+        let store = runtime::open(&state, &config)?;
+        let command: Vec<_> = std::iter::once(real_cargo.to_string_lossy().into_owned())
+            .chain(
+                arguments
+                    .iter()
+                    .skip(1)
+                    .map(|arg| arg.to_string_lossy().into_owned()),
+            )
+            .collect();
+        if let Some(mut nested) = runtime::nested_command(&store, &command)? {
+            nested.arg0("cargo");
+            return Err(nested.exec().into());
+        }
+    }
     if inside_admitted_run(|name| std::env::var(name).ok()) {
         // No state resolution, creation, probing or policy initialization here.
         // The outer runner already owns admission and target configuration.
@@ -979,6 +1034,32 @@ fn cargo_shim(arguments: &[OsString]) -> Result<i32> {
     })?;
     let error = command.exec();
     Err(error.into())
+}
+
+/// Cargo queries preserve the caller's streams without opening an admission store.
+fn cargo_read_only(arguments: &[OsString]) -> bool {
+    let mut arguments = arguments.iter().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--color" | "--config" | "-C" | "-Z") => {
+                arguments.next();
+            }
+            Some(
+                "--verbose" | "-v" | "-vv" | "--quiet" | "-q" | "--locked" | "--offline"
+                | "--frozen",
+            ) => {}
+            Some(value)
+                if value.starts_with('+')
+                    || value.starts_with("--color=")
+                    || value.starts_with("--config=") => {}
+            Some(
+                "metadata" | "--version" | "-V" | "locate-project" | "pkgid" | "tree" | "help"
+                | "--help" | "-h",
+            ) => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn inside_admitted_run(mut env: impl FnMut(&str) -> Option<String>) -> bool {

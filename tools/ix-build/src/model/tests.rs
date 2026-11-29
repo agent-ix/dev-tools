@@ -61,6 +61,7 @@ fn sample() -> HostSample {
 
 fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
     Request {
+        parent_request: None,
         cache_intent: Default::default(),
         telemetry: Default::default(),
         client: None,
@@ -456,7 +457,15 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
                 ));
             }
         };
-        assert_eq!(message, expected_line);
+        if matches!(expected, Code::RssCap | Code::OomKilled) {
+            assert_eq!(
+                message.split_once("; cap source=").map(|parts| parts.0),
+                Some(expected_line)
+            );
+            assert!(message.contains("increase"));
+        } else {
+            assert_eq!(message, expected_line);
+        }
         assert!(
             message.starts_with("ix-build: IB_")
                 && message.contains(" limit=")
@@ -1181,5 +1190,34 @@ fn live_mitigated_five_running_builds_allow_growth_blocked_head_backfill() -> Re
         state.admission_reason(&RequestId("r7".into()), &config, Some(&host), 500, deadline)?,
         Some("fifo_or_priority_reservation")
     );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-571.
+#[test]
+fn parent_exit_withdraws_queued_children_without_touching_unrelated_requests() -> Result<()> {
+    let mut parent = request(1, 0, 1, 0);
+    parent.phase = Phase::Running;
+    let mut child = request(2, 0, 1, 0);
+    child.parent_request = Some(parent.id.clone());
+    let unrelated = request(3, 0, 1, 0);
+    let parent_id = parent.id.clone();
+    let child_id = child.id.clone();
+    let other_id = unrelated.id.clone();
+    let mut state = state(vec![parent, child, unrelated]);
+    state.finish(
+        &parent_id,
+        Completion {
+            code: Some(0),
+            signal: None,
+            reason: None,
+        },
+        &policy(),
+        10,
+        10,
+    )?;
+    assert_eq!(state.find(&child_id)?.phase, Phase::Cancelled);
+    assert_eq!(state.find(&child_id)?.reason.as_deref(), Some("cancelled"));
+    assert_eq!(state.find(&other_id)?.phase, Phase::Queued);
     Ok(())
 }
