@@ -1096,6 +1096,11 @@ impl Harness {
             .arg(&self.config);
         if let Some(bus) = &self.bus_address {
             command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+            // Some systemd versions use the private manager socket before DBus.
+            command.env(
+                "XDG_RUNTIME_DIR",
+                self.root.path().join("unavailable-runtime"),
+            );
         }
         command
     }

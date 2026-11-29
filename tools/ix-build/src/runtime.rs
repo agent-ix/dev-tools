@@ -2942,15 +2942,18 @@ fn start_command(
             enforcement,
             MemoryEnforcement::RssWatchdog | MemoryEnforcement::Refused
         ) {
-            lease_record.memory_fallback_reason =
-                Some(format!("{}; {}", memory_backend_unavailable_detail(), {
+            lease_record.memory_fallback_reason = Some(format!(
+                "aggregate slice limit is not enforced; {}; {}",
+                memory_backend_unavailable_detail(),
+                {
                     let processes = Processes::read();
                     if processes.can_sample_memory() {
                         "command-tree RSS fallback available".to_owned()
                     } else {
                         processes.memory_unavailable_detail(None)
                     }
-                }));
+                }
+            ));
         }
         lease_record.memory_enforcement = enforcement;
         if enforcement == MemoryEnforcement::Refused {
