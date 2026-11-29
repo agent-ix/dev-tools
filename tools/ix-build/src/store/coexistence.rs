@@ -17,6 +17,8 @@ pub(super) struct Marker {
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Extensions {
+    #[serde(default)]
+    memory_history: crate::memory_history::MemoryHistory,
     schema_version: u32,
     store_id: String,
     requests: BTreeMap<String, Vec<Request>>,
@@ -72,10 +74,15 @@ impl Extensions {
                 "coexistence metadata missing or belongs to another store",
             ));
         }
-        let value = existing.unwrap_or_else(|| Self {
-            schema_version: 1,
-            store_id: state.store_id.clone(),
-            ..Self::default()
+        let value = existing.unwrap_or_else(|| {
+            let mut history = state.memory_history.clone();
+            history.confirm_all();
+            Self {
+                schema_version: 1,
+                store_id: state.store_id.clone(),
+                memory_history: history,
+                ..Self::default()
+            }
         });
         if value.schema_version != 1 || value.store_id != state.store_id {
             return Err(Error::new(
@@ -86,6 +93,9 @@ impl Extensions {
         Ok(value)
     }
     pub(super) fn apply(&self, state: &mut State) {
+        let mut history = self.memory_history.clone();
+        history.confirm(&state.requests);
+        state.memory_history = history;
         for request in &mut state.requests {
             let Some(versions) = self.requests.get(&request.id.0) else {
                 continue;
@@ -114,6 +124,12 @@ impl Extensions {
             else {
                 continue;
             };
+            request.memory_parallelism = request.memory_parallelism.or(saved.memory_parallelism);
+            request.memory_cargo_jobs = request.memory_cargo_jobs.or(saved.memory_cargo_jobs);
+            request.memory_rust_test_threads = request
+                .memory_rust_test_threads
+                .or(saved.memory_rust_test_threads);
+            request.peak_rss_bytes = request.peak_rss_bytes.max(saved.peak_rss_bytes);
             if let (Some(current), Some(previous)) =
                 (&mut request.lease_record, &saved.lease_record)
                 && current.command.as_ref().map(|p| (p.pid, p.started_seconds))
@@ -132,6 +148,15 @@ impl Extensions {
                     current.memory_scope = previous.memory_scope.clone();
                 }
                 current.scope_oom_killed |= previous.scope_oom_killed;
+                if current.memory_slice.is_none() {
+                    current.memory_slice = previous.memory_slice.clone();
+                }
+                if current.memory_slice_limit_bytes.is_none() {
+                    current.memory_slice_limit_bytes = previous.memory_slice_limit_bytes;
+                }
+                if current.memory_fallback_reason.is_none() {
+                    current.memory_fallback_reason = previous.memory_fallback_reason.clone();
+                }
             }
             if let Some(exact) = self.requests.get(&request.id.0).and_then(|versions| {
                 versions.iter().rev().find(|candidate| {
@@ -186,6 +211,8 @@ impl Extensions {
         });
     }
     pub(super) fn capture(&mut self, state: &State) {
+        self.memory_history.confirm(&state.requests);
+        self.memory_history.merge(&state.memory_history);
         for request in &state.requests {
             let versions = self.requests.entry(request.id.0.clone()).or_default();
             if let Some(saved) = versions
@@ -286,7 +313,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn fixture() -> Result<(tempfile::TempDir, Store, crate::model::RequestId)> {
+    pub(super) fn fixture() -> Result<(tempfile::TempDir, Store, crate::model::RequestId)> {
         let root = tempfile::tempdir()?;
         let policy = root.path().join("policy.json");
         fs::write(
@@ -346,6 +373,9 @@ mod tests {
                 cache_wrapper: Some("/fixture/kache".into()),
                 cache_wrapper_status: crate::model::CacheWrapperStatus::Enabled,
                 memory_scope: Some("fixture.scope".into()),
+                memory_slice: Some("ixbuildfixture.slice".into()),
+                memory_slice_limit_bytes: Some(4000000000),
+                memory_fallback_reason: Some("fixture unavailable".into()),
                 scope_oom_killed: true,
                 ..Default::default()
             });
@@ -361,6 +391,9 @@ mod tests {
             "cache_wrapper_status",
             "memory_scope",
             "scope_oom_killed",
+            "memory_slice",
+            "memory_slice_limit_bytes",
+            "memory_fallback_reason",
         ] {
             assert!(lease.get(key).is_none());
         }
@@ -375,6 +408,12 @@ mod tests {
             crate::model::CacheWrapperStatus::Enabled
         );
         assert_eq!(record.memory_scope.as_deref(), Some("fixture.scope"));
+        assert_eq!(record.memory_slice.as_deref(), Some("ixbuildfixture.slice"));
+        assert_eq!(record.memory_slice_limit_bytes, Some(4000000000));
+        assert_eq!(
+            record.memory_fallback_reason.as_deref(),
+            Some("fixture unavailable")
+        );
         assert!(record.scope_oom_killed);
         // Simulate the old writer's terminal update and loss of unknown fields.
         let mut legacy: State = serde_json::from_slice(&raw)?;
@@ -509,3 +548,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod memory_tests;

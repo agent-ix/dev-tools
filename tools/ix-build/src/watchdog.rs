@@ -230,6 +230,14 @@ fn observe_with_clock(
         {
             request.stop = Some(StopReason::TimedOut);
         }
+        if let Some(bytes) = request
+            .lease_record
+            .as_ref()
+            .and_then(|r| r.command.as_ref())
+            .and_then(|root| processes.command_rss_bytes(root))
+        {
+            request.peak_rss_bytes = Some(request.peak_rss_bytes.unwrap_or(0).max(bytes));
+        }
         if request.stop.is_none() {
             let cap = request.lease_record.as_ref().and_then(|record| {
                 rss_fallback_cap(record.memory_enforcement, request.memory_cap_bytes)

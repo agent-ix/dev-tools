@@ -66,6 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let swap = std::fs::read_to_string(group.join("memory.swap.max"))?;
     assert_eq!(maximum.trim(), "2147483648");
     assert_eq!(swap.trim(), "0");
+    let parent = group.parent().ok_or("scope parent missing")?;
+    assert!(parent.file_name().ok_or("slice name missing")?.to_string_lossy().starts_with("ixbuild"));
+    assert_eq!(std::fs::read_to_string(parent.join("memory.max"))?.trim(), "4294967296");
     std::fs::write(std::env::var_os("SCOPE_SMOKE_EVIDENCE").ok_or("evidence path missing")?, format!("MemoryMax={} MemorySwapMax={} cgroup={}\n", maximum.trim(), swap.trim(), relative))?;
     Ok(())
 }
@@ -111,6 +114,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{row}"
     );
     assert_eq!(row["memory_cap_bytes"], 2_147_483_648_u64);
+    // This store's unique slice contains only the completed fixture command.
+    let slice = row["lease_record"]["memory_slice"]
+        .as_str()
+        .ok_or("missing fixture slice")?;
+    let cleanup = Command::new("systemctl")
+        .args(["--user", "stop", slice])
+        .output()?;
+    assert!(
+        cleanup.status.success(),
+        "fixture slice cleanup: {}",
+        String::from_utf8_lossy(&cleanup.stderr)
+    );
     eprintln!(
         "SWM-435 real cargo check: exit=0 supervision_required=true {}",
         fs::read_to_string(evidence)?.trim()
@@ -764,7 +779,14 @@ fn deliberate_scope_oom_reports_limit_and_measured_memory() -> TestResult {
 #[test]
 #[ignore = "native Linux exact scope probe and RSS fallback enforcement"]
 fn scope_probe_failure_uses_rss_fallback_and_enforces_the_cap() -> TestResult {
-    let harness = Harness::new(1, 120000)?;
+    let mut harness = Harness::new(1, 120000)?;
+    harness.bus_address = Some(
+        format!(
+            "unix:path={}/unavailable-bus",
+            harness.root.path().display()
+        )
+        .into(),
+    );
     let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
     policy["memory_admission"] = json!("lease_accounted");
     policy["memory_budget_bytes"] = json!(1_000_000_000_u64);
@@ -779,18 +801,22 @@ fn scope_probe_failure_uses_rss_fallback_and_enforces_the_cap() -> TestResult {
     )?;
     assert!(!complete_before(&mut child, Duration::from_secs(60))?.success());
     let row = harness.request(0)?;
-    match row["lease_record"]["memory_enforcement"].as_str() {
-        Some("rss_watchdog") => {
-            assert_eq!(row["code"], "IB_RSS_CAP", "{row}");
-            assert!(
-                row["measured_value"]
-                    .as_u64()
-                    .is_some_and(|bytes| bytes > 67_108_864)
-            );
-        }
-        Some("systemd_scope") => assert_eq!(row["code"], "IB_OOM_KILLED", "{row}"),
-        _ => panic!("required memory enforcement was not established: {row}"),
-    }
+    assert_eq!(
+        row["lease_record"]["memory_enforcement"], "rss_watchdog",
+        "{row}"
+    );
+    assert_eq!(row["code"], "IB_RSS_CAP", "{row}");
+    assert!(
+        row["measured_value"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 67_108_864)
+    );
+    assert!(row["lease_record"]["memory_slice"].is_null());
+    assert!(
+        row["lease_record"]["memory_fallback_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("aggregate slice limit is not enforced"))
+    );
     assert_eq!(harness.report()?["used_units"], 0);
     eprintln!("scope/RSS cap: {}", row["message"]);
     Ok(())
@@ -977,6 +1003,7 @@ fn nested_shim_failure_never_signals_or_readmits_the_outer_lease() -> TestResult
 }
 
 struct Harness {
+    bus_address: Option<std::ffi::OsString>,
     root: TempDir,
     state: PathBuf,
     config: PathBuf,
@@ -998,6 +1025,7 @@ impl Harness {
             serde_json::to_vec(&json!({
                 "host": "fixture-host", "observed_at_ms": now,
                 "memory_available_bytes": 1000000, "disk_available_bytes": 1000000, "load_one": 0.0,
+                "memory_pressure": {"full_avg60":0.0,"some_avg10":0.0,"swap_used_fraction":0.0},
             }))?,
         )?;
         fs::write(
@@ -1005,6 +1033,7 @@ impl Harness {
             serde_json::to_vec(&json!({
                 "host": "fixture-host", "capacity_units": capacity, "maximum_units": 4,
                 "memory_per_unit_bytes": 100, "memory_reserve_bytes": 100, "disk_reserve_bytes": 100,
+                "memory_available_floor_bytes": 0,
                 "max_queued_per_owner": 1000,
                 "disk_path": root.path(), "maximum_load": 100.0,
                 "aging_ms": 1000, "hold_ms": hold_ms, "termination_grace_ms": 200,
@@ -1028,6 +1057,7 @@ impl Harness {
             }
         }));
         Ok(Self {
+            bus_address: None,
             root,
             state,
             config,
@@ -1053,6 +1083,9 @@ impl Harness {
             .arg(&self.state)
             .arg("--config")
             .arg(&self.config);
+        if let Some(bus) = &self.bus_address {
+            command.env("DBUS_SESSION_BUS_ADDRESS", bus);
+        }
         command
     }
 
@@ -1200,6 +1233,7 @@ fn write_sample(sample: &Path) -> Result<(), Box<dyn std::error::Error>> {
         serde_json::to_vec(&json!({
             "host": "fixture-host", "observed_at_ms": now,
             "memory_available_bytes": 1000000, "disk_available_bytes": 1000000, "load_one": 0.0,
+                "memory_pressure": {"full_avg60":0.0,"some_avg10":0.0,"swap_used_fraction":0.0},
         }))?,
     )?;
     fs::rename(next, sample)?;

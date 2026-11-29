@@ -45,6 +45,10 @@ use crate::model::ProcessIdentity;
 #[test]
 fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
     let settings = [
+        ("memory_pressure_full_avg60_max", "25.0"),
+        ("memory_pressure_some_avg10_max", "30.0"),
+        ("memory_available_floor_bytes", "1000000000"),
+        ("memory_rss_window_requests", "8"),
         ("memory_budget_bytes", "60000000000"),
         ("memory_reserve_per_job_bytes", "2000000000"),
         ("memory_limit_per_job_bytes", "6000000000"),
@@ -54,6 +58,7 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
         ("max_request_memory", "42000000000"),
         ("memory_per_unit_bytes", "700000000"),
         ("memory_reserve_bytes", "3000000000"),
+        ("swap_used_fraction_max", "0.6"),
         ("on_missing_cgroup", r#""refuse""#),
         ("memory_admission", r#""live_available""#),
     ];
@@ -71,7 +76,10 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
             .keys()
             .filter(|key| {
                 key.starts_with("memory_")
-                    || matches!(key.as_str(), "max_request_memory" | "on_missing_cgroup")
+                    || matches!(
+                        key.as_str(),
+                        "max_request_memory" | "on_missing_cgroup" | "swap_used_fraction_max"
+                    )
             })
             .map(String::as_str)
             .collect();
@@ -114,6 +122,11 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
                 observed_at_ms: 100,
                 memory_available_bytes: 4_000_000_000,
                 disk_available_bytes: 200_000_000_000,
+                memory_pressure: crate::memory_pressure::MemoryPressure {
+                    full_avg60: Some(0.0),
+                    some_avg10: Some(0.0),
+                    swap_used_fraction: Some(0.0),
+                },
                 load_one: 0.0,
             };
             assert_eq!(
@@ -409,6 +422,11 @@ fn explicit_memory_is_reserved_enforced_bounded_and_budget_authoritative() -> Re
             observed_at_ms: now_ms()?,
             memory_available_bytes: 1_000_000,
             disk_available_bytes: 1_000_000,
+            memory_pressure: crate::memory_pressure::MemoryPressure {
+                full_avg60: Some(0.0),
+                some_avg10: Some(0.0),
+                swap_used_fraction: Some(0.0),
+            },
             load_one: 0.0,
         };
         assert_eq!(
@@ -598,6 +616,11 @@ fn three_hundred_launches_claim_before_spawn_and_wait_without_the_state_lock() -
         observed_at_ms: now_ms()?,
         memory_available_bytes: 1_000_000,
         disk_available_bytes: 1_000_000,
+        memory_pressure: crate::memory_pressure::MemoryPressure {
+            full_avg60: Some(0.0),
+            some_avg10: Some(0.0),
+            swap_used_fraction: Some(0.0),
+        },
         load_one: 0.0,
     };
     std::fs::write(
@@ -1311,6 +1334,11 @@ fn admit_at(
                 observed_at_ms: now,
                 memory_available_bytes: 1_000_000,
                 disk_available_bytes: 1_000_000,
+                memory_pressure: crate::memory_pressure::MemoryPressure {
+                    full_avg60: Some(0.0),
+                    some_avg10: Some(0.0),
+                    swap_used_fraction: Some(0.0),
+                },
                 load_one: 0.0,
             })
         },
@@ -1328,6 +1356,7 @@ fn cancel_at_clock(store: &Store, id: &RequestId, clock: TestClock) -> Result<()
 fn store(root: &Path) -> Result<Store> {
     let mut policy: Config = serde_json::from_str(include_str!("../../policy.example.json"))?;
     policy.capacity_units = 1;
+    policy.memory_available_floor_bytes = 0;
     // Scheduler tests deliberately enqueue many requests; quota tests override this.
     policy.max_queued_per_owner = Some(1000);
     policy.memory_per_unit_bytes = 1;
@@ -1344,6 +1373,11 @@ fn store(root: &Path) -> Result<Store> {
         observed_at_ms: now_ms()?,
         memory_available_bytes: 1_000_000,
         disk_available_bytes: 1_000_000,
+        memory_pressure: crate::memory_pressure::MemoryPressure {
+            full_avg60: Some(0.0),
+            some_avg10: Some(0.0),
+            swap_used_fraction: Some(0.0),
+        },
         load_one: 0.0,
     };
     std::fs::write(&sample_path, serde_json::to_vec(&sample)?)?;
@@ -4542,6 +4576,11 @@ fn granted_memory_admits_host_c_head_and_status_explains_budget() -> Result<()> 
             observed_at_ms: 100,
             memory_available_bytes: 51_800_000_000,
             disk_available_bytes: 1_000_000,
+            memory_pressure: crate::memory_pressure::MemoryPressure {
+                full_avg60: Some(0.0),
+                some_avg10: Some(0.0),
+                swap_used_fraction: Some(0.0),
+            },
             load_one: 0.0,
         };
         assert_eq!(
@@ -4853,6 +4892,11 @@ fn blocked_head_status_uses_current_reservation_and_preserves_bounded_backfill()
             observed_at_ms: 100,
             memory_available_bytes: 51_800_000_000,
             disk_available_bytes: 1_000_000,
+            memory_pressure: crate::memory_pressure::MemoryPressure {
+                full_avg60: Some(0.0),
+                some_avg10: Some(0.0),
+                swap_used_fraction: Some(0.0),
+            },
             load_one: 0.0,
         };
         assert_eq!(
@@ -4891,7 +4935,8 @@ fn blocked_head_status_uses_current_reservation_and_preserves_bounded_backfill()
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 #[test]
-fn reservation_clamps_to_one_job_and_live_available_grants_stay_unchanged() -> Result<()> {
+fn reservation_clamps_to_one_job_and_live_available_grants_keep_live_accounting_with_caps()
+-> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = enqueue(
@@ -4910,14 +4955,17 @@ fn reservation_clamps_to_one_job_and_live_available_grants_stay_unchanged() -> R
         accounted.memory_budget_bytes = Some(20_000_000_000);
         accounted.memory_reserve_per_job_bytes = 3_000_000_000;
         assert_eq!(
-            admission_reservation(state.find(&id)?, &accounted, 8)?,
+            admission_reservation(state, state.find(&id)?, &accounted, 8)?,
             3_000_000_000
         );
         grant_memory_fixture(state, config, &id, 100, 100)?;
         let r = state.find(&id)?;
-        assert_eq!(r.memory_cap_bytes, None);
+        assert_eq!(r.memory_cap_bytes, Some(32_000_000_000));
         assert_eq!(r.memory_reservation_bytes, None);
-        assert!(r.lease_record.is_none());
+        assert_eq!(
+            r.lease_record.as_ref().and_then(|l| l.cargo_build_jobs),
+            Some(4)
+        );
         Ok(())
     })?;
     Ok(())
@@ -5081,6 +5129,11 @@ fn bounded_memory_backfill_admits_granted_jobs_without_overcommitting() -> Resul
             observed_at_ms: 100,
             memory_available_bytes: 51_800_000_000,
             disk_available_bytes: 1_000_000,
+            memory_pressure: crate::memory_pressure::MemoryPressure {
+                full_avg60: Some(0.0),
+                some_avg10: Some(0.0),
+                swap_used_fraction: Some(0.0),
+            },
             load_one: 0.0,
         };
         assert_eq!(
@@ -5088,7 +5141,7 @@ fn bounded_memory_backfill_admits_granted_jobs_without_overcommitting() -> Resul
             Some(12_000_000_000)
         );
         assert_eq!(
-            admission_reservation(state.find(&small)?, config, 2)?,
+            admission_reservation(state, state.find(&small)?, config, 2)?,
             6_000_000_000
         );
         assert_eq!(
@@ -5267,7 +5320,7 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
             let request = state.find_mut(&id)?;
             request.memory_reservation_bytes = stored_reservation;
             request.memory_cap_bytes = stored_cap;
-            assert!(admission_reservation(request, config, 1).is_err());
+            assert!(admission_reservation(state, state.find(&id)?, config, 1).is_err());
             Ok(())
         })?;
         let report = status(&store)?;

@@ -4,12 +4,17 @@
 
 mod build_disk;
 mod build_info;
+mod build_slice;
 mod config;
 mod diagnostics;
 mod error;
 mod exporter;
 mod install;
 mod kache_wrapper;
+mod memory_history;
+#[cfg(test)]
+mod memory_policy_tests;
+mod memory_pressure;
 mod metrics;
 mod model;
 mod policy;

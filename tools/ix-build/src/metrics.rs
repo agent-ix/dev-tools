@@ -80,7 +80,11 @@ impl BlockReason {
 
     fn from_admission_reason(reason: &str) -> Option<Self> {
         match reason {
-            "memory_reserve" => Some(Self::Memory),
+            "memory_reserve"
+            | "memory_available_floor"
+            | "memory_pressure_full_avg60"
+            | "memory_pressure_some_avg10"
+            | "swap_used_fraction" => Some(Self::Memory),
             "disk_reserve" => Some(Self::TargetDisk),
             "host_load" => Some(Self::HostLoad),
             "host_sample_unavailable" | "host_sample_invalid_or_stale" => Some(Self::Probe),
@@ -477,6 +481,7 @@ pub(crate) mod tests {
             next_sequence: 100,
             next_event: 1,
             pruned_events: 0,
+            memory_history: Default::default(),
             metrics: MetricsState::default(),
             requests,
             events: Vec::new(),
@@ -493,6 +498,7 @@ pub(crate) mod tests {
             command_started_clock_ms: None,
             blocked_at_clock_ms: None,
             active_blocked_reasons: Vec::new(),
+            peak_rss_bytes: None,
             measured_memory_bytes: None,
             pid_namespace: None,
             id: crate::model::RequestId(format!("store:r{sequence}")),
@@ -628,6 +634,7 @@ pub(crate) mod tests {
             command_started_clock_ms: None,
             blocked_at_clock_ms: None,
             active_blocked_reasons: Vec::new(),
+            peak_rss_bytes: None,
             measured_memory_bytes: None,
             pid_namespace: None,
             id: crate::model::RequestId("request-secret-id".to_owned()),
