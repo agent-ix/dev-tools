@@ -841,6 +841,8 @@ pub struct Report {
     pub memory_slice_status: &'static str,
     /// Whether kernel PSI gates have observations or are skipped.
     pub memory_pressure_status: &'static str,
+    /// Nonblocking swap occupancy observations, separate from request blockers.
+    pub memory_pressure_warnings: Vec<ix_build::wire::BlockObservation>,
     /// Effective measured admission reservation per job by class.
     pub memory_reserve_per_job_effective: std::collections::BTreeMap<String, u64>,
     /// Sum of reservations held by active leases.
@@ -1127,7 +1129,7 @@ fn status_with_clock(
                     .collect::<Vec<_>>(),
             )
         });
-    let sample = config.sample(now);
+    let sample = crate::swap_io::sample(store, &config, now, clock, false);
     let (sample, source_error) = match sample {
         Ok(sample) => (Some(sample), None),
         Err(error) => (None, Some(error.to_string())),
@@ -1230,6 +1232,10 @@ fn status_with_clock(
         memory_pressure_status: crate::memory_pressure::MemoryPressure::status(
             sample.as_ref().map(|s| &s.memory_pressure),
         ),
+        memory_pressure_warnings: sample.as_ref().map_or_else(Vec::new, |s| {
+            s.memory_pressure
+                .warnings(&config, s.memory_available_bytes)
+        }),
         memory_reserve_per_job_effective: config
             .priority_classes
             .keys()
@@ -1619,7 +1625,7 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
     store.transaction_with_clock(
         || Ok((now_ms()?, clock_ms()?)),
         |state, config, now, clock| {
-            let sample = config.sample(now).ok();
+            let sample = crate::swap_io::sample(store, config, now, clock, true).ok();
             while admission.is_some() {
                 if refuse_impossible_head(state, config, now, clock)? {
                     continue;

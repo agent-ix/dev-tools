@@ -29,6 +29,7 @@ mod scheduler;
 mod scope_command;
 mod scope_properties;
 mod store;
+mod swap_io;
 mod telemetry;
 mod transition_env;
 mod watchdog;

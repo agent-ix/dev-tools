@@ -46,6 +46,8 @@ fn sample() -> HostSample {
             full_avg60: Some(0.0),
             some_avg10: Some(0.0),
             swap_used_fraction: Some(0.0),
+            swap_io_rate: Some(0.0),
+            swap_io_window_pending: false,
         },
         load_one: 0.0,
     }

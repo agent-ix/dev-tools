@@ -59,6 +59,8 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
         ("memory_per_unit_bytes", "700000000"),
         ("memory_reserve_bytes", "3000000000"),
         ("swap_used_fraction_max", "0.6"),
+        ("swap_io_rate_max", "500.0"),
+        ("swap_io_window_ms", "2000"),
         ("on_missing_cgroup", r#""refuse""#),
         ("memory_admission", r#""live_available""#),
     ];
@@ -78,7 +80,11 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
                 key.starts_with("memory_")
                     || matches!(
                         key.as_str(),
-                        "max_request_memory" | "on_missing_cgroup" | "swap_used_fraction_max"
+                        "max_request_memory"
+                            | "on_missing_cgroup"
+                            | "swap_used_fraction_max"
+                            | "swap_io_rate_max"
+                            | "swap_io_window_ms"
                     )
             })
             .map(String::as_str)
@@ -126,6 +132,8 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
                     full_avg60: Some(0.0),
                     some_avg10: Some(0.0),
                     swap_used_fraction: Some(0.0),
+                    swap_io_rate: Some(0.0),
+                    swap_io_window_pending: false,
                 },
                 load_one: 0.0,
             };
@@ -426,6 +434,8 @@ fn explicit_memory_is_reserved_enforced_bounded_and_budget_authoritative() -> Re
                 full_avg60: Some(0.0),
                 some_avg10: Some(0.0),
                 swap_used_fraction: Some(0.0),
+                swap_io_rate: Some(0.0),
+                swap_io_window_pending: false,
             },
             load_one: 0.0,
         };
@@ -620,6 +630,8 @@ fn three_hundred_launches_claim_before_spawn_and_wait_without_the_state_lock() -
             full_avg60: Some(0.0),
             some_avg10: Some(0.0),
             swap_used_fraction: Some(0.0),
+            swap_io_rate: Some(0.0),
+            swap_io_window_pending: false,
         },
         load_one: 0.0,
     };
@@ -1338,6 +1350,8 @@ fn admit_at(
                     full_avg60: Some(0.0),
                     some_avg10: Some(0.0),
                     swap_used_fraction: Some(0.0),
+                    swap_io_rate: Some(0.0),
+                    swap_io_window_pending: false,
                 },
                 load_one: 0.0,
             })
@@ -1377,6 +1391,8 @@ fn store(root: &Path) -> Result<Store> {
             full_avg60: Some(0.0),
             some_avg10: Some(0.0),
             swap_used_fraction: Some(0.0),
+            swap_io_rate: Some(0.0),
+            swap_io_window_pending: false,
         },
         load_one: 0.0,
     };
@@ -4580,6 +4596,8 @@ fn granted_memory_admits_host_c_head_and_status_explains_budget() -> Result<()> 
                 full_avg60: Some(0.0),
                 some_avg10: Some(0.0),
                 swap_used_fraction: Some(0.0),
+                swap_io_rate: Some(0.0),
+                swap_io_window_pending: false,
             },
             load_one: 0.0,
         };
@@ -4896,6 +4914,8 @@ fn blocked_head_status_uses_current_reservation_and_preserves_bounded_backfill()
                 full_avg60: Some(0.0),
                 some_avg10: Some(0.0),
                 swap_used_fraction: Some(0.0),
+                swap_io_rate: Some(0.0),
+                swap_io_window_pending: false,
             },
             load_one: 0.0,
         };
@@ -5133,6 +5153,8 @@ fn bounded_memory_backfill_admits_granted_jobs_without_overcommitting() -> Resul
                 full_avg60: Some(0.0),
                 some_avg10: Some(0.0),
                 swap_used_fraction: Some(0.0),
+                swap_io_rate: Some(0.0),
+                swap_io_window_pending: false,
             },
             load_one: 0.0,
         };

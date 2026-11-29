@@ -239,6 +239,54 @@ fn ledger(shared: &Path, entries: &[Audit]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-502.
+    #[test]
+    fn swap_policy_defaults_overrides_and_live_provenance_preserve_existing_values() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("policy.json");
+        let mut raw = serde_json::json!({"host":"fixture", "swap_used_fraction_max":0.25});
+        std::fs::write(&path, serde_json::to_vec(&raw)?)?;
+        let before = std::fs::read(&path)?;
+        let report = serde_json::to_value(show(&path)?)?;
+        for (key, value) in [
+            ("swap_io_rate_max", 1024.0),
+            ("swap_io_window_ms", 10_000.0),
+            ("memory_pressure_full_avg60_max", 20.0),
+            ("memory_pressure_some_avg10_max", 20.0),
+        ] {
+            assert_eq!(report[key].as_f64(), Some(value));
+            assert_eq!(report["provenance"][key]["source"], "default");
+            assert_eq!(report["provenance"][key]["key"], key);
+        }
+        assert_eq!(report["swap_used_fraction_max"], 0.25);
+        assert_eq!(
+            report["provenance"]["swap_used_fraction_max"]["source"],
+            "configured"
+        );
+        assert_eq!(std::fs::read(&path)?, before);
+        raw["swap_io_rate_max"] = serde_json::json!(500);
+        raw["swap_io_window_ms"] = serde_json::json!(2000);
+        raw["memory_available_floor_bytes"] = serde_json::json!(123);
+        std::fs::write(&path, serde_json::to_vec(&raw)?)?;
+        let report = serde_json::to_value(show(&path)?)?;
+        for (key, value) in [
+            ("swap_io_rate_max", 500),
+            ("swap_io_window_ms", 2000),
+            ("memory_available_floor_bytes", 123),
+        ] {
+            assert_eq!(report[key].as_f64(), Some(f64::from(value)));
+            assert_eq!(report["provenance"][key]["source"], "configured");
+        }
+        assert_eq!(report["swap_used_fraction_max"], 0.25);
+        let store = Store::open(&root.path().join("state"), &path)?;
+        for (key, value) in [("swap_io_rate_max", "0"), ("swap_io_window_ms", "1000")] {
+            set(&store, key, value)?;
+        }
+        assert_eq!(Config::read(&path)?.swap_io_rate_max, 0.0);
+        assert_eq!(Config::read(&path)?.swap_io_window_ms, 1000);
+        Ok(())
+    }
+
     #[test]
     /// Trace: FR-011-AC-7. Provenance: SWM-444.
     fn policy_set_validates_backs_up_audits_and_accepts_file_edits() -> Result<()> {

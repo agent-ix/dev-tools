@@ -47,6 +47,8 @@ fn sample(config: &Config) -> HostSample {
             full_avg60: Some(20.0),
             some_avg10: Some(20.0),
             swap_used_fraction: Some(0.5),
+            swap_io_rate: Some(1024.0),
+            swap_io_window_pending: false,
         },
     }
 }
@@ -59,17 +61,17 @@ fn psi_gates_queue_the_same_request_and_live_edits_allow_admission_at_exact_boun
         (
             "memory_pressure_full_avg60_max",
             serde_json::json!(19.99),
-            "memory_pressure_full_avg60",
+            "psi_memory_full",
         ),
         (
             "memory_pressure_some_avg10_max",
             serde_json::json!(19.99),
-            "memory_pressure_some_avg10",
+            "psi_memory_some",
         ),
         (
-            "swap_used_fraction_max",
-            serde_json::json!(0.49),
-            "swap_used_fraction",
+            "swap_io_rate_max",
+            serde_json::json!(1023.99),
+            "swap_io_rate",
         ),
         (
             "memory_available_floor_bytes",
@@ -211,6 +213,8 @@ fn psi_floor_applies_in_both_modes_and_status_reports_observed_pressure() -> Res
         full_avg60: Some(0.0),
         some_avg10: Some(0.0),
         swap_used_fraction: Some(0.0),
+        swap_io_rate: Some(0.0),
+        swap_io_window_pending: false,
     };
     std::fs::write(&path, serde_json::to_vec(&observation)?)?;
     config.sample_file = Some(path);
@@ -227,6 +231,9 @@ fn psi_policy_refuses_invalid_thresholds_and_window_sizes() {
         ("memory_pressure_full_avg60_max", serde_json::json!(-0.1)),
         ("memory_pressure_some_avg10_max", serde_json::json!(100.1)),
         ("swap_used_fraction_max", serde_json::json!(1.01)),
+        ("swap_io_rate_max", serde_json::json!(-0.1)),
+        ("swap_io_window_ms", serde_json::json!(999)),
+        ("swap_io_window_ms", serde_json::json!(60_001)),
         ("memory_rss_window_requests", serde_json::json!(0)),
         ("memory_rss_window_requests", serde_json::json!(1001)),
     ] {
@@ -236,6 +243,95 @@ fn psi_policy_refuses_invalid_thresholds_and_window_sizes() {
             .unwrap_or_else(|error| panic!("fixture decode failed: {error}"));
         assert!(config.validate().is_err(), "invalid {key} accepted");
     }
+}
+
+/// Trace: FR-005-AC-1, FR-005-AC-4, FR-015-AC-8. Provenance: SWM-502.
+#[test]
+fn swap_full_quiet_admits_with_status_warning_and_each_active_signal_blocks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = fixture(root.path())?;
+    let id = command(&store)?;
+    let fence = store.transaction(|state, _| {
+        let identity = Processes::self_identity()?;
+        let row = state.find_mut(&id)?;
+        row.worker = Some(identity.clone());
+        row.worker_generation = 1;
+        Ok(WorkerFence {
+            identity,
+            generation: 1,
+        })
+    })?;
+    let mut config = Config::read(&store.config_path)?;
+    let path = root.path().join("sample.json");
+    config.sample_file = Some(path.clone());
+    for mode in [
+        crate::config::MemoryAdmissionMode::LeaseAccounted,
+        crate::config::MemoryAdmissionMode::LiveAvailable,
+    ] {
+        config.memory_admission = mode;
+        config.memory_per_unit_bytes = 1;
+        config.memory_reserve_bytes = 0;
+        std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+        for (full, some, rate, available, reason) in [
+            (0.0, 0.0, 1024.01, 8_000_000_000, "swap_io_rate"),
+            (20.01, 0.0, 0.0, 8_000_000_000, "psi_memory_full"),
+            (0.0, 20.01, 0.0, 8_000_000_000, "psi_memory_some"),
+            (0.0, 0.0, 0.0, 7_999_999_999, "swap_used_fraction"),
+        ] {
+            let mut observed = sample(&config);
+            observed.memory_pressure.full_avg60 = Some(full);
+            observed.memory_pressure.some_avg10 = Some(some);
+            observed.memory_pressure.swap_io_rate = Some(rate);
+            observed.memory_pressure.swap_used_fraction = Some(1.0);
+            observed.memory_available_bytes = available;
+            std::fs::write(&path, serde_json::to_vec(&observed)?)?;
+            assert!(matches!(
+                admit_worker_at(
+                    &store,
+                    &id,
+                    &fence,
+                    &AtomicBool::new(false),
+                    100,
+                    100,
+                    |_, _| Some(observed.clone())
+                )?,
+                Admission::Waiting
+            ));
+            let report = status_at(&store, 100, 100)?;
+            assert!(report.memory_pressure_warnings.is_empty());
+            let (state, _) = store.snapshot()?;
+            let row = state.find(&id)?;
+            assert_eq!(row.phase, Phase::Queued);
+            assert_eq!(row.reason.as_deref(), Some(reason));
+            assert!(row.active_blocked_reasons.iter().any(|r| r == reason));
+        }
+    }
+    let mut quiet = sample(&config);
+    quiet.memory_pressure.swap_used_fraction = Some(1.0);
+    quiet.memory_pressure.swap_io_rate = Some(1024.0);
+    std::fs::write(&path, serde_json::to_vec(&quiet)?)?;
+    let report = status_at(&store, 100, 100)?;
+    assert_eq!(report.memory_pressure_warnings.len(), 1);
+    let warning = &report.memory_pressure_warnings[0];
+    assert_eq!(warning.reason, "swap_occupied_quiet");
+    assert_eq!(warning.value, 1.0);
+    assert_eq!(warning.limit, 0.5);
+    assert!(matches!(
+        admit_worker_at(
+            &store,
+            &id,
+            &fence,
+            &AtomicBool::new(false),
+            100,
+            100,
+            |_, _| Some(quiet)
+        )?,
+        Admission::Granted
+    ));
+    let (state, _) = store.snapshot()?;
+    assert_eq!(state.find(&id)?.phase, Phase::Running);
+    assert!(state.find(&id)?.active_blocked_reasons.is_empty());
+    Ok(())
 }
 
 /// Trace: FR-005-AC-4
