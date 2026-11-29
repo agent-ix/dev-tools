@@ -266,7 +266,7 @@ impl Checked {
             if started.elapsed() >= limit {
                 return Err(Error::new(
                     ErrorCode::State,
-                    "rename timed out acquiring state publication locks",
+                    "drain aborted, retry in a quiet window (rename timed out acquiring state publication locks)",
                 ));
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -281,7 +281,8 @@ impl Checked {
                     state: Some(state),
                     election: None,
                     durable: None,
-                    started,
+                    deadline: None,
+                    signals: None,
                 }),
                 journal: None,
                 live_policy: true,
@@ -320,6 +321,9 @@ impl Transaction<Held> {
 impl Transaction<Idle> {
     pub(super) fn swap(mut self, source: &Path, target: &Path) -> Result<Transaction<Swapped>> {
         let inner = self.inner()?;
+        if let Some(hold) = &inner.hold {
+            hold.check()?;
+        }
         let backup = inner.shared.join("install-backup");
         std::fs::create_dir_all(&backup)?;
         let mut paths = vec![
@@ -428,8 +432,14 @@ impl Transaction<Swapped> {
         mut self,
         verify: impl FnOnce() -> Result<()>,
     ) -> Result<Transaction<Verified>> {
+        if let Some(hold) = self.inner()?.hold.as_ref() {
+            hold.check()?;
+        }
         verify()?;
         let inner = self.inner()?;
+        if let Some(hold) = inner.hold.as_ref() {
+            hold.check()?;
+        }
         if let Some(journal) = &mut inner.journal {
             for entry in &journal.entries {
                 if let Ok(meta) = std::fs::metadata(&entry.path)
@@ -456,6 +466,9 @@ impl Transaction<Verified> {
         successor: impl FnOnce(std::fs::File, &str) -> Result<Option<std::process::Child>>,
     ) -> Result<()> {
         let inner = self.inner()?;
+        if let Some(hold) = inner.hold.as_ref() {
+            hold.check()?;
+        }
         let token = inner
             .hold
             .as_ref()
@@ -465,6 +478,9 @@ impl Transaction<Verified> {
         let mut pending = PendingChild(None);
         if let Some(election) = inner.hold.as_ref().and_then(|hold| hold.election.as_ref()) {
             pending.0 = successor(election.try_clone()?, &token)?;
+        }
+        if let Some(hold) = inner.hold.as_ref() {
+            hold.check()?;
         }
         crate::store::Store {
             path: inner.shared.clone(),
@@ -904,6 +920,53 @@ mod tests {
             store.snapshot()?.0.find(&id)?.phase,
             crate::model::Phase::Succeeded
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-504.
+    #[test]
+    fn cancellation_during_finish_rolls_back_before_releasing_admission() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let shared = root.path().join("shared");
+        let home = root.path().join("home");
+        std::fs::create_dir_all(&shared)?;
+        std::fs::create_dir_all(home.join(".local/bin"))?;
+        let target = home.join(".local/bin/ix-build");
+        let source = root.path().join("artifact");
+        std::fs::write(&target, b"old")?;
+        std::fs::write(&source, b"new")?;
+        let mut held = Checked::new(&home, &shared)?.hold(Some(Duration::from_secs(5)))?;
+        let cancelled = held
+            .inner()?
+            .hold
+            .as_ref()
+            .and_then(|hold| hold.signals.as_ref())
+            .ok_or_else(|| Error::new(ErrorCode::State, "signals missing"))?
+            .cancelled
+            .clone();
+        let swapped = held.wait_idle()?.swap(&source, &target)?;
+        let result = swapped.verify(|| {
+            assert_eq!(std::fs::read(&target)?, b"new");
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(result.is_err_and(|error| {
+            error
+                .message
+                .contains("drain aborted, retry in a quiet window")
+        }));
+        assert_eq!(std::fs::read(&target)?, b"old");
+        let store = crate::store::Store {
+            path: shared.clone(),
+            config_path: shared.join("policy.json"),
+        };
+        assert!(store.queue_hold()?.is_none());
+        assert!(store.try_admission_lock()?.is_some());
+        assert!(!shared.join("install-transaction.json").exists());
         Ok(())
     }
 }

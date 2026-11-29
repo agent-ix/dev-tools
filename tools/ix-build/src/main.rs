@@ -175,7 +175,7 @@ enum Action {
         /// Hold new admissions and wait for running leases before installation.
         #[arg(long)]
         drain: bool,
-        /// Maximum drain wait in milliseconds (1..=86400000; default 300000).
+        /// Maximum drain wait (policy install_drain_timeout_ms bounds this; default 20 min).
         #[arg(long, requires = "drain", value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
         drain_timeout_ms: Option<u64>,
     },
@@ -232,6 +232,15 @@ enum QueueAction {
 
 #[derive(Subcommand)]
 enum PolicyAction {
+    /// Preview adoption of runtime policy into durable configuration, with backups.
+    AdoptRuntime {
+        /// Commit adoption and replace runtime file with a durable-policy symlink.
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        /// Preview only (the default).
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Validate and atomically update one policy key, with backup and audit hash.
     Set { key: String, value: String },
     /// Print effective values and default/configured provenance as JSON.
@@ -241,6 +250,32 @@ enum PolicyAction {
 }
 
 fn execute(cli: Cli) -> Result<i32> {
+    if let Action::Policy {
+        command: PolicyAction::AdoptRuntime { apply, .. },
+    } = &cli.command
+    {
+        let state = cli
+            .state
+            .clone()
+            .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
+            .map(Ok)
+            .unwrap_or_else(writable::shared_path)?;
+        let config = cli
+            .config
+            .clone()
+            .or_else(|| transition_env::os("IX_BUILD_CONFIG").map(PathBuf::from))
+            .map(Ok)
+            .unwrap_or_else(|| {
+                writable::validated_host_root(
+                    std::env::var_os("HOME")
+                        .as_deref()
+                        .map(std::path::Path::new),
+                )
+                .map(|root| root.join("policy.json"))
+            })?;
+        policy::adopt_runtime(&state.join("policy.json"), &config, *apply)?;
+        return Ok(0);
+    }
     if let Action::CacheProbe { plan } = &cli.command {
         return cache_publish::run_probe(plan);
     }
@@ -294,7 +329,7 @@ fn execute(cli: Cli) -> Result<i32> {
             std::env::var_os("PATH").as_deref(),
             owner,
             transfer_from.as_deref(),
-            drain.then(|| std::time::Duration::from_millis(drain_timeout_ms.unwrap_or(300_000))),
+            drain.then(|| std::time::Duration::from_millis(drain_timeout_ms.unwrap_or(u64::MAX))),
         )
         .map(|()| 0);
     }
@@ -398,6 +433,7 @@ fn execute(cli: Cli) -> Result<i32> {
     })?;
     if let Action::Policy { command } = &cli.command {
         match command {
+            PolicyAction::AdoptRuntime { .. } => unreachable!("handled before policy resolution"),
             PolicyAction::Show => {
                 ensure_policy(&config)?;
                 eprintln!("state: {}\npolicy: {}", state.display(), config.display());
@@ -405,9 +441,12 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             PolicyAction::Init => {
-                ensure_policy(&config)?;
                 writable::private_directory(&state)?;
-                policy::baseline(&state, &config, "init")?;
+                let store = store::Store {
+                    path: state,
+                    config_path: config.clone(),
+                };
+                policy::init(&store, || ensure_policy(&config))?;
                 return Ok(0);
             }
             PolicyAction::Set { key, value } => {
@@ -588,6 +627,16 @@ fn resolve_paths(
         .map(PathBuf::from)
         .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
     if let (Some(state), Some(config)) = (&state, &config) {
+        let names = [
+            format!("ix-build-{}", nix::unistd::geteuid()),
+            format!("locked-build-{}", nix::unistd::geteuid()),
+        ];
+        if state
+            .file_name()
+            .is_some_and(|name| names.iter().any(|expected| name == expected.as_str()))
+        {
+            check_shared_policy(state, &writable::shared_path()?, env("HOME").as_deref())?;
+        }
         return Ok((state.clone(), config.clone()));
     }
     resolve_paths_with_shared(
@@ -613,6 +662,7 @@ fn resolve_paths_with_shared(
         .map(PathBuf::from)
         .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
     if let (Some(state), Some(config)) = (&state, &config) {
+        check_shared_policy(state, shared, env("HOME").as_deref())?;
         return Ok((state.clone(), config.clone()));
     }
     let home = env("HOME");
@@ -622,6 +672,7 @@ fn resolve_paths_with_shared(
         None => writable::shared_state(&root.join("state"), shared)?,
     };
     let config = config.unwrap_or_else(|| root.join("policy.json"));
+    check_shared_policy(&state, shared, home.as_deref())?;
     let config =
         if config_flag.is_none() && transition_env::read("IX_BUILD_CONFIG", &mut env).is_none() {
             // Writable routes prepare an automatic store's policy alias before
@@ -635,6 +686,25 @@ fn resolve_paths_with_shared(
             config
         };
     Ok((state, config))
+}
+
+/// Explicit runtime config overrides still obey the host's durable policy authority.
+/// Trace: FR-011-AC-7. Provenance: SWM-484.
+fn check_shared_policy(
+    state: &std::path::Path,
+    shared: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Result<()> {
+    if state
+        .canonicalize()
+        .ok()
+        .zip(shared.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b)
+    {
+        let durable = writable::validated_host_root(home)?.join("policy.json");
+        policy::refuse_divergence(&state.join("policy.json"), &durable)?;
+    }
+    Ok(())
 }
 
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
@@ -1557,6 +1627,44 @@ mod tests {
                 real_cargo.to_string_lossy().as_ref(),
                 "check"
             ]
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod policy_override_tests {
+    use super::*;
+    /// Trace: FR-011-AC-7. Provenance: SWM-484.
+    #[test]
+    fn explicit_runtime_config_cannot_bypass_shared_host_divergence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let shared = root.path().join("shared");
+        std::fs::create_dir_all(home.join(".ix/ix-build"))?;
+        std::fs::create_dir_all(&shared)?;
+        let runtime = shared.join("policy.json");
+        std::fs::write(&runtime, b"{\"hold_ms\":500}")?;
+        std::fs::write(home.join(".ix/ix-build/policy.json"), b"{\"hold_ms\":900}")?;
+        let result = resolve_paths_with_shared(
+            Some(&shared),
+            Some(&runtime),
+            |name| (name == "HOME").then(|| home.clone()),
+            &shared,
+        );
+        assert!(result.is_err_and(|error| error.message.contains("policy divergence")));
+        let isolated = root.path().join("isolated");
+        std::fs::create_dir(&isolated)?;
+        let isolated_policy = isolated.join("policy.json");
+        std::fs::write(&isolated_policy, b"{\"hold_ms\":500}")?;
+        assert!(
+            resolve_paths_with_shared(
+                Some(&isolated),
+                Some(&isolated_policy),
+                |name| (name == "HOME").then(|| home.clone()),
+                &shared
+            )
+            .is_ok()
         );
         Ok(())
     }

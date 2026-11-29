@@ -435,8 +435,8 @@ fn install_preflight_precedes_normal_hold_and_drain_idle_check() -> Result<()> {
         fixture.install_mode(
             drain.then_some(Duration::from_millis(500)),
             || {
-                assert_eq!(fixture.store.queue_hold()?.is_some(), drain);
-                assert_eq!(fixture.store.try_admission_lock()?.is_none(), drain);
+                assert!(fixture.store.queue_hold()?.is_none());
+                assert!(fixture.store.try_admission_lock()?.is_some());
                 assert!(
                     fixture.store.try_lock_member("lock")?.is_some(),
                     "preflight blocked running completion"
@@ -481,7 +481,7 @@ fn install_preflight_failure_does_not_hold_ordinary_admission_and_resumes_drain(
         let result = fixture.install_mode(
             drain.then_some(Duration::from_secs(1)),
             || {
-                assert_eq!(fixture.store.queue_hold()?.is_some(), drain);
+                assert!(fixture.store.queue_hold()?.is_none());
                 assert!(fixture.store.try_lock_member("lock")?.is_some());
                 Err(Error::new(ErrorCode::Io, "preflight failed"))
             },
@@ -495,7 +495,7 @@ fn install_preflight_failure_does_not_hold_ordinary_admission_and_resumes_drain(
             b"old artifact"
         );
         assert!(!fixture.store.path.join("install-transaction.json").exists());
-        assert_eq!(fixture.store.path.join("queue-hold.json").exists(), drain);
+        assert!(!fixture.store.path.join("queue-hold.json").exists());
     }
     Ok(())
 }
@@ -521,7 +521,7 @@ fn install_drain_waits_for_completion_then_swaps_without_touching_queued_request
             fixture.install(
                 Duration::from_secs(3),
                 || {
-                    assert!(fixture.store.try_admission_lock()?.is_none());
+                    assert!(fixture.store.try_admission_lock()?.is_some());
                     assert_eq!(
                         std::fs::read(fixture.home.join(".local/bin/ix-build"))?,
                         b"old artifact"
@@ -601,7 +601,7 @@ fn install_drain_timeout_releases_hold_and_keeps_running_and_queued_records() ->
     let result = fixture.install(
         Duration::from_millis(40),
         || {
-            assert!(fixture.store.queue_hold()?.is_some());
+            assert!(fixture.store.queue_hold()?.is_none());
             prepared.set(true);
             Ok(())
         },
@@ -632,7 +632,7 @@ fn install_drain_releases_hold_on_failures_before_and_after_binary_swap() -> Res
         let result = fixture.install(
             Duration::from_secs(1),
             || {
-                assert!(fixture.store.try_admission_lock()?.is_none());
+                assert!(fixture.store.try_admission_lock()?.is_some());
                 if fail_after_swap { Ok(()) } else { failure() }
             },
             || {
@@ -777,5 +777,140 @@ fn install_drain_hold_subprocess() -> Result<()> {
     std::fs::write(ready, b"held")?;
     loop {
         std::thread::park();
+    }
+}
+
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-504.
+#[test]
+fn drain_policy_bounds_the_single_deadline_and_status_names_waited_on_requests() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let running = fixture.enqueue()?;
+    fixture.store.transaction(|state, _| {
+        let request = state.find_mut(&running)?;
+        request.phase = Phase::Running;
+        request.worker = Some(crate::process::Processes::self_identity()?);
+        request.worker_generation = 1;
+        request.started_at_ms = Some(crate::runtime::now_ms()?);
+        request.started_clock_ms = Some(crate::runtime::clock_ms()?);
+        Ok(())
+    })?;
+    let mut config = Config::read(&fixture.store.config_path)?;
+    config.install_drain_timeout_ms = 100;
+    std::fs::write(&fixture.store.config_path, serde_json::to_vec(&config)?)?;
+    std::fs::write(
+        fixture.store.path.join("policy.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let hold = begin_hold(&fixture.store.path, Some(Duration::from_secs(60)))?;
+    let durable = fixture
+        .store
+        .queue_hold()?
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing hold"))?;
+    assert_eq!(
+        durable.deadline_ms - durable.since_ms,
+        durable.alert_after_ms
+    );
+    assert_eq!(hold.deadline, Some(durable.deadline_ms));
+    assert!(durable.alert_after_ms <= 100);
+    let report = crate::runtime::status(&fixture.store)?;
+    assert_eq!(report.queue_hold_waiting_for, vec![running.0]);
+    assert!(report.queue_hold_age_ms.is_some());
+    assert!(report.queue_hold.is_some_and(|h| h.holder.contains("pid=")));
+    let result = wait_idle(hold, &fixture.store.path, Some(Duration::from_secs(60)));
+    assert!(result.is_err_and(|error| {
+        error
+            .message
+            .contains("drain aborted, retry in a quiet window")
+    }));
+    assert!(fixture.store.queue_hold()?.is_none());
+    assert!(fixture.store.try_admission_lock()?.is_some());
+    assert_eq!(
+        std::fs::read_to_string(fixture.store.path.join("queue-hold.json"))?,
+        "{\"state\":\"open\"}"
+    );
+    Ok(())
+}
+
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-504.
+#[test]
+fn drain_interrupt_signals_release_the_hold_and_exit_nonzero() -> Result<()> {
+    for signal in [
+        nix::sys::signal::Signal::SIGINT,
+        nix::sys::signal::Signal::SIGTERM,
+    ] {
+        let fixture = Fixture::new()?;
+        let ready = fixture._root.path().join("signal-ready");
+        let mut child = Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "install::drain_tests::drain_signal_subprocess",
+                "--ignored",
+                "--test-threads=4",
+            ])
+            .env("IX_DRAIN_FIXTURE_STATE", &fixture.store.path)
+            .env("IX_DRAIN_FIXTURE_READY", &ready)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let started = Instant::now();
+        while !ready.exists() && started.elapsed() < Duration::from_secs(5) {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !ready.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::new(ErrorCode::State, "signal fixture not ready"));
+        }
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(
+                i32::try_from(child.id())
+                    .map_err(|e| Error::new(ErrorCode::State, e.to_string()))?,
+            ),
+            signal,
+        )
+        .map_err(|error| Error::new(ErrorCode::State, error.to_string()))?;
+        let started = Instant::now();
+        while child.try_wait()?.is_none() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if child.try_wait()?.is_none() {
+            let _ = child.kill();
+        }
+        let output = child.wait_with_output()?;
+        assert!(!output.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            text.contains("drain aborted, retry in a quiet window"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.store.path.join("queue-hold.json"))?,
+            "{\"state\":\"open\"}"
+        );
+        assert!(fixture.store.try_admission_lock()?.is_some());
+    }
+    Ok(())
+}
+
+/// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-504.
+#[test]
+#[ignore = "owned subprocess for signal cleanup test"]
+fn drain_signal_subprocess() -> Result<()> {
+    let shared = std::env::var_os("IX_DRAIN_FIXTURE_STATE")
+        .ok_or_else(|| Error::new(ErrorCode::State, "state missing"))?;
+    let hold = begin_hold(Path::new(&shared), Some(Duration::from_secs(30)))?;
+    let ready = std::env::var_os("IX_DRAIN_FIXTURE_READY")
+        .ok_or_else(|| Error::new(ErrorCode::State, "ready missing"))?;
+    std::fs::write(ready, b"ready")?;
+    loop {
+        hold.check()?;
+        std::thread::sleep(Duration::from_millis(5));
     }
 }

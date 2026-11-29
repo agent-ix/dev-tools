@@ -85,6 +85,7 @@ pub(crate) fn validated_host_root(home: Option<&Path>) -> Result<PathBuf> {
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
 pub(crate) fn durable_policy(path: &Path, state: &Path) -> Result<PathBuf> {
     let temporary = state.join("policy.json");
+    crate::policy::refuse_divergence(&temporary, path)?;
     let is_link = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink());
     let mut migrated = false;
     if path.try_exists()? {
@@ -146,7 +147,7 @@ pub(crate) fn durable_policy(path: &Path, state: &Path) -> Result<PathBuf> {
 
 /// Preserve configured fields for legacy readers; only relative paths need rewriting.
 /// Trace: FR-011-AC-7. Provenance: SWM-436, SWM-444.
-fn relocated_policy(source: &Path) -> Result<Vec<u8>> {
+pub(crate) fn relocated_policy(source: &Path) -> Result<Vec<u8>> {
     let bytes = fs::read(source)?;
     let config = crate::config::Config::from_slice(source, &bytes)?;
     let resolved = serde_json::to_value(config)?;

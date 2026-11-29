@@ -8,6 +8,23 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[path = "policy/runtime.rs"]
+pub(crate) mod runtime;
+pub(crate) use runtime::{adopt_runtime, file_report, refuse_divergence};
+
+#[path = "policy/writer.rs"]
+mod writer;
+use writer::WriterWait;
+
+/// Initialize policy and its ledger while holding the shared policy writer lock.
+/// Trace: FR-011-AC-7. Provenance: SWM-507.
+pub(crate) fn init(store: &Store, initialize: impl FnOnce() -> Result<()>) -> Result<()> {
+    let wait = WriterWait::new(store)?;
+    let _lock = wait.lock(store, "lock")?;
+    initialize()?;
+    baseline(&store.path, &store.config_path, "init")
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Source {
@@ -152,9 +169,8 @@ pub(crate) fn baseline(shared: &Path, policy: &Path, reason: &str) -> Result<()>
 
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
 pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
-    let lock = store
-        .try_lock_member("lock")?
-        .ok_or_else(|| Error::new(ErrorCode::Transition, "policy writer is busy; retry"))?;
+    let wait = WriterWait::new(store)?;
+    let lock = wait.lock(store, "lock")?;
     let before = std::fs::read(&store.config_path)?;
     let mut entries = read(&store.path)?;
     // Plain edits are normal. Record their hash as the predecessor of this
