@@ -45,6 +45,91 @@ pub(crate) fn clock_ms() -> Result<u64> {
         .ok_or_else(|| Error::new(ErrorCode::State, "monotonic clock overflow"))
 }
 
+/// Reuse only a live inherited lease whose command tree contains this caller.
+/// Provenance: SWM-571. Implements: FR-005-AC-4.
+pub(crate) fn nested_command(store: &Store, command: &[String]) -> Result<Option<Command>> {
+    if std::env::var_os("IX_BUILD_LEASE_STATE")
+        .map(std::path::PathBuf::from)
+        .as_deref()
+        != Some(store.path.as_path())
+    {
+        return Ok(None);
+    }
+    let Some(id) = std::env::var_os("IX_BUILD_REQUEST_ID") else {
+        return Ok(None);
+    };
+    let id = RequestId(id.to_string_lossy().into_owned());
+    // Launch publishes the command birth identity under this same lock after
+    // spawn. An immediately executing child must wait for that publication.
+    let (request, mut config) =
+        store.transaction(|state, config| Ok((state.find(&id)?.clone(), config.clone())))?;
+    let record = request.lease_record.as_ref();
+    let verified = request.phase == Phase::Running
+        && request.stop.is_none()
+        && request.pid_namespace == crate::process::pid_namespace()?
+        && record
+            .and_then(|record| record.command.as_ref())
+            .is_some_and(|root| Processes::read().command_descendant(root, std::process::id()));
+    if !verified {
+        return Err(Error::new(
+            ErrorCode::Request,
+            "inherited lease is no longer running or caller is outside its command tree; nested command not started",
+        ));
+    }
+    let record =
+        record.ok_or_else(|| Error::new(ErrorCode::State, "inherited lease record missing"))?;
+    config.cargo_build_jobs = record.cargo_build_jobs;
+    config.rust_test_threads = record.rust_test_threads;
+    validate_parallelism_input(command, None, None)?;
+    let mut arguments = command.get(1..).unwrap_or_default().to_vec();
+    let mut no_arguments = Vec::new();
+    let invocation = cargo_invocation(command, None, None);
+    let environment_arguments = match &invocation {
+        Some(invocation) => &mut arguments[invocation.index..],
+        None => &mut no_arguments,
+    };
+    let prepared = prepare_build_environment(
+        &config,
+        environment_arguments,
+        invocation.as_ref().and_then(|invocation| invocation.jobs),
+        invocation
+            .as_ref()
+            .and_then(|invocation| invocation.threads),
+        1,
+    );
+    if let Some(invocation) = invocation
+        && invocation.index > 0
+    {
+        let grants = std::iter::once("IX_BUILD_LEASE=1".to_owned())
+            .chain(
+                prepared
+                    .cargo_build_jobs_env
+                    .as_ref()
+                    .map(|value| format!("CARGO_BUILD_JOBS={value}")),
+            )
+            .chain(
+                prepared
+                    .rust_test_threads_env
+                    .as_ref()
+                    .map(|value| format!("RUST_TEST_THREADS={value}")),
+            );
+        arguments.splice(invocation.index - 1..invocation.index - 1, grants);
+    }
+    let mut nested = Command::new(
+        command
+            .first()
+            .ok_or_else(|| Error::new(ErrorCode::Request, "empty nested command"))?,
+    );
+    nested.args(arguments);
+    if let Some(value) = prepared.cargo_build_jobs_env {
+        nested.env("CARGO_BUILD_JOBS", value);
+    }
+    if let Some(value) = prepared.rust_test_threads_env {
+        nested.env("RUST_TEST_THREADS", value);
+    }
+    Ok(Some(nested))
+}
+
 #[cfg(test)]
 pub(crate) fn enqueue(
     store: &Store,
@@ -236,6 +321,9 @@ pub(crate) fn enqueue_with_memory(
                 validate_memory_reservation(config, class_name, memory_parallelism, reservation)?;
             }
             state.requests.push(Request {
+                parent_request: std::env::var_os("IX_BUILD_LEASE_STATE")
+                    .filter(|path| Path::new(path) == store.path)
+                    .and_then(|_| std::env::var("IX_BUILD_REQUEST_ID").ok()).map(RequestId),
                 cache_intent,
                 telemetry: telemetry.clone(),
                 client: Some(Processes::self_identity()?),
@@ -1816,15 +1904,83 @@ fn cancel_with_clock(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn wait(
     store: &Store,
     id: &RequestId,
+    workers: Vec<Child>,
+) -> Result<(i32, Option<String>)> {
+    wait_inner(store, id, workers, false)
+}
+
+/// Stream retained worker output to the attached caller while waiting.
+pub(crate) fn wait_with_output(
+    store: &Store,
+    id: &RequestId,
+    workers: Vec<Child>,
+) -> Result<(i32, Option<String>)> {
+    wait_inner(store, id, workers, true)
+}
+
+fn forward_output(
+    store: &Store,
+    id: &RequestId,
+    suffix: &str,
+    offset: &mut u64,
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(store.path.join(format!("{}.{suffix}", id.0))) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    file.seek(SeekFrom::Start(*offset))?;
+    let mut buffer = [0_u8; 8192];
+    // Bound each poll so a continuously writing child cannot starve supervision.
+    for _ in 0..128 {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        *offset = offset.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        if let Err(error) = output.write_all(&buffer[..count])
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+fn wait_inner(
+    store: &Store,
+    id: &RequestId,
     mut workers: Vec<Child>,
+    output: bool,
 ) -> Result<(i32, Option<String>)> {
     let mut last_snapshot = None;
     let mut observed = None;
     let mut reported_jobs = false;
+    let mut stdout_offset = 0;
+    let mut stderr_offset = 0;
     loop {
+        if output {
+            forward_output(
+                store,
+                id,
+                "stdout",
+                &mut stdout_offset,
+                &mut std::io::stdout(),
+            )?;
+            forward_output(
+                store,
+                id,
+                "stderr",
+                &mut stderr_offset,
+                &mut std::io::stderr(),
+            )?;
+        }
         let mut active = Vec::new();
         for mut worker in workers {
             if worker.try_wait()?.is_none() {
@@ -1880,6 +2036,30 @@ pub(crate) fn wait(
                 ),
             };
             if let Some(code) = code {
+                if output {
+                    // The command's last write precedes its terminal record.
+                    // Drain regular files completely, including output larger than a poll.
+                    loop {
+                        let before = (stdout_offset, stderr_offset);
+                        forward_output(
+                            store,
+                            id,
+                            "stdout",
+                            &mut stdout_offset,
+                            &mut std::io::stdout(),
+                        )?;
+                        forward_output(
+                            store,
+                            id,
+                            "stderr",
+                            &mut stderr_offset,
+                            &mut std::io::stderr(),
+                        )?;
+                        if before == (stdout_offset, stderr_offset) {
+                            break;
+                        }
+                    }
+                }
                 return Ok((code, request.reason.clone()));
             }
             observed = Some(request.clone());
@@ -3321,6 +3501,11 @@ fn start_command(
             .args(launch_spec.arguments)
             .current_dir(&request.cwd)
             .process_group(group);
+        command
+            .env("IX_BUILD_REQUEST_ID", &request.id.0)
+            .env("IX_BUILD_LEASE_STATE", &store.path)
+            .env("IX_BUILD_STATE", &store.path)
+            .env("IX_BUILD_CONFIG", &store.config_path);
         if let Some(real_cargo) = &config.real_cargo {
             command.env("IX_BUILD_REAL_CARGO", real_cargo);
         }

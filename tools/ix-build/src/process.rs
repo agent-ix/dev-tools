@@ -189,6 +189,28 @@ pub(crate) enum IdentityState {
 }
 
 impl Processes {
+    /// Verify a caller belongs to the live command tree, including its birth identity.
+    pub(crate) fn command_descendant(&self, root: &ProcessIdentity, mut pid: u32) -> bool {
+        if !self.complete
+            || self
+                .rows
+                .get(&root.pid)
+                .is_none_or(|row| row.start != root.started_seconds || row.zombie)
+        {
+            return false;
+        }
+        for _ in 0..self.rows.len() {
+            if pid == root.pid {
+                return true;
+            }
+            let Some(parent) = self.rows.get(&pid).and_then(|row| row.parent) else {
+                return false;
+            };
+            pid = parent;
+        }
+        false
+    }
+
     pub(crate) fn self_identity() -> Result<ProcessIdentity> {
         let pid = sysinfo::Pid::from_u32(std::process::id());
         let mut system = System::new();
