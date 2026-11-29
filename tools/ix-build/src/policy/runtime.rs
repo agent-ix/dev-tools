@@ -72,7 +72,7 @@ pub(crate) fn refuse_divergence(runtime: &Path, durable: &Path) -> Result<()> {
         return Err(Error::new(
             ErrorCode::Configuration,
             format!(
-                "{detail}\npolicy divergence: use policy adopt-runtime (dry-run), then --apply after choosing runtime values"
+                "{detail}\npolicy divergence: preserve both files and inspect the paths and timestamps; drop --state to use the host's shared state and durable policy"
             ),
         ));
     }

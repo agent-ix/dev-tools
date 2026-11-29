@@ -422,17 +422,21 @@ fn first_run_generates_policy_runs_command_and_reuses_it_without_flags()
     Ok(())
 }
 
+/// Trace: FR-011-AC-7. Provenance: SWM-600.
 #[test]
 fn invalid_policy_error_names_the_field() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
-    std::fs::create_dir_all(home.join(".ix/ix-build"))?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home.join(".ix/ix-build"))?;
     std::fs::create_dir_all(root.path().join("workspace"))?;
     std::fs::write(
         home.join(".ix/ix-build/policy.json"),
         r#"{"maximum_units":0}"#,
     )?;
-    let output = invoke(&home, &root.path().join("workspace"), &["status"])?;
+    let output = invoke(&home, &root.path().join("workspace"), &["policy", "show"])?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("maximum_units"));
     Ok(())

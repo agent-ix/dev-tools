@@ -368,6 +368,15 @@ impl Store {
         })
     }
 
+    /// Inspect an existing directory, including an as-yet empty store.
+    /// Implements: FR-011-AC-7, FR-005-AC-1. Provenance: SWM-600.
+    pub(crate) fn inspect(path: &Path, config_path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: validate_state_directory(path)?,
+            config_path: config_path.canonicalize()?,
+        })
+    }
+
     pub(crate) fn open_existing(path: &Path, config_path: &Path) -> Result<Self> {
         let directory = validate_state_directory(path)?;
         let state_path = path.join("state.json");

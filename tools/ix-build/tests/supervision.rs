@@ -3,6 +3,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -1314,6 +1315,8 @@ impl Harness {
     fn new(capacity: u32, hold_ms: u64) -> Result<Self, Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let state = root.path().join("state");
+        // Status observes an existing fixture; it no longer initializes stores.
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
         let config = root.path().join("policy.json");
         let sample = root.path().join("sample.json");
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;

@@ -4,6 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 /// Provenance: SWM-515.
+/// Trace: FR-011-AC-7.
 #[test]
 fn additive_record_fields_warn_once_per_process() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
@@ -36,6 +37,8 @@ fn additive_record_fields_warn_once_per_process() -> Result<(), Box<dyn std::err
     );
     let output: serde_json::Value = serde_json::from_slice(&first.stdout)?;
     assert_eq!(output["queue_hold"]["id"], "fixture");
+    assert!(!state.join("state.json").exists());
+    assert!(!state.join("failures.jsonl").exists());
     std::fs::write(
         &policy,
         br#"{"future_policy":true,"cache":{"future_cache":true}}"#,

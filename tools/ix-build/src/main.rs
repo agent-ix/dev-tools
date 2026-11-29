@@ -83,6 +83,7 @@ fn parse_memory(input: &str) -> std::result::Result<u64, String> {
 #[derive(Parser)]
 #[command(version = build_info::VERSION, about = "Fair persistent build admission for shared hosts")]
 struct Cli {
+    /// State directory (not a request lifecycle filter).
     #[arg(long, global = true)]
     state: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -259,7 +260,93 @@ enum PolicyAction {
     Init,
 }
 
+/// Trace: FR-011-AC-7. Provenance: SWM-600.
+fn require_state_directory(state: &std::path::Path) -> Result<()> {
+    if !state.is_dir() {
+        let hint = match state.file_name().and_then(OsStr::to_str) {
+            Some("running" | "queued" | "failed" | "succeeded" | "cancelled" | "timed_out") => {
+                "; --state is a directory, not a lifecycle filter; drop --state and filter status JSON requests by their state field"
+            }
+            _ => "; drop --state to use the host's shared state directory",
+        };
+        return Err(error::Error::new(
+            error::ErrorCode::State,
+            format!(
+                "state directory {} does not exist or is not a directory{hint}",
+                state.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve status/wait inputs without initializing host state, aliases or policy.
+/// Trace: FR-011-AC-7. Provenance: SWM-600.
+fn read_only_paths(
+    state: Option<&std::path::Path>,
+    config: Option<&std::path::Path>,
+) -> Result<(PathBuf, PathBuf)> {
+    let state = state
+        .map(PathBuf::from)
+        .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
+        .map(|state| writable::state_path(Some(&state)))
+        .unwrap_or_else(writable::shared_path)?;
+    require_state_directory(&state)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    check_named_shared_policy(&state, home.as_deref(), writable::shared_path)?;
+    let config = config
+        .map(PathBuf::from)
+        .or_else(|| transition_env::os("IX_BUILD_CONFIG").map(PathBuf::from))
+        .map(Ok)
+        .unwrap_or_else(|| {
+            writable::validated_host_root(home.as_deref()).map(|root| root.join("policy.json"))
+        })?;
+    Ok((state, config))
+}
+
+/// Trace: FR-011-AC-7. Provenance: SWM-600.
+fn check_named_shared_policy(
+    state: &std::path::Path,
+    home: Option<&std::path::Path>,
+    shared: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
+    let names = [
+        format!("ix-build-{}", nix::unistd::geteuid()),
+        format!("locked-build-{}", nix::unistd::geteuid()),
+    ];
+    if state
+        .file_name()
+        .is_some_and(|name| names.iter().any(|expected| name == expected.as_str()))
+    {
+        check_shared_policy(state, &shared()?, home)?;
+    }
+    Ok(())
+}
+
+impl Action {
+    fn reads_existing_state(&self) -> bool {
+        matches!(
+            self,
+            Action::Status
+                | Action::Wait { .. }
+                | Action::Metrics { .. }
+                | Action::MetricsCollect
+                | Action::MetricsPublish { .. }
+        )
+    }
+}
+
 fn execute(cli: Cli) -> Result<i32> {
+    let read_existing = cli.command.reads_existing_state();
+    if read_existing || matches!(&cli.command, Action::ErrorCodes { .. }) {
+        let explicit = cli
+            .state
+            .clone()
+            .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from));
+        if let Some(state) = explicit {
+            require_state_directory(&state)?;
+        }
+    }
     if let Action::Policy {
         command: PolicyAction::AdoptRuntime { apply, .. },
     } = &cli.command
@@ -450,9 +537,13 @@ fn execute(cli: Cli) -> Result<i32> {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(if report.refused() { 2 } else { 0 });
     }
-    let (state, config) = resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
-        std::env::var_os(name).map(PathBuf::from)
-    })?;
+    let (state, config) = if read_existing {
+        read_only_paths(cli.state.as_deref(), cli.config.as_deref())?
+    } else {
+        resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
+            std::env::var_os(name).map(PathBuf::from)
+        })?
+    };
     if let Action::Policy { command } = &cli.command {
         match command {
             PolicyAction::AdoptRuntime { .. } => unreachable!("handled before policy resolution"),
@@ -478,8 +569,13 @@ fn execute(cli: Cli) -> Result<i32> {
             }
         }
     }
-    ensure_policy(&config)?;
-    let store = runtime::open(&state, &config)?;
+    let store = if read_existing {
+        policy::refuse_divergence(&state.join("policy.json"), &config)?;
+        store::Store::inspect(&state, &config)?
+    } else {
+        ensure_policy(&config)?;
+        runtime::open(&state, &config)?
+    };
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
         Action::Parking | Action::BlockingLock => Ok(0),
@@ -679,16 +775,7 @@ fn resolve_paths(
         .map(PathBuf::from)
         .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
     if let (Some(state), Some(config)) = (&state, &config) {
-        let names = [
-            format!("ix-build-{}", nix::unistd::geteuid()),
-            format!("locked-build-{}", nix::unistd::geteuid()),
-        ];
-        if state
-            .file_name()
-            .is_some_and(|name| names.iter().any(|expected| name == expected.as_str()))
-        {
-            check_shared_policy(state, &writable::shared_path()?, env("HOME").as_deref())?;
-        }
+        check_named_shared_policy(state, env("HOME").as_deref(), writable::shared_path)?;
         return Ok((state.clone(), config.clone()));
     }
     resolve_paths_with_shared(
@@ -1126,10 +1213,6 @@ fn main() {
         };
         std::process::exit(code);
     }
-    let requested_dry_run = std::env::args_os()
-        .skip(1)
-        .take_while(|arg| arg != "--")
-        .any(|arg| arg == "--dry-run" || arg.as_encoded_bytes().starts_with(b"--dry-run="));
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) if error.use_stderr() => {
@@ -1137,10 +1220,13 @@ fn main() {
                 error::ErrorCode::Request,
                 format!("invalid command line: {:?}", error.kind()),
             );
-            if requested_dry_run {
-                eprintln!("{failure}");
-            } else {
-                emit_error(&failure, None);
+            // No accepted command exists yet: diagnostics must not initialize
+            // host state, including malformed read-only invocations.
+            if let Some(message) = diagnostics::unscoped(&failure, "invalid-command-line".into())
+                .diagnostic
+                .message
+            {
+                eprintln!("{message}");
             }
             std::process::exit(2);
         }
@@ -1150,7 +1236,11 @@ fn main() {
         }
     };
     let state = cli.state.clone();
-    let read_only = matches!(&cli.command, Action::Recover { dry_run: true, .. });
+    let read_only = cli.command.reads_existing_state()
+        || matches!(
+            &cli.command,
+            Action::ErrorCodes { .. } | Action::Recover { dry_run: true, .. }
+        );
     let code = match execute(cli) {
         Ok(code) => code,
         Err(error) => {
@@ -1750,6 +1840,15 @@ mod tests {
 #[cfg(test)]
 mod policy_override_tests {
     use super::*;
+    /// Trace: FR-011-AC-7. Provenance: SWM-600.
+    #[test]
+    fn isolated_state_never_consults_unrelated_shared_namespace() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        check_named_shared_policy(&root.path().join("isolated"), None, || {
+            panic!("isolated inspection must not consult shared namespace aliases")
+        })?;
+        Ok(())
+    }
     /// Trace: FR-011-AC-7. Provenance: SWM-484.
     #[test]
     fn explicit_runtime_config_cannot_bypass_shared_host_divergence() -> Result<()> {
