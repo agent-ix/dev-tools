@@ -86,6 +86,78 @@ impl Fixture {
     }
 }
 
+/// Provenance: SWM-515.
+#[test]
+fn installer_hold_is_readable_by_previous_strict_parser_and_optional_previous_binary() -> Result<()>
+{
+    // This frozen parser deliberately preserves v0.3.9's field list and strictness.
+    #[derive(Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+    enum PreviousMode {
+        Held { hold: PreviousHold },
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousHold {
+        id: String,
+        since_ms: u64,
+        alert_after_ms: u64,
+        reason: String,
+        deadline_ms: u64,
+    }
+    let root = tempfile::tempdir()?;
+    let policy = root.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        include_bytes!("../../tests/fixtures/v0.3.9/policy.json"),
+    )?;
+    let store = Store::open(&root.path().join("state"), &policy)?;
+    // Exercise the same production hold constructor used by transaction::Checked::hold.
+    let guard = begin_hold(&store.path, Some(Duration::from_secs(60)))?;
+    let bytes = std::fs::read(store.path.join("queue-hold.json"))?;
+    let PreviousMode::Held { hold } = serde_json::from_slice(&bytes)?;
+    assert_eq!(hold.reason, "install_drain");
+    assert!(!hold.id.is_empty());
+    assert!(hold.since_ms > 0);
+    assert_eq!(hold.deadline_ms - hold.since_ms, hold.alert_after_ms);
+    let current = store
+        .queue_hold()?
+        .ok_or_else(|| std::io::Error::other("missing installer hold"))?;
+    assert_eq!(current.id, hold.id);
+    assert!(current.holder.contains("pid="));
+    let mut incompatible: serde_json::Value = serde_json::from_slice(&bytes)?;
+    incompatible["hold"]["holder"] = "regression".into();
+    assert!(serde_json::from_value::<PreviousMode>(incompatible).is_err());
+    if let Some(binary) = std::env::var_os("IX_BUILD_PREVIOUS_BINARY") {
+        let output = Command::new(binary)
+            .args(["status", "--state"])
+            .arg(&store.path)
+            .arg("--config")
+            .arg(&store.config_path)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "previous binary rejected installer record: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(status["queue_hold"]["id"], hold.id);
+        eprintln!(
+            "previous binary read production installer hold {} in scratch state",
+            hold.id
+        );
+    }
+    // Stale metadata is never attached to another hold.
+    store.write_atomic(
+        "queue-hold.meta.json",
+        br#"{"id":"stale","holder":"wrong"}"#,
+    )?;
+    assert!(store.queue_hold()?.is_some_and(|h| h.holder.is_empty()));
+    drop(guard);
+    assert!(store.queue_hold()?.is_none());
+    Ok(())
+}
+
 /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-436.
 #[test]
 fn install_refuses_a_host_namespace_escape_without_writing_the_target() -> Result<()> {

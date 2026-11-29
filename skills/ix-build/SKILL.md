@@ -206,6 +206,31 @@ An explicit `CARGO_TARGET_DIR` is preserved by `ix-build run` and the Cargo shim
 
 ## Install and verify a host
 
+Before touching any host, run the candidate installer's hold compatibility test
+against that host's installed previous-release binary. Verify the binary's
+`--version` commit against the previous dev-tools tag (the ix-build package
+version alone does not identify the dev-tools release). From `tools/ix-build`:
+
+```sh
+IX_BUILD_PREVIOUS_BINARY=/absolute/path/to/installed/ix-build ix-build run --class point --ticket SWM-515 -- cargo test --locked -j 4 --bin ix-build installer_hold_is_readable_by_previous_strict_parser_and_optional_previous_binary -- --test-threads=4 --nocapture
+```
+
+The test invokes the production installer's hold constructor in an isolated
+temporary state directory, then runs only `status` with the installed binary against the
+candidate's hold record. It checks the previous strict field list and the
+binary's reported hold identity. It never installs on the host or changes its
+policy. Require a passing result before installation; capture both binary
+commits, the command and its result in every rollout brief. Do this on each
+target host with its own installed binary before any host changes. An unset
+`IX_BUILD_PREVIOUS_BINARY` runs only the strict-parser regression and does not
+satisfy this rollout pre-flight.
+
+Durable hold, lease, queue and policy readers ignore additive fields, warning
+once per process; `min_reader_version` still refuses incompatible stores. The
+installer writes the previous hold field list to `queue-hold.json` and keeps
+holder diagnostics in identity-bound `queue-hold.meta.json`. Old readers never
+open the metadata file.
+
 Installation preserves all existing metrics environment entries from the
 unit or plist, reports what it preserved, and defaults `IX_BUILD_KACHE` to
 a detected kache executable only when the setting is absent.

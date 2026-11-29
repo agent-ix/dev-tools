@@ -82,7 +82,7 @@ fn push_timeout_default(value: &u64) -> bool {
 
 /// Cache policy shared by request environments and telemetry.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct CachePolicy {
     /// Enable the per-request kache wrapper when its binary passes a bounded health check.
     pub enabled: bool,
@@ -220,7 +220,7 @@ fn deserialize_cache_role<'de, D: serde::Deserializer<'de>>(
 
 /// Admission policy. Every capacity and limit is explicitly configured.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     /// Stable host label attached to telemetry.
     pub host: String,
@@ -454,12 +454,12 @@ impl Config {
     }
 
     /// Decode one policy snapshot, retaining legacy field interpretation.
-    /// Trace: FR-011-AC-7. Provenance: SWM-444, SWM-436.
+    /// Trace: FR-011-AC-7. Provenance: SWM-444, SWM-436, SWM-515.
     pub(crate) fn from_slice(path: &Path, bytes: &[u8]) -> Result<Self> {
         let mut value: serde_json::Value = serde_json::from_slice(bytes)
             .map_err(|error| Error::new(ErrorCode::Configuration, error.to_string()))?;
         normalize_memory_fields(&mut value)?;
-        let mut config: Self = serde_json::from_value(value)
+        let mut config: Self = crate::record::from_slice(&serde_json::to_vec(&value)?)
             .map_err(|error| Error::new(ErrorCode::Configuration, error.to_string()))?;
         let directory = path
             .parent()
@@ -795,7 +795,6 @@ fn available_memory() -> Result<u64> {
 
 /// Host-agent sample accepted by the same path as local measurements.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct HostSample {
     /// Kernel stall and swap measurements; absent fields skip unavailable gates.
     #[serde(default)]

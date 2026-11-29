@@ -7,7 +7,6 @@ use std::path::Path;
 
 /// Pressure readings; absence means the kernel interface is unavailable.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct MemoryPressure {
     /// Memory PSI full avg60, in percent.
     pub full_avg60: Option<f64>,

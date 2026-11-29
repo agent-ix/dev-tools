@@ -27,7 +27,6 @@ struct Inner {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Journal {
     stage: String,
     entries: Vec<Entry>,
@@ -35,14 +34,12 @@ struct Journal {
     monitoring: Option<MonitoringSnapshot>,
 }
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entry {
     path: PathBuf,
     original: Original,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct MonitoringSnapshot {
     home: PathBuf,
     active: Vec<String>,
@@ -208,7 +205,7 @@ impl MonitoringSnapshot {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 enum Original {
     Missing,
     File { saved: PathBuf },
@@ -219,8 +216,9 @@ enum Original {
 impl Checked {
     pub(super) fn new(home: &Path, shared: &Path) -> Result<Self> {
         if shared.join("install-transaction.json").exists() {
-            let journal: Journal =
-                serde_json::from_slice(&std::fs::read(shared.join("install-transaction.json"))?)?;
+            let journal: Journal = crate::record::from_slice(&std::fs::read(
+                shared.join("install-transaction.json"),
+            )?)?;
             if journal.stage == "committed" {
                 std::fs::remove_file(shared.join("install-transaction.json"))?;
                 std::fs::File::open(shared)?.sync_all()?;
@@ -625,7 +623,7 @@ pub(super) fn recover(store: &crate::store::Store) -> Result<()> {
                     "state writer is busy; retry queue resume recovery",
                 )
             })?;
-            let journal: Journal = serde_json::from_slice(&bytes)?;
+            let journal: Journal = crate::record::from_slice(&bytes)?;
             if !matches!(
                 journal.stage.as_str(),
                 "before_swap" | "swapped" | "verified" | "committed" | "rolling_back"
