@@ -11,6 +11,8 @@ fn fixture(root: &Path) -> Result<Store> {
         cargo_build_jobs: Some(4),
         rust_test_threads: Some(4),
         memory_budget_bytes: Some(40_000_000_000),
+        // These fixtures exercise pressure/history with a deliberately large cap.
+        max_request_memory: Some(32_000_000_000),
         memory_reserve_per_job_bytes: 1_000_000_000,
         memory_reserve_per_job_by_class: std::collections::BTreeMap::new(),
         memory_limit_per_job_bytes: 8_000_000_000,
@@ -308,6 +310,8 @@ fn swap_full_quiet_admits_with_status_warning_and_each_active_signal_blocks() ->
         }
     }
     let mut quiet = sample(&config);
+    // Live admission also covers the 32 GB expected peak plus its 8 GB floor.
+    quiet.memory_available_bytes = Some(40_000_000_000);
     quiet.memory_pressure.swap_used_fraction = Some(1.0);
     quiet.memory_pressure.swap_io_rate = Some(1024.0);
     std::fs::write(&path, serde_json::to_vec(&quiet)?)?;

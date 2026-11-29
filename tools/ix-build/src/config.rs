@@ -249,8 +249,15 @@ pub struct Config {
     pub owner_running_share: Option<u32>,
     /// Explicit temporary directory override; default uses a short directory on the build disk.
     pub tmpdir: Option<PathBuf>,
-    /// Maximum explicit request memory; absent uses half the admission budget.
+    /// Maximum request hard cap; absent uses half the effective build budget.
     pub max_request_memory: Option<u64>,
+    /// Expected peak as a percentage of each hard cap, from 1 through 100.
+    pub memory_expected_peak_percent: u32,
+    /// Maximum summed hard caps as a percentage of the build budget (100..=200).
+    pub memory_cap_overcommit_percent: u32,
+    /// Locally measured RAM, never an operator or persisted setting.
+    #[serde(skip)]
+    pub(crate) total_memory_bytes: u64,
     /// Maximum Linux memory PSI full avg60 percent for new leases.
     pub memory_pressure_full_avg60_max: f64,
     /// Maximum Linux memory PSI some avg10 percent for new leases.
@@ -356,6 +363,9 @@ impl Default for Config {
             owner_running_share: None,
             tmpdir: None,
             max_request_memory: None,
+            memory_expected_peak_percent: 100,
+            memory_cap_overcommit_percent: 100,
+            total_memory_bytes: total_memory,
             memory_pressure_full_avg60_max: 20.0,
             memory_pressure_some_avg10_max: 20.0,
             swap_used_fraction_max: 0.5,
@@ -412,7 +422,28 @@ impl Config {
 
     pub(crate) fn request_memory_cap(&self) -> Option<u64> {
         self.max_request_memory
-            .or_else(|| self.memory_budget_bytes.map(|budget| budget / 2))
+            .or_else(|| self.build_memory_limit().map(|budget| budget / 2))
+    }
+
+    /// Keep the host reserve even when a configured budget exceeds physical RAM.
+    /// Implements: FR-005-AC-4. Provenance: SWM-559.
+    pub(crate) fn build_memory_limit(&self) -> Option<u64> {
+        let physical = self
+            .total_memory_bytes
+            .saturating_sub(self.memory_reserve_bytes);
+        Some(self.memory_budget_bytes.unwrap_or(physical).min(physical))
+    }
+
+    pub(crate) fn expected_memory_peak(&self, cap: u64) -> u64 {
+        let bytes = (u128::from(cap) * u128::from(self.memory_expected_peak_percent)).div_ceil(100);
+        u64::try_from(bytes).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn memory_cap_sum_limit(&self) -> u64 {
+        let bytes = u128::from(self.build_memory_limit().unwrap_or(0))
+            * u128::from(self.memory_cap_overcommit_percent)
+            / 100;
+        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
     #[allow(clippy::field_reassign_with_default)]
     /// Trace: FR-011-AC-7. Provenance: SWM-444.
@@ -452,7 +483,8 @@ impl Config {
 
     /// Apply generic hardware defaults before any operator overrides.
     /// Trace: FR-005-AC-4, FR-011-AC-7.
-    fn apply_hardware(&mut self, cores: u32, total_memory: u64) -> Result<()> {
+    pub(crate) fn apply_hardware(&mut self, cores: u32, total_memory: u64) -> Result<()> {
+        self.total_memory_bytes = total_memory;
         let cores = cores.max(1);
         self.capacity_units = cores;
         self.maximum_units = cores;
@@ -466,7 +498,15 @@ impl Config {
                 )
             })?;
         self.memory_budget_bytes = Some(budget);
-        let safe_jobs = (budget / self.memory_reserve_per_job_bytes).max(1);
+        let request_cap = budget / 2;
+        self.memory_limit_per_job_bytes = self.memory_limit_per_job_bytes.min(request_cap.max(1));
+        self.memory_reserve_per_job_bytes = self
+            .memory_reserve_per_job_bytes
+            .min(self.memory_limit_per_job_bytes);
+        for reserve in self.memory_reserve_per_job_by_class.values_mut() {
+            *reserve = (*reserve).min(self.memory_limit_per_job_bytes);
+        }
+        let safe_jobs = (request_cap / self.memory_limit_per_job_bytes).max(1);
         self.cargo_build_jobs = Some(cores.min(u32::try_from(safe_jobs).unwrap_or(u32::MAX)));
         Ok(())
     }
@@ -545,6 +585,18 @@ impl Config {
         }
         if self.max_request_memory == Some(0) {
             return Err(invalid("max_request_memory", "must be positive when set"));
+        }
+        if !(1..=100).contains(&self.memory_expected_peak_percent) {
+            return Err(invalid(
+                "memory_expected_peak_percent",
+                "must be between 1 and 100",
+            ));
+        }
+        if !(100..=200).contains(&self.memory_cap_overcommit_percent) {
+            return Err(invalid(
+                "memory_cap_overcommit_percent",
+                "must be between 100 and 200",
+            ));
         }
         if self.maximum_units == 0 || self.capacity_units > self.maximum_units {
             return Err(invalid(
@@ -1027,7 +1079,7 @@ mod tests {
                 16,
                 16_000_000_000,
                 48_000_000_000,
-                16,
+                3,
                 32.0,
             ),
             (
@@ -1036,7 +1088,7 @@ mod tests {
                 32,
                 5_000_000_000,
                 15_000_000_000,
-                5,
+                1,
                 64.0,
             ),
             (2, 7_000_000_003, 2, 1_750_000_000, 5_250_000_003, 1, 4.0),
@@ -1093,7 +1145,7 @@ mod tests {
         let budget = policy
             .memory_budget_bytes
             .ok_or_else(|| Error::new(ErrorCode::Configuration, "missing measured budget"))?;
-        let expected = u64::from(policy.capacity_units).min((budget / 3_000_000_000).max(1));
+        let expected = u64::from(policy.capacity_units).min((budget / 2 / 8_000_000_000).max(1));
         assert_eq!(policy.cargo_build_jobs.map(u64::from), Some(expected));
         Ok(())
     }
@@ -1488,5 +1540,82 @@ mod memory_sample_policy_tests {
         config.memory_sample_failure_limit = 3;
         config.validate()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod overcommit_tests {
+    use super::*;
+
+    /// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-559.
+    #[test]
+    fn legacy_policies_get_safe_defaults_and_fraction_limits_are_bounded() -> Result<()> {
+        let config = Config::from_slice(Path::new("/fixture/policy.json"), br#"{"memory_admission":"live_available","memory_per_unit_bytes":100,"memory_budget_bytes":null}"#)?;
+        assert_eq!(config.memory_expected_peak_percent, 100);
+        assert_eq!(config.memory_cap_overcommit_percent, 100);
+        assert!(config.total_memory_bytes > 0);
+        assert!(config.request_memory_cap().is_some_and(|cap| cap > 0));
+        for (key, bad) in [
+            ("memory_expected_peak_percent", 0),
+            ("memory_expected_peak_percent", 101),
+            ("memory_cap_overcommit_percent", 99),
+            ("memory_cap_overcommit_percent", 201),
+        ] {
+            let mut raw = serde_json::to_value(&config)?;
+            raw[key] = bad.into();
+            assert!(
+                Config::from_slice(
+                    Path::new("/fixture/policy.json"),
+                    &serde_json::to_vec(&raw)?
+                )
+                .is_err(),
+                "{key}={bad}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-559.
+    #[test]
+    fn slice_and_request_bounds_preserve_host_reserve_with_or_without_a_budget() {
+        let mut config = Config {
+            total_memory_bytes: 64_000,
+            memory_reserve_bytes: 16_000,
+            memory_budget_bytes: Some(100_000),
+            ..Config::default()
+        };
+        assert_eq!(config.build_memory_limit(), Some(48_000));
+        assert_eq!(config.request_memory_cap(), Some(24_000));
+        assert_eq!(config.memory_cap_sum_limit(), 48_000);
+        config.memory_budget_bytes = None;
+        assert_eq!(config.build_memory_limit(), Some(48_000));
+        assert_eq!(config.request_memory_cap(), Some(24_000));
+        config.memory_budget_bytes = Some(20_000);
+        assert_eq!(config.build_memory_limit(), Some(20_000));
+        assert_eq!(config.request_memory_cap(), Some(10_000));
+        config.max_request_memory = Some(30_000);
+        assert_eq!(config.request_memory_cap(), Some(30_000));
+        config.memory_reserve_bytes = 64_001;
+        assert_eq!(config.build_memory_limit(), Some(0));
+        config.max_request_memory = None;
+        assert_eq!(config.request_memory_cap(), Some(0));
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-559.
+    #[test]
+    fn fraction_math_rounds_peaks_up_and_never_wraps() {
+        let mut config = Config {
+            memory_expected_peak_percent: 50,
+            total_memory_bytes: u64::MAX,
+            memory_reserve_bytes: 0,
+            memory_budget_bytes: None,
+            memory_cap_overcommit_percent: 200,
+            ..Config::default()
+        };
+        assert_eq!(config.expected_memory_peak(101), 51);
+        assert_eq!(config.expected_memory_peak(u64::MAX), 1_u64 << 63);
+        assert_eq!(config.memory_cap_sum_limit(), u64::MAX);
+        config.memory_expected_peak_percent = 100;
+        assert_eq!(config.expected_memory_peak(u64::MAX), u64::MAX);
     }
 }

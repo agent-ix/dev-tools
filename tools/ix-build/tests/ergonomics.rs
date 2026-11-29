@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! End-to-end defaults for the first policy-backed invocation.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -59,7 +59,10 @@ fn policy_show_reports_effective_values_with_default_and_configured_provenance()
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let path = home.join(".ix/ix-build/policy.json");
-    std::fs::create_dir_all(path.parent().ok_or("policy parent")?)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().ok_or("policy parent")?)?;
     let bytes = br#"{"host":"manual","memory_budget_bytes":52000000000,"memory_limit_per_job_bytes":6000000000,"memory_reserve_per_job_by_class":{"point":1000000000},"cache":{"enabled":false}}"#;
     std::fs::write(&path, bytes)?;
     let output = invoke(&home, root.path(), &["policy", "show"])?;
@@ -70,7 +73,10 @@ fn policy_show_reports_effective_values_with_default_and_configured_provenance()
     );
     let shown: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(shown["memory_budget_bytes"], 52_000_000_000_u64);
-    assert_eq!(shown["max_request_memory"], 26_000_000_000_u64);
+    assert_eq!(
+        shown["max_request_memory"],
+        expected_request_ceiling(&shown, 52_000_000_000)?
+    );
     assert_eq!(
         shown["memory_reserve_per_job_by_class"]["point"],
         1_000_000_000_u64
@@ -82,7 +88,11 @@ fn policy_show_reports_effective_values_with_default_and_configured_provenance()
     assert_eq!(shown["memory_per_job_by_class"]["block"], 6_000_000_000_u64);
     for (key, source, origin) in [
         ("memory_budget_bytes", "configured", "memory_budget_bytes"),
-        ("max_request_memory", "default", "memory_budget_bytes/2"),
+        (
+            "max_request_memory",
+            "default",
+            "min(memory_budget_bytes,total_memory_bytes-memory_reserve_bytes)/2",
+        ),
         (
             "memory_reserve_per_job_by_class.point",
             "configured",
@@ -126,7 +136,10 @@ fn handwritten_partial_policy_reports_every_missing_key_as_default()
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
     let path = home.join(".ix/ix-build/policy.json");
-    std::fs::create_dir_all(path.parent().ok_or("policy parent")?)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().ok_or("policy parent")?)?;
     let partial = br#"{ "host": "operator", "memory_budget_bytes": 41000000000 }"#;
     std::fs::write(&path, partial)?;
     let output = invoke(&home, root.path(), &["policy", "show"])?;
@@ -152,7 +165,10 @@ fn handwritten_partial_policy_reports_every_missing_key_as_default()
     }
     assert_eq!(shown["memory_limit_per_job_bytes"], 8_000_000_000_u64);
     assert_eq!(shown["memory_reserve_per_job_bytes"], 3_000_000_000_u64);
-    assert_eq!(shown["max_request_memory"], 20_500_000_000_u64);
+    assert_eq!(
+        shown["max_request_memory"],
+        expected_request_ceiling(&shown, 41_000_000_000)?
+    );
     assert_eq!(shown["disk_reserve_bytes"], 0);
     assert_eq!(shown["capacity_units"], 1);
     assert_eq!(std::fs::read(&path)?, partial);
@@ -592,4 +608,19 @@ fn unnested_shim_is_admitted_with_readonly_policy() -> Result<(), Box<dyn std::e
             .ok_or("path")?
     );
     Ok(())
+}
+
+fn expected_request_ceiling(
+    shown: &Value,
+    configured_budget: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let total = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing()
+            .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram()),
+    )
+    .total_memory();
+    let reserve = shown["memory_reserve_bytes"]
+        .as_u64()
+        .ok_or("reserve missing")?;
+    Ok(configured_budget.min(total.saturating_sub(reserve)) / 2)
 }
