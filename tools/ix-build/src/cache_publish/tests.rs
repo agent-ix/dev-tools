@@ -431,3 +431,31 @@ fn early_cleanup_removes_empty_endpoint_without_touching_active_socket_directory
     assert!(!socket_dir.exists());
     Ok(())
 }
+
+/// Provenance: SWM-473 AC1/9; old policy writers omit defaults and relative profile paths use the policy directory.
+#[test]
+fn publication_defaults_serialize_compatibly_and_profile_paths_follow_policy() -> Result<()> {
+    let defaults = serde_json::to_value(CachePolicy::default())?;
+    for name in [
+        "publish",
+        "publish_config",
+        "main_ref",
+        "publisher_hosts",
+        "push_timeout_secs",
+    ] {
+        assert!(
+            defaults.get(name).is_none(),
+            "new default field exposed to old policy reader: {name}"
+        );
+    }
+    let root = tempfile::tempdir()?;
+    let config = crate::config::Config::from_slice(&root.path().join("policy.json"),
+        br#"{"cache":{"mode":"shared","publish":"auto_main","publish_config":"profile.toml","publisher_hosts":["producer"]}}"#)?;
+    assert_eq!(
+        config.cache.publish_config,
+        Some(root.path().join("profile.toml"))
+    );
+    assert_eq!(config.cache.publisher_hosts, vec!["producer"]);
+    assert_eq!(config.cache.push_timeout_secs, 60);
+    Ok(())
+}

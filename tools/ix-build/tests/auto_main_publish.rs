@@ -693,6 +693,19 @@ fn real_profile_and_push_failures_preserve_successful_build_result() -> TestResu
         "push_unavailable"
     );
     assert_eq!(packs(&case.remote)?, 0);
+    case.update_policy(|policy| {
+        policy["cache"]["executable"] = json!(case.root.path().join("missing-kache"));
+    })?;
+    let output = case.build("missing-wrapper-target")?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        case.request()?["cache_publication"]["reason"],
+        "wrapper_unavailable"
+    );
     Ok(())
 }
 
@@ -773,5 +786,75 @@ fn real_concurrent_publisher_and_reader_keep_separate_runtimes() -> TestResult {
         );
     }
     assert!(!work.exists(), "publisher retained its private store");
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC3/6/8; restrictive intent survives a real queued-worker restart.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_recovered_queued_request_preserves_caller_restrictions() -> TestResult {
+    let case = Case::new()?;
+    assert!(
+        case.command()
+            .args(["queue", "pause"])
+            .output()?
+            .status
+            .success()
+    );
+    let mut caller = case
+        .build_command("recovered-target")
+        .env("KACHE_LOCAL_ONLY", "1")
+        .env("KACHE_REMOTE_READONLY", "1")
+        .env("CARGO_INCREMENTAL", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let worker = loop {
+        let state = std::fs::read(case.state.join("state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if let Some(worker) = state
+            .as_ref()
+            .and_then(|state| state["requests"][0]["worker"]["pid"].as_u64())
+        {
+            break worker;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = caller.kill();
+            let _ = caller.wait();
+            return Err("queued worker missing".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(worker)?),
+        nix::sys::signal::Signal::SIGKILL,
+    )?;
+    loop {
+        let state: Value = serde_json::from_slice(&std::fs::read(case.state.join("state.json"))?)?;
+        if state["requests"][0]["worker"]["pid"]
+            .as_u64()
+            .is_some_and(|pid| pid != worker)
+        {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = caller.kill();
+            let _ = caller.wait();
+            return Err("queued worker did not recover".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        case.command()
+            .args(["queue", "resume"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(caller.wait()?.success(), "{}", case.diagnostics());
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, 0);
     Ok(())
 }

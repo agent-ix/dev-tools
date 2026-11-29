@@ -592,6 +592,8 @@ mod publication_tests {
             Ok(())
         })?;
         store.begin_coexistence()?;
+        // Entering coexistence preserves the base file; a transaction publishes its legacy projection.
+        store.transaction(|_, _| Ok(()))?;
         let raw = fs::read(store.path.join("state.json"))?;
         let legacy: serde_json::Value = serde_json::from_slice(&raw)?;
         assert!(legacy["requests"][0].get("cache_intent").is_none());
