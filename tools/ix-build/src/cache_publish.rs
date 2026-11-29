@@ -2,11 +2,11 @@
 //! Opt-in main publication, using kache's own filesystem transport and formats.
 
 use std::ffi::OsString;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::config::{CachePolicy, CachePublish};
 use crate::error::{Error, ErrorCode, Result};
 
+mod probe;
+
+const PLAN_LIMIT: u64 = 1_048_576;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: u64 = 1_048_576;
 
@@ -66,6 +69,8 @@ pub enum PublicationReason {
     NotEligible,
     /// The managed filesystem profile could not be used.
     ConfigUnavailable,
+    /// The optional helper plan exceeds its shared persistence bound.
+    PlanTooLarge,
     /// The optional wrapper could not be selected or prepared.
     WrapperUnavailable,
     /// The underlying build did not succeed.
@@ -189,7 +194,7 @@ fn git(cwd: &Path, args: &[&str], deadline: Instant) -> Result<String> {
     if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
-    let output = capture_output(&mut command, deadline)?;
+    let output = probe::capture(&mut command, deadline, true)?;
     String::from_utf8(output).map_err(|_| unavailable())
 }
 
@@ -343,50 +348,14 @@ fn unavailable() -> Error {
     Error::new(ErrorCode::State, "cache publication unavailable")
 }
 
-/// Run bounded probes/transfers inside the existing supervised process group.
+/// Run bounded probes/transfers with owned descendant cleanup.
 fn capture_output(command: &mut Command, deadline: Instant) -> Result<Vec<u8>> {
-    if Instant::now() >= deadline {
-        return Err(unavailable());
-    }
-    let mut output = tempfile::tempfile()?;
-    let errors = tempfile::tempfile()?;
-    command
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(errors.try_clone()?);
-    let mut child = command.spawn()?;
-    let mut reaped = false;
-    let result = (|| {
-        loop {
-            if output.metadata()?.len() > OUTPUT_LIMIT
-                || errors.metadata()?.len() > OUTPUT_LIMIT
-                || Instant::now() >= deadline
-            {
-                return Err(unavailable());
-            }
-            if let Some(status) = child.try_wait()? {
-                reaped = true;
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(unavailable())
-                };
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    })();
-    if !reaped {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result?;
-    output.rewind()?;
-    let mut bytes = Vec::new();
-    output.take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > OUTPUT_LIMIT {
-        return Err(unavailable());
-    }
-    Ok(bytes)
+    probe::capture(command, deadline, false)
+}
+
+/// Run the shared executable's private probe guardian.
+pub(crate) fn run_probe(path: &Path) -> Result<i32> {
+    probe::run(path)
 }
 
 /// Prepare a supervised helper only for explicit auto-main policy.
@@ -425,10 +394,24 @@ pub(crate) fn launch(
             .saturating_add(config.hold_ms),
         socket: endpoint(&directory.join("cache-publish").join(id))?,
     };
-    if let Err(error) = (|| {
-        crate::writable::publish_file(&plan_path, &serde_json::to_vec(&plan)?, true)?;
-        Ok::<_, Error>(())
-    })() {
+    let encoded = match serde_json::to_vec(&plan) {
+        Ok(encoded) => encoded,
+        Err(error) => {
+            remove_empty_endpoint(&plan.work);
+            return Err(error.into());
+        }
+    };
+    if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > PLAN_LIMIT {
+        remove_empty_endpoint(&plan.work);
+        record_unavailable(
+            directory,
+            id,
+            &request.cache_intent,
+            PublicationReason::PlanTooLarge,
+        );
+        return Ok(None);
+    }
+    if let Err(error) = crate::writable::publish_file(&plan_path, &encoded, true) {
         remove_empty_endpoint(&plan.work);
         return Err(error);
     }
@@ -449,7 +432,7 @@ pub(crate) fn cleanup_request(directory: &Path, id: &str) {
     let path = directory.join(format!("{id}.cache-plan.json"));
     let plan = std::fs::File::open(path)
         .ok()
-        .and_then(|f| serde_json::from_reader::<_, Plan>(f.take(OUTPUT_LIMIT)).ok());
+        .and_then(|f| serde_json::from_reader::<_, Plan>(f.take(PLAN_LIMIT)).ok());
     if let Some(plan) = plan.filter(|p| {
         endpoint_directory(&p.work).is_ok_and(|directory| p.socket == directory.join("d.sock"))
             && p.work == directory.join("cache-publish").join(id)
@@ -682,7 +665,7 @@ pub(crate) fn record_unavailable(
 /// Execute and publish inside the original command's memory/time/cancellation lease.
 pub(crate) fn run(path: &Path) -> Result<i32> {
     let file = std::fs::File::open(path)?;
-    let plan: Plan = serde_json::from_reader(file.take(OUTPUT_LIMIT))?;
+    let plan: Plan = serde_json::from_reader(file.take(PLAN_LIMIT))?;
     let Some(program) = plan.command.first() else {
         return Err(unavailable());
     };

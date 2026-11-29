@@ -875,3 +875,143 @@ fn real_recovered_queued_request_preserves_caller_restrictions() -> TestResult {
     }
     Ok(())
 }
+
+fn boundary_fixture(directory: &Path, name: &str) -> TestResult<PathBuf> {
+    let source = std::env::var_os("IX_BUILD_KACHE_WRAPPER_FIXTURE")
+        .ok_or("IX_BUILD_KACHE_WRAPPER_FIXTURE required")?;
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join(name);
+    std::fs::copy(source, &path)?;
+    Ok(path)
+}
+
+fn assert_fixture_process_absent(directory: &Path, name: &str) -> TestResult {
+    let pid: i32 = std::fs::read_to_string(directory.join(name))?.parse()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+            == Err(nix::errno::Errno::ESRCH)
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("fixture process {name} pid={pid} survived").into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Provenance: SWM-473 AC6/7; accepted large argv bypasses the bounded optional helper and executes exactly once.
+#[test]
+#[ignore = "filesystem acceptance; requires real kache/cargo and IX_BUILD_KACHE_WRAPPER_FIXTURE"]
+fn real_oversized_publication_plan_preserves_original_command_and_exit() -> TestResult {
+    let case = Case::new()?;
+    let program = boundary_fixture(case.root.path(), "probe-command")?;
+    for code in [0, 23] {
+        let marker = case.root.path().join(format!("large-command-{code}"));
+        let mut command = case.command();
+        command
+            .args(["run", "--class", "block", "--ticket", "SWM-473", "--"])
+            .arg(&program)
+            .arg(&marker)
+            .arg(code.to_string())
+            .args(vec!["x".repeat(20_000); 64]);
+        let output = command.output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            case.diagnostics()
+        );
+        assert_eq!(std::fs::read_to_string(marker)?, "66");
+        let request = case.request()?;
+        assert_eq!(request["cache_publication"]["status"], "skipped");
+        assert_eq!(request["cache_publication"]["reason"], "plan_too_large");
+        let id = request["request_id"].as_str().ok_or("request id")?;
+        assert!(!case.state.join(format!("{id}.cache-plan.json")).exists());
+    }
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC7; actual pre-enqueue source probes reap descendants on deadline, error and output overflow.
+#[test]
+#[ignore = "filesystem acceptance; requires real kache/cargo and IX_BUILD_KACHE_WRAPPER_FIXTURE"]
+fn real_source_probe_timeout_error_and_overflow_reap_descendants() -> TestResult {
+    for scenario in ["probe-timeout", "probe-error", "probe-overflow"] {
+        let case = Case::new()?;
+        let directory = case.root.path().join(scenario);
+        boundary_fixture(&directory, "git")?;
+        let mut paths = vec![directory.clone()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").ok_or("PATH")?,
+        ));
+        let output = case
+            .build_command(scenario)
+            .env("PATH", std::env::join_paths(paths)?)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{scenario}: {}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+            case.diagnostics()
+        );
+        assert_fixture_process_absent(&directory, "descendant.pid")?;
+        assert_fixture_process_absent(&directory, "guardian.pid")?;
+        assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+        assert_eq!(packs(&case.remote)?, 0);
+    }
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC7; forced original-lease cancellation also stops/reaps a separated probe and guardian.
+#[test]
+#[ignore = "filesystem acceptance; requires real kache/cargo and IX_BUILD_KACHE_WRAPPER_FIXTURE"]
+fn real_forced_lease_cancellation_cleans_probe_descendants_and_guardian() -> TestResult {
+    let case = Case::new()?;
+    let directory = case.root.path().join("probe-sync");
+    let cargo = boundary_fixture(&directory, "cargo")?;
+    let kache = boundary_fixture(&directory, "kache")?;
+    case.update_policy(|policy| {
+        policy["real_cargo"] = json!(cargo);
+        policy["cache"]["executable"] = json!(kache);
+        policy["termination_grace_ms"] = json!(100);
+    })?;
+    let mut command = case.command();
+    let mut caller = command
+        .args(["run", "--class", "block", "--ticket", "SWM-473", "--"])
+        .arg(&cargo)
+        .arg("build")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !directory.join("guardian.pid").is_file() {
+        if caller.try_wait()?.is_some() {
+            return Err(format!("caller exited before push: {}", case.diagnostics()).into());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = caller.kill();
+            let _ = caller.wait();
+            return Err("push probe did not start".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let request = case.request()?;
+    assert_eq!(request["cache_publication"]["status"], "pending");
+    let id = request["request_id"].as_str().ok_or("request id")?;
+    assert!(
+        case.command()
+            .args(["cancel", id])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(!caller.wait()?.success());
+    assert_fixture_process_absent(&directory, "resistant.pid")?;
+    assert_fixture_process_absent(&directory, "descendant.pid")?;
+    assert_fixture_process_absent(&directory, "guardian.pid")?;
+    assert_eq!(case.request()?["state"], "cancelled");
+    assert_eq!(packs(&case.remote)?, 0);
+    Ok(())
+}

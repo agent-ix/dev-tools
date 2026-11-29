@@ -2801,7 +2801,10 @@ fn start_command(
         } else {
             None
         };
-        if config.cache.publish == crate::config::CachePublish::AutoMain && cache_launch.is_none() {
+        if config.cache.publish == crate::config::CachePublish::AutoMain
+            && cache_launch.is_none()
+            && crate::cache_publish::observation(&store.path, &request.id.0).is_none()
+        {
             crate::cache_publish::record_unavailable(
                 &store.path,
                 &request.id.0,

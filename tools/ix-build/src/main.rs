@@ -89,6 +89,8 @@ enum Action {
     #[command(hide = true)]
     CacheRun { plan: PathBuf },
     #[command(hide = true)]
+    CacheProbe { plan: PathBuf },
+    #[command(hide = true)]
     ScopeCommand {
         #[arg(long)]
         evidence: PathBuf,
@@ -238,6 +240,9 @@ enum PolicyAction {
 }
 
 fn execute(cli: Cli) -> Result<i32> {
+    if let Action::CacheProbe { plan } = &cli.command {
+        return cache_publish::run_probe(plan);
+    }
     if let Action::CacheRun { plan } = &cli.command {
         return cache_publish::run(plan);
     }
@@ -416,7 +421,7 @@ fn execute(cli: Cli) -> Result<i32> {
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
         Action::Parking => Ok(0),
-        Action::ScopeCommand { .. } | Action::CacheRun { .. } => Ok(0),
+        Action::ScopeCommand { .. } | Action::CacheRun { .. } | Action::CacheProbe { .. } => Ok(0),
         Action::Run {
             owner,
             ticket,
