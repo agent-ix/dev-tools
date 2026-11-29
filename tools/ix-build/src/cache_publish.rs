@@ -490,9 +490,7 @@ impl Plan {
             .get("remote")
             .and_then(toml_edit::Item::as_table)
             .ok_or_else(unavailable)?;
-        if remote
-            .get("type")
-            .is_some_and(|v| v.as_str() != Some("filesystem"))
+        if remote.get("type").and_then(toml_edit::Item::as_str) != Some("filesystem")
             || !remote
                 .get("path")
                 .and_then(toml_edit::Item::as_str)

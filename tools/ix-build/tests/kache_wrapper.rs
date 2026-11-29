@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Provenance: SWM-409; no host configuration or real compiler/cache is modified.
+/// Provenance: SWM-409, SWM-473 AC6; persisted local-only intent uses canonical true.
 #[test]
 #[ignore = "wrapper acceptance requires IX_BUILD_KACHE_WRAPPER_FIXTURE example binary"]
 fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback()
@@ -83,7 +83,7 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
         let compiled: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join(format!("{id}.stdout")))?)?;
         assert_eq!(compiled["compiled"], true);
-        assert_eq!(compiled["local_only"], "1");
+        assert_eq!(compiled["local_only"], "true");
         assert_eq!(
             compiled["wrapper"].as_str().is_some_and(|p| !p.is_empty()),
             active

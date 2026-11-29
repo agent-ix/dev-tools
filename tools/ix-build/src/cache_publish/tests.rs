@@ -200,6 +200,17 @@ fn isolated_profile_preserves_filesystem_remote_and_removes_other_store_routes()
     }));
     assert_eq!(doc["cache"]["remote_readonly"].as_bool(), Some(true));
     assert_eq!(doc["cache"]["adaptive_incremental"].as_bool(), Some(false));
+    for profile in [
+        "[cache.remote]\npath='/shared/cache'\n",
+        "[cache.remote]\ntype='s3'\npath='/shared/cache'\n",
+        "[cache.remote]\ntype='filesystem'\npath='relative'\n",
+    ] {
+        std::fs::write(&plan.config, profile)?;
+        assert!(
+            plan.profile().is_err(),
+            "accepted non-filesystem/ambiguous profile: {profile}"
+        );
+    }
     Ok(())
 }
 
