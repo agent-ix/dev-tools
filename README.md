@@ -53,9 +53,8 @@ Claude uses `.claude-plugin/plugin.json`, Codex and Copilot use the root portabl
 [ix-build](tools/ix-build/README.md) provides a persistent FIFO and priority
 queue, host resource admission, process supervision, and JSON lease telemetry.
 Install its executable separately from the plugin skills. Rust commands in this
-repository use the exact toolchain pin in the root `rust-toolchain.toml`:
-Rust 1.100.0. Individual packages may declare a lower minimum supported Rust
-version.
+repository use the exact toolchain pin in the root `rust-toolchain.toml`.
+Individual packages may declare a lower minimum supported Rust version.
 
 ## License
 
