@@ -109,8 +109,8 @@ The released busy-host rename uses the existing shared store and lock inodes.
 Run the normal installer while queued and running callers stay alive; it does
 not cancel work or require an idle queue. In compatibility mode, even
 `--drain` waits only for short publication locks and leaves the scheduler
-in charge. On lock contention, let the installer return and retry in a quiet
-window; never remove lock files or cancel callers to force installation.
+in charge. Publication locks join the kernel wait queue with one bounded
+blocking budget. Never remove lock files or cancel callers to force installation.
 Outside compatibility mode, use the bounded `--drain` procedure below.
 See the [queue reference](../../tools/ix-build/reference.md#queue-coordination).
 
@@ -359,9 +359,9 @@ admission. An expired pre-swap drain cannot freeze the queue after its installer
 has exited. `status.runtime_policy_file` retains the runtime symlink target
 alongside the canonical `policy_file` report.
 
-Policy `set`, `init` and `adopt-runtime --apply` retry contended writer locks
-for `policy_writer_wait_ms` (default 10,000 ms; range 1..=86,400,000), polling
-at most every 10 ms. Adoption shares one wait budget across admission and
+Policy `set`, `init` and `adopt-runtime --apply` join the kernel lock queue
+for `policy_writer_wait_ms` (default 10,000 ms; range 1..=86,400,000), using
+a bounded blocking wait. Adoption shares one wait budget across admission and
 state locks. A timeout says `policy writer is busy`, names the lock path and
 elapsed wait, and reports the holder PID/command when Linux exposes it.
 Plain policy file edits with a backup remain supported and are recorded in

@@ -9,8 +9,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
-const DEADLINE: Duration = Duration::from_secs(8);
-const COLLECT_DEADLINE: Duration = Duration::from_secs(6);
+// Covers the maximum configurable observation budget plus publication overhead.
+const DEADLINE: Duration = Duration::from_secs(64);
 
 enum KillScope {
     Child,
@@ -47,7 +47,11 @@ pub(crate) fn publish(state: &Path, config: &Path, output: Option<&Path>) -> Res
         .arg("--config")
         .arg(config)
         .arg("metrics-collect");
-    let observed = bounded_output(&mut command, COLLECT_DEADLINE, KillScope::Child);
+    let timeout = crate::config::Config::read(config)
+        .map(|config| Duration::from_millis(config.cache.observation_timeout_ms))
+        .unwrap_or(Duration::from_secs(5))
+        + Duration::from_secs(1);
+    let observed = bounded_output(&mut command, timeout, KillScope::Child);
     let failed = observed.is_err();
     let mut text = match observed {
         Ok(text) => text,

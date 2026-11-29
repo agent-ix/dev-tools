@@ -18,7 +18,9 @@
           "alert": "IxBuildQueueHoldOverdue",
           "expr": "(ix_build_queue_paused == 1) and on(host) (ix_build_queue_hold_age_seconds > on(host) ix_build_queue_hold_alert_after_seconds)",
           "for": "1m",
-          "labels": {"severity": "warning"},
+          "labels": {
+            "severity": "warning"
+          },
           "annotations": {
             "summary": "Build admission hold overdue on {{ $labels.host }}",
             "description": "Admission is held past its configured deadline. Inspect status and use queue resume after resolving the cause."
@@ -391,13 +393,13 @@
         },
         {
           "alert": "KacheScrapeFailing",
-          "expr": "(min by (host) (ix_kache_up) == 0) and on (host) (ix_kache_daemon_expected == 1)",
+          "expr": "(min by (host) (ix_kache_observation_ok) == 0) and on (host) (ix_kache_daemon_expected == 1)",
           "for": "15m",
           "labels": {
             "severity": "warning"
           },
           "annotations": {
-            "summary": "Kache unavailable while this host expects its daemon"
+            "summary": "Kache observation failing while this host expects its daemon"
           }
         },
         {
@@ -458,6 +460,17 @@
         {
           "record": "ix_build:storage_io_utilisation_pct",
           "expr": "100 * rate(node_disk_io_time_seconds_total[5m])"
+        },
+        {
+          "alert": "KacheDaemonDown",
+          "expr": "(min by (host) (ix_kache_up) == 0) and on (host) (min by (host) (ix_kache_observation_ok) == 1) and on (host) (ix_kache_daemon_expected == 1)",
+          "for": "15m",
+          "labels": {
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Kache daemon confirmed down by a successful observation"
+          }
         }
       ]
     }

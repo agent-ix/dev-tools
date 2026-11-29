@@ -106,7 +106,7 @@ Different hardware policies can produce intentional cross-host skew.
 Collection reads atomic snapshots without taking the scheduler write lock. Separate collector and publisher processes bound probes and all fallback/publication I/O.
 On failure, publication retains previous samples and their original refresh timestamp, then sets `ix_build_export_error` to one.
 Atomic publication skips unchanged contents. Successful textfile publication records the exported store identity and ledger sequence.
-The publisher has an eight-second hard deadline; a blocked output leaves the previous atomic file intact.
+The publisher has a 64-second hard deadline; a blocked output leaves the previous atomic file intact.
 Daily pruning removes terminal requests covered by that checkpoint and retains cumulative counters.
 
 The exporter and its node scrape use the `node` job's static `host` label.
@@ -133,11 +133,13 @@ The scheduled service needs the same `HOME` and configuration location as its ka
 The probe preserves only home, XDG location variables, `KACHE_CONFIG`, and `KACHE_DIR` in its child environment.
 
 Collection runs `config list --json`, `stats --json --since 1000000h`, and `explain --all --json` directly.
-The three subprocesses run sequentially and each output is limited to one MiB.
-In scheduled metrics, their shared deadline is five seconds after metrics collection begins; earlier scheduler observations consume that budget.
-The collector has a six-second bound, and the publisher group has an eight-second bound covering publication and fallback I/O.
-Probe children inherit the publisher group. Standalone `sample` gives the probe five seconds after its other host observations.
-An absent executable emits no kache series. A failed probe emits `ix_kache_up=0` and `ix_kache_scrape_error=1` while other telemetry continues.
+The subprocesses run sequentially. Output is limited to one MiB, or eight MiB for full stats and explain output.
+In scheduled metrics, their shared deadline starts when metrics collection begins; earlier scheduler observations consume that budget.
+The collector allows the observation budget plus one second. The publisher group has a 64-second bound covering publication and fallback I/O.
+Probe children inherit the publisher group. Standalone `sample` starts its cache observation budget after its other host observations.
+An absent executable emits no kache series. A missed observation retains the last good cache series and emits `ix_kache_observation_ok=0` with `reason` set to `deadline`, `lock_busy`, or `kache_error`. `ix_kache_up=0` requires a successful observation confirming the daemon is down. Before the first successful observation, failures emit no `up` or store series.
+
+`ix_kache_observation_age_seconds` measures time since the last successful observation; `-1` means none is available. `ix_kache_scrape_error` reports the current probe outcome. `cache.observation_timeout_ms` sets the total observation budget (1–60,000 ms), defaulting to 5,000 on Linux and 15,000 elsewhere. The publisher allows that budget plus overhead. Last-good samples persist across collector restarts in a separate atomic record, without changing the counter ledger format.
 When configuration is unreadable, those failure series omit `store` until its classification is known.
 
 Successful observations use `host` and `store` labels. Physical inventory stays labelled `store=local`; remote observations use `store=shared`.
@@ -157,6 +159,8 @@ These metric families describe the observed data:
 | Family prefix `ix_kache_` | Type | Source |
 | --- | --- | --- |
 | `up`, `scrape_error` | Gauge | Daemon connection and probe outcome |
+| `observation_ok` | Gauge | Current observation success with bounded reason label |
+| `observation_age_seconds` | Gauge | Last-good sample age; -1 before the first sample |
 | `store_bytes`, `store_limit_bytes` | Gauge | Physical disk usage and configured cap |
 | `entries` | Gauge | Sum of readable local store entries |
 | `hits_total`, `misses_total`, `remote_hits_total` | Counter | Retained-history compile results |

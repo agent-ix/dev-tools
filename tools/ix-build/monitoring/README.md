@@ -34,7 +34,7 @@ Select the build filesystem mountpoint and device before interpreting the storag
 Use cache_role to inspect cache servers or build clients.
 Build-time trends describe daily performance; one-off marketing comparisons are separate data mining.
 
-Collection runs with low CPU and I/O priority. Collection has a six-second deadline and publication has an eight-second deadline. Linux also limits the service to ten seconds.
+Collection runs with low CPU and I/O priority. The collector allows the configured cache observation budget plus one second. Publication has a 64-second deadline, and Linux limits the service to 70 seconds.
 Set `IX_BUILD_KACHE` to the absolute kache executable path in the service environment if its `PATH` omits kache.
 A failed refresh preserves previous measurements and marks the export error.
 Back up state, policy, and the cumulative metrics ledger together. Restore their matching backup if the ledger is damaged.

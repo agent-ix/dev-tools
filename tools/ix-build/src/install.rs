@@ -1097,6 +1097,14 @@ mod drain_tests;
 mod tests {
     use super::*;
 
+    // Policy/migration tests compare artifact bytes and never execute them.
+    // Keep hashing/copying independent of the debug test executable's size.
+    fn fixture_artifact(root: &Path) -> Result<PathBuf> {
+        let artifact = root.join("candidate");
+        std::fs::write(&artifact, b"candidate artifact\n")?;
+        Ok(artifact)
+    }
+
     /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-431.
     #[test]
     fn host_install_migrates_legacy_policy_profile_and_compatibility_command() -> Result<()> {
@@ -1116,7 +1124,7 @@ mod tests {
             ),
         )?;
         let shared = root.path().join("shared");
-        let source = std::env::current_exe()?;
+        let source = fixture_artifact(root.path())?;
         install_tools_with_measurement(&home, &source, None, &shared, || {
             Err(Error::new(
                 ErrorCode::State,
@@ -1149,13 +1157,19 @@ mod tests {
         let home = root.path().join("home");
         let shared = root.path().join("shared");
         let target = root.path().join("nvme/targets");
-        install_tools_with_measurement(&home, &std::env::current_exe()?, None, &shared, || {
-            Ok(Config {
-                target_root: Some(target.clone()),
-                disk_path: root.path().join("nvme"),
-                ..Config::default()
-            })
-        })?;
+        install_tools_with_measurement(
+            &home,
+            &fixture_artifact(root.path())?,
+            None,
+            &shared,
+            || {
+                Ok(Config {
+                    target_root: Some(target.clone()),
+                    disk_path: root.path().join("nvme"),
+                    ..Config::default()
+                })
+            },
+        )?;
         assert_eq!(
             Config::read(&shared.join("policy.json"))?.target_root,
             Some(target)
@@ -1169,9 +1183,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         let home = root.path().join("home");
         let shared = root.path().join("shared");
-        install_tools_with_measurement(&home, &std::env::current_exe()?, None, &shared, || {
-            Ok(Config::default())
-        })?;
+        install_tools_with_measurement(
+            &home,
+            &fixture_artifact(root.path())?,
+            None,
+            &shared,
+            || Ok(Config::default()),
+        )?;
         let path = home.join(".ix/ix-build/policy.json");
         assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
         assert_eq!(
@@ -1198,12 +1216,18 @@ mod tests {
         // Preserve the exact bytes of an operator edit, even with an old ledger.
         let edited = br#"{ "host": "edited", "memory_budget_bytes": 52000000000, "memory_reserve_per_job_by_class": {"point": 600000000} }"#;
         std::fs::write(&path, edited)?;
-        install_tools_with_measurement(&home, &std::env::current_exe()?, None, &shared, || {
-            Err(Error::new(
-                ErrorCode::State,
-                "must not regenerate edited policy",
-            ))
-        })?;
+        install_tools_with_measurement(
+            &home,
+            &fixture_artifact(root.path())?,
+            None,
+            &shared,
+            || {
+                Err(Error::new(
+                    ErrorCode::State,
+                    "must not regenerate edited policy",
+                ))
+            },
+        )?;
         assert_eq!(std::fs::read(&path)?, edited);
         assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
         // Simulate the temporary state disappearing at reboot.
@@ -1226,12 +1250,18 @@ mod tests {
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700))?;
         std::fs::write(shared.join("policy.json"), br#"{"host":"edited","memory_budget_bytes":52000000000,"target_root":"targets","memory_reserve_per_job_by_class":{"point":600000000}}"#)?;
         symlink(shared.join("policy.json"), host.join("policy.json"))?;
-        install_tools_with_measurement(&home, &std::env::current_exe()?, None, &shared, || {
-            Err(Error::new(
-                ErrorCode::State,
-                "must preserve temporary policy",
-            ))
-        })?;
+        install_tools_with_measurement(
+            &home,
+            &fixture_artifact(root.path())?,
+            None,
+            &shared,
+            || {
+                Err(Error::new(
+                    ErrorCode::State,
+                    "must preserve temporary policy",
+                ))
+            },
+        )?;
         let path = home.join(".ix/ix-build/policy.json");
         assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
         let config = Config::read(&path)?;
@@ -1665,7 +1695,7 @@ mod tests {
                 .ok_or_else(|| Error::new(ErrorCode::State, "fixture parent"))?,
         )?;
         std::fs::write(&legacy, br#"{"host":"test-host","capacity_units":4,"maximum_units":4,"cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000}"#)?;
-        let current_exe = std::env::current_exe()?;
+        let current_exe = fixture_artifact(root.path())?;
 
         let shared = root.path().join("shared");
         let prior = crate::store::Store::open(&shared, &legacy)?;
@@ -2096,7 +2126,7 @@ mod monitoring_tests {
             assert!(metric.contains("Nice=19"));
             assert!(metric.contains("IOSchedulingClass=idle"));
             assert!(metric.contains("CPUWeight=10"));
-            assert!(metric.contains("TimeoutStartSec=10"));
+            assert!(metric.contains("TimeoutStartSec=70"));
             assert!(metric.contains(&format!("\"{}/ix-build.prom\"", textfile.display())));
         }
         Ok(())

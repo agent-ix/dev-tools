@@ -255,20 +255,20 @@ impl Checked {
             config_path: self.shared.join("policy.json"),
         };
         let limit = timeout.unwrap_or(Duration::from_secs(30));
-        let (admission, state) = loop {
-            if let Some(admission) = store.try_lock_member("admission.lock")?
-                && let Some(state) = store.try_lock_member("lock")?
-            {
-                break (admission, state);
-            }
-            if started.elapsed() >= limit {
+        let acquire = |name| -> Result<std::fs::File> {
+            let file = store.open_lock_member(name)?;
+            if !crate::blocking_lock::acquire(&file, started + limit)? {
                 return Err(Error::new(
                     ErrorCode::State,
                     "drain aborted, retry in a quiet window (rename timed out acquiring state publication locks)",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            Ok(file)
         };
+        // Keep the admission grant while waiting for state publication. Both
+        // acquisitions join the kernel wait queue and share one deadline.
+        let admission = acquire("admission.lock")?;
+        let state = acquire("lock")?;
         Ok(Transaction {
             inner: Some(Inner {
                 home: self.home,

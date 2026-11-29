@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! One bounded retry budget for policy writers and their publication locks.
+//! One bounded blocking budget for policy writers and their publication locks.
 use super::*;
 use std::fs::File;
 use std::time::{Duration, Instant};
@@ -24,26 +24,22 @@ impl WriterWait {
 
     /// Trace: FR-011-AC-7. Provenance: SWM-507.
     pub(super) fn lock(&self, store: &Store, name: &str) -> Result<File> {
-        loop {
-            let waited = self.started.elapsed();
-            if waited >= self.timeout {
-                let path = store.path.join(name);
-                return Err(Error::new(
-                    ErrorCode::Transition,
-                    format!(
-                        "policy writer is busy: lock={} waited_ms={} limit=policy.policy_writer_wait_ms={} holder={}",
-                        path.display(),
-                        waited.as_millis(),
-                        self.timeout.as_millis(),
-                        holder(&path)
-                    ),
-                ));
-            }
-            if let Some(lock) = store.try_lock_member(name)? {
-                return Ok(lock);
-            }
-            std::thread::sleep(Duration::from_millis(10).min(self.timeout.saturating_sub(waited)));
+        let lock = store.open_lock_member(name)?;
+        if crate::blocking_lock::acquire(&lock, self.started + self.timeout)? {
+            return Ok(lock);
         }
+        let waited = self.started.elapsed();
+        let path = store.path.join(name);
+        Err(Error::new(
+            ErrorCode::Transition,
+            format!(
+                "policy writer is busy: lock={} waited_ms={} limit=policy.policy_writer_wait_ms={} holder={}",
+                path.display(),
+                waited.as_millis(),
+                self.timeout.as_millis(),
+                holder(&path)
+            ),
+        ))
     }
 }
 
@@ -101,6 +97,45 @@ fn holder_pid(locks: &str, dev_major: u64, dev_minor: u64, inode_number: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Trace: FR-011-AC-7. Provenance: SWM-507.
+    #[test]
+    fn policy_set_acquires_while_short_holders_continuously_retake_lock() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let policy = root.path().join("policy.json");
+        std::fs::write(&policy, b"{\"hold_ms\":900,\"policy_writer_wait_ms\":2000}")?;
+        let store = Store::open(&root.path().join("state"), &policy)?;
+        let (ready, started) = std::sync::mpsc::channel();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let churn = scope.spawn(|| -> Result<()> {
+                let holder = store.open_lock_member("lock")?;
+                holder.lock()?;
+                ready
+                    .send(())
+                    .map_err(|_| Error::new(ErrorCode::State, "fixture disconnected"))?;
+                let mut count = 0;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    holder.unlock()?;
+                    holder.lock()?;
+                    count += 1;
+                }
+                assert!(count > 0);
+                Ok(())
+            });
+            started
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| Error::new(ErrorCode::State, "fixture not ready"))?;
+            let result = set(&store, "hold_ms", "700");
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            churn
+                .join()
+                .map_err(|_| Error::new(ErrorCode::State, "fixture panicked"))??;
+            result
+        })?;
+        assert_eq!(Config::read(&policy)?.hold_ms, 700);
+        Ok(())
+    }
     /// Trace: FR-011-AC-7. Provenance: SWM-507.
     #[test]
     fn holder_diagnostics_skip_kernel_blocked_waiters_and_other_files() {

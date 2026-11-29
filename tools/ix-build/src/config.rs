@@ -84,6 +84,8 @@ fn push_timeout_default(value: &u64) -> bool {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CachePolicy {
+    /// Total cache observation budget; 5 seconds on Linux, 15 elsewhere.
+    pub observation_timeout_ms: u64,
     /// Enable the per-request kache wrapper when its binary passes a bounded health check.
     pub enabled: bool,
     /// Optional executable path, resolved relative to the host policy file.
@@ -118,6 +120,11 @@ pub struct CachePolicy {
 impl Default for CachePolicy {
     fn default() -> Self {
         Self {
+            observation_timeout_ms: if cfg!(target_os = "linux") {
+                5_000
+            } else {
+                15_000
+            },
             enabled: true,
             executable: None,
             mode: CacheMode::Local,
@@ -135,6 +142,12 @@ impl Default for CachePolicy {
 
 impl CachePolicy {
     pub(crate) fn resolve_paths(&mut self, directory: &Path) -> Result<()> {
+        if !(1..=60_000).contains(&self.observation_timeout_ms) {
+            return Err(Error::new(
+                ErrorCode::Configuration,
+                "cache.observation_timeout_ms must be in 1..=60000",
+            ));
+        }
         let directory = if directory.is_absolute() {
             directory.to_owned()
         } else {

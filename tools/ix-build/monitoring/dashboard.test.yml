@@ -116,6 +116,14 @@
         {
           "series": "node_disk_io_time_seconds_total{host=\"host_b\",device=\"nvme0n1\"}",
           "values": "0+30x120"
+        },
+        {
+          "series": "ix_kache_observation_ok{host=\"host_b\",cache_role=\"client\",reason=\"none\"}",
+          "values": "1+0x120"
+        },
+        {
+          "series": "ix_kache_observation_age_seconds{host=\"host_b\",cache_role=\"client\"}",
+          "values": "0+0x120"
         }
       ],
       "promql_expr_test": [
@@ -330,6 +338,26 @@
             {
               "labels": "{__name__=\"ix_build:storage_io_utilisation_pct\",host=\"host_b\",device=\"nvme0n1\"}",
               "value": 50
+            }
+          ]
+        },
+        {
+          "expr": "ix_kache_observation_ok{host=\"host_b\"} and on(host) ix_build_cache_policy_info{cache_role=\"client\"}",
+          "eval_time": "90m",
+          "exp_samples": [
+            {
+              "labels": "{__name__=\"ix_kache_observation_ok\",host=\"host_b\",cache_role=\"client\",reason=\"none\"}",
+              "value": 1
+            }
+          ]
+        },
+        {
+          "expr": "ix_kache_observation_age_seconds{host=\"host_b\"} and on(host) ix_build_cache_policy_info{cache_role=\"client\"}",
+          "eval_time": "90m",
+          "exp_samples": [
+            {
+              "labels": "{__name__=\"ix_kache_observation_age_seconds\",host=\"host_b\",cache_role=\"client\"}",
+              "value": 0
             }
           ]
         }

@@ -81,7 +81,7 @@ fn kache_explain_above_eight_mib_fails_closed_with_size_diagnostic() -> Result<(
     );
     let mut text = "partial telemetry\n".to_owned();
     settle_observation(&mut text, Err(error), "host_d", "local");
-    assert_eq!(value(&text, "up")?, 0.);
+    assert!(!text.contains("ix_kache_up{"));
     assert_eq!(value(&text, "scrape_error")?, 1.);
     assert!(!text.contains("partial telemetry"));
     assert!(!text.contains("store_bytes"));
@@ -296,7 +296,7 @@ fn kache_optional_source_is_absent_or_fails_open_without_partial_metrics() -> Re
         Instant::now() + TIMEOUT,
     );
     assert!(text.starts_with("existing telemetry\n"));
-    assert_eq!(value(&text, "up")?, 0.);
+    assert!(!text.contains("ix_kache_up{"));
     assert_eq!(value(&text, "scrape_error")?, 1.);
     assert_eq!(value(&text, "daemon_expected")?, 1.);
     assert!(!text.contains("hits_total"));
@@ -477,7 +477,9 @@ fn kache_daemon_expectation_requires_history_or_explicit_override() -> Result<()
             policy,
             Instant::now() + TIMEOUT,
         );
-        assert_eq!(value(&text, "up")?, 0.);
+        assert!(!text.contains("ix_kache_up{"));
+        assert!(text.contains("reason=\"kache_error\""));
+        assert_eq!(value(&text, "observation_age_seconds")?, -1.);
         assert_eq!(value(&text, "daemon_expected")?, expected);
     }
     let (stats, config, explain) = fixtures()?;
@@ -726,16 +728,140 @@ fn kache_late_source_failure_publishes_only_failure_metrics() -> Result<()> {
         999,
     );
     settle_observation(&mut partial, Err(unavailable()), "host_b", "local");
-    assert_eq!(value(&partial, "up")?, 0.);
+    assert!(!partial.contains("ix_kache_up{"));
     assert_eq!(
         partial
             .lines()
             .filter(|l| l.starts_with("ix_kache_up{"))
             .count(),
-        1
+        0
     );
     assert!(!partial.contains("hits_total"));
     assert_eq!(value(&partial, "scrape_error")?, 1.);
+    Ok(())
+}
+
+/// Trace: FR-015-AC-5. Provenance: SWM-535.
+#[test]
+fn kache_missed_lock_deadline_and_command_keep_last_good_until_verified_down() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let binary = root.path().join("kache-fixture");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/kache-observation.rs");
+    let compiled = Command::new("rustc")
+        .arg(source)
+        .arg("-o")
+        .arg(&binary)
+        .output()?;
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let path = root.path().join("ledger.json");
+    let mut initial = String::new();
+    append_for(
+        &mut initial,
+        "host_b",
+        &path,
+        Some(&binary),
+        Some(true),
+        Instant::now() + TIMEOUT,
+    );
+    assert_eq!(value(&initial, "up")?, 1.);
+    assert_eq!(value(&initial, "store_bytes")?, 76316814781.);
+    assert_eq!(value(&initial, "observation_ok")?, 1.);
+    let snapshot = path.with_extension("last-good.json");
+    let mut stale: LastGood = serde_json::from_slice(&std::fs::read(&snapshot)?)?;
+    stale.observed_at_ms = crate::runtime::now_ms()?.saturating_sub(12_000);
+    crate::metrics::write_atomic(&snapshot, &serde_json::to_string(&stale)?)?;
+    let good = std::fs::read(&snapshot)?;
+    let ledger = std::fs::read(&path)?;
+    let (lock, _) = read_ledger(&path)?;
+    let mut failed = String::new();
+    append_for(
+        &mut failed,
+        "host_b",
+        &path,
+        Some(&binary),
+        Some(true),
+        Instant::now() + Duration::from_millis(20),
+    );
+    assert_eq!(value(&failed, "up")?, 1.);
+    assert_eq!(value(&failed, "store_bytes")?, 76316814781.);
+    assert_eq!(value(&failed, "observation_ok")?, 0.);
+    assert!(failed.contains("reason=\"lock_busy\""));
+    assert!(value(&failed, "observation_age_seconds")? >= 12.);
+    assert_eq!(std::fs::read(&snapshot)?, good);
+    assert_eq!(std::fs::read(&path)?, ledger);
+    drop(lock);
+    failed.clear();
+    append_for(
+        &mut failed,
+        "host_b",
+        &path,
+        Some(&binary),
+        Some(true),
+        Instant::now(),
+    );
+    assert_eq!(value(&failed, "up")?, 1.);
+    assert_eq!(value(&failed, "store_bytes")?, 76316814781.);
+    assert!(failed.contains("reason=\"deadline\""));
+    std::fs::write(binary.with_extension("slow"), b"slow")?;
+    failed.clear();
+    append_for(
+        &mut failed,
+        "host_b",
+        &path,
+        Some(&binary),
+        Some(true),
+        Instant::now() + Duration::from_millis(100),
+    );
+    assert_eq!(value(&failed, "up")?, 1.);
+    assert_eq!(value(&failed, "observation_ok")?, 0.);
+    assert!(failed.contains("reason=\"deadline\""));
+    std::fs::remove_file(binary.with_extension("slow"))?;
+    std::fs::write(binary.with_extension("down"), b"down")?;
+    let mut down = String::new();
+    append_for(
+        &mut down,
+        "host_b",
+        &path,
+        Some(&binary),
+        Some(true),
+        Instant::now() + TIMEOUT,
+    );
+    assert_eq!(value(&down, "up")?, 0.);
+    assert_eq!(value(&down, "observation_ok")?, 1.);
+    assert_eq!(value(&down, "scrape_error")?, 0.);
+    assert!(value(&down, "observation_age_seconds")? < 12.);
+    assert!(down.contains("reason=\"none\""));
+    Ok(())
+}
+
+/// Trace: FR-015-AC-5. Provenance: SWM-535.
+#[test]
+fn kache_observation_budget_is_configurable_bounded_and_defaults_by_platform() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("policy.json");
+    assert_eq!(
+        crate::config::CachePolicy::default().observation_timeout_ms,
+        if cfg!(target_os = "linux") {
+            5_000
+        } else {
+            15_000
+        }
+    );
+    let config =
+        crate::config::Config::from_slice(&path, br#"{"cache":{"observation_timeout_ms":30000}}"#)?;
+    assert_eq!(config.cache.observation_timeout_ms, 30_000);
+    assert!(
+        crate::config::Config::from_slice(&path, br#"{"cache":{"observation_timeout_ms":0}}"#)
+            .is_err()
+    );
+    assert!(
+        crate::config::Config::from_slice(&path, br#"{"cache":{"observation_timeout_ms":60001}}"#)
+            .is_err()
+    );
     Ok(())
 }
 
