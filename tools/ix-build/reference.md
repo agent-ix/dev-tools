@@ -627,8 +627,12 @@ kache's compiler keys determine artifact reuse.
 
 Status reports `cache_publication` independently of the build exit code.
 Its `status` is `pending`, `skipped`, `published` or `failed`; `reason` identifies
-the decision. Source checks share a two-second deadline. Probe output and managed
-profiles have a one-MiB limit. Pushes use the smaller of the configured timeout
+the decision. Source checks share a two-second work deadline. After probe-group
+termination, descendant reaping has a one-second cleanup budget. Probe guardians
+also clean up when the supervising parent exits or the lease is cancelled.
+Probe output, managed profiles and optional helper plans have a one-MiB limit.
+Larger accepted commands run directly with a `plan_too_large` skipped outcome.
+Pushes use the smaller of the configured timeout
 and remaining lease budget, with time reserved for cleanup.
 
 Missing wrappers, invalid profiles and optional publication failures preserve the

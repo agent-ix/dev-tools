@@ -202,6 +202,9 @@ pub(super) fn run(path: &Path) -> Result<i32> {
 fn reap_group(group: Pid) -> Result<()> {
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
     loop {
+        if Instant::now() >= deadline {
+            return Err(unavailable());
+        }
         match waitpid(Pid::from_raw(-group.as_raw()), Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => {}
             Ok(_) => continue,
@@ -214,9 +217,6 @@ fn reap_group(group: Pid) -> Result<()> {
             }
             Err(nix::errno::Errno::ECHILD) | Err(nix::errno::Errno::EINTR) => {}
             Err(_) => return Err(unavailable()),
-        }
-        if Instant::now() >= deadline {
-            return Err(unavailable());
         }
         std::thread::sleep(Duration::from_millis(5));
     }
