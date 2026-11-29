@@ -147,6 +147,26 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
         } else {
             killed.clone()
         };
+        let advice = if matches!(code, Code::RssCap | Code::OomKilled) {
+            let advice = if key == "request.memory_bytes" {
+                "cap source=--memory; increase run --memory within policy.max_request_memory and the class cap"
+            } else {
+                "cap source=per-job policy; increase the named per-job limit or request run --memory within the request and class ceilings"
+            };
+            Some(format!(
+                "{advice}; class_cap=policy.memory_cap_by_class.{}={}; request_ceiling=policy.max_request_memory={}",
+                request.class,
+                config
+                    .memory_cap_by_class
+                    .get(&request.class)
+                    .map_or_else(|| "unlimited".into(), |cap| cap.to_string()),
+                config
+                    .request_memory_cap()
+                    .map_or_else(|| "unavailable".into(), |cap| cap.to_string())
+            ))
+        } else {
+            None
+        };
         let detail = if code == Code::SupervisionLost {
             request
                 .supervision_detail
@@ -155,7 +175,7 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
         } else {
             None
         };
-        Diagnostic::failure(
+        let mut diagnostic = Diagnostic::failure(
             code,
             id,
             key,
@@ -163,7 +183,14 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
             value,
             detail.as_deref().unwrap_or(what),
             &killed,
-        )
+        );
+        if let Some(advice) = advice
+            && let Some(message) = &mut diagnostic.message
+        {
+            message.push_str("; ");
+            message.push_str(&advice);
+        }
+        diagnostic
     };
     if let Some(record) = request
         .lease_record
@@ -400,6 +427,50 @@ pub(crate) fn unscoped(error: &Error, request: String) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    /// Trace: FR-005-AC-4. Provenance: SWM-472.
+    #[test]
+    fn rss_cap_names_explicit_and_per_job_sources_with_class_ceiling_and_remedy()
+    -> super::Result<()> {
+        let mut request =
+            crate::metrics::tests::request(1, "fixture".into(), crate::model::Phase::Failed);
+        request.class = "point".into();
+        request.stop = Some(crate::model::StopReason::MemoryCap);
+        request.memory_cap_bytes = Some(12_000_000_000);
+        request.measured_memory_bytes = Some(13_000_000_000);
+        let mut config = crate::config::Config::default();
+        config
+            .memory_cap_by_class
+            .insert("point".into(), 24_000_000_000);
+        for (key, source) in [
+            ("request.memory_bytes", "cap source=--memory"),
+            (
+                "policy.memory_limit_per_job_bytes*parallelism",
+                "cap source=per-job policy",
+            ),
+            (
+                "policy.memory_per_job_by_class.point*parallelism",
+                "cap source=per-job policy",
+            ),
+        ] {
+            request.memory_limit_key = Some(key.into());
+            let diagnostic = super::for_request(&request, &config, 10);
+            assert_eq!(diagnostic.code, Some(ix_build::wire::Code::RssCap));
+            let message = diagnostic
+                .message
+                .ok_or_else(|| super::Error::new(super::ErrorCode::State, "missing cap message"))?;
+            for text in [
+                key,
+                source,
+                "increase",
+                "policy.memory_cap_by_class.point=24000000000",
+                "policy.max_request_memory=",
+            ] {
+                assert!(message.contains(text), "{message} lacks {text}");
+            }
+        }
+        Ok(())
+    }
+
     use super::*;
 
     /// Provenance: SWM-421. Trace: FR-005-AC-4

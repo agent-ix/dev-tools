@@ -529,7 +529,19 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Cancel { request } => {
-            runtime::cancel(&store, &RequestId(request))?;
+            let id = RequestId(request);
+            runtime::cancel(&store, &id)?;
+            runtime::wait(&store, &id, Vec::new())?;
+            let (state, _) = store.snapshot()?;
+            if state.find(&id)?.phase == model::Phase::Cancelled {
+                write_stdout(format_args!("cancelled: group gone request={}\n", id.0))?;
+            } else {
+                write_stdout(format_args!(
+                    "request={} state={:?}\n",
+                    id.0,
+                    state.find(&id)?.phase
+                ))?;
+            }
             Ok(0)
         }
         Action::Recover { handoff_queued, .. } => {

@@ -1938,14 +1938,13 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
     let descendant_pid: i32 = fs::read_to_string(pid_file(&descendant))?.parse()?;
     let group = nix::unistd::getpgid(Some(Pid::from_raw(compiler_pid)))?;
     let cancelled_at = Instant::now();
-    assert!(
-        harness
-            .cli()
-            .args(["cancel", id])
-            .output()?
-            .status
-            .success()
-    );
+    // cancel now reports only after cleanup. Observe TERM grace while that
+    // caller is still waiting, then assert its final terminal confirmation.
+    let cancellation = harness
+        .cli()
+        .args(["cancel", id])
+        .stdout(Stdio::piped())
+        .spawn()?;
     observed(|| {
         pid_file(&marker).with_extension("term").exists()
             && pid_file(&descendant).with_extension("term").exists()
@@ -1957,6 +1956,9 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
         assert_eq!(kill(Pid::from_raw(descendant_pid), None), Ok(()));
         std::thread::sleep(Duration::from_millis(10));
     }
+    let cancelled = cancellation.wait_with_output()?;
+    assert!(cancelled.status.success());
+    assert!(String::from_utf8_lossy(&cancelled.stdout).contains("cancelled: group gone"));
     assert_eq!(complete(&mut child)?.code(), Some(130));
     assert!(
         cancelled_at.elapsed() >= Duration::from_millis(1500),
@@ -2419,9 +2421,19 @@ fn jobsfit_usual_lane_command_reaches_real_cargo_and_test_child() -> TestResult 
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(String::from_utf8_lossy(&output.stderr).contains(&format!(
-                "jobs requested=4 granted={granted} limit=policy.max_request_memory={ceiling}"
-            )));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("jobs requested=4 granted={granted}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("per_job_limit_bytes={per_job}")),
+                "{stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("request_memory_ceiling={ceiling}")),
+                "{stderr}"
+            );
             let status = harness.report()?;
             assert_eq!(status["requests"][0]["requested_jobs"], 4);
             assert_eq!(status["requests"][0]["granted_jobs"], granted);
@@ -2559,5 +2571,30 @@ fn status_exits_cleanly_when_downstream_stdout_is_closed() -> TestResult {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(!stderr.contains("IB_STATE_UNAVAILABLE"), "{stderr}");
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-472.
+#[test]
+fn cancel_prints_group_gone_only_after_terminal_cancelled_state() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let marker = harness.root.path().join("cancel-marker");
+    let mut child = harness.command("block", &marker, &harness.root.path().join("never"), 1)?;
+    observed(|| marker.exists());
+    let row = harness.request(0)?;
+    let id = row["request_id"].as_str().ok_or("id missing")?;
+    let output = harness.cli().args(["cancel", id]).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        format!("cancelled: group gone request={id}\n")
+    );
+    assert_eq!(harness.request(0)?["state"], "cancelled");
+    assert!(!fixture_alive(&marker)?);
+    assert_eq!(complete(&mut child)?.code(), Some(130));
     Ok(())
 }

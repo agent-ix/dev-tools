@@ -457,7 +457,15 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
                 ));
             }
         };
-        assert_eq!(message, expected_line);
+        if matches!(expected, Code::RssCap | Code::OomKilled) {
+            assert_eq!(
+                message.split_once("; cap source=").map(|parts| parts.0),
+                Some(expected_line)
+            );
+            assert!(message.contains("increase"));
+        } else {
+            assert_eq!(message, expected_line);
+        }
         assert!(
             message.starts_with("ix-build: IB_")
                 && message.contains(" limit=")

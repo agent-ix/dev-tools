@@ -1904,7 +1904,6 @@ fn cancel_with_clock(
     })
 }
 
-#[cfg(test)]
 pub(crate) fn wait(
     store: &Store,
     id: &RequestId,
@@ -2010,8 +2009,14 @@ fn wait_inner(
                     && requested > granted
                 {
                     eprintln!(
-                        "ix-build: request={} jobs requested={requested} granted={granted} limit=policy.max_request_memory={} class_cap={}",
+                        "ix-build: request={} jobs requested={requested} granted={granted} memory_cap_bytes={} per_job_limit_bytes={} request_memory_ceiling={} class_cap={}; inspect cargo_build_jobs and memory limits before increasing parallelism",
                         id.0,
+                        request.memory_cap_bytes.unwrap_or(0),
+                        config
+                            .memory_per_job_by_class
+                            .get(&request.class)
+                            .copied()
+                            .unwrap_or(config.memory_limit_per_job_bytes),
                         config.request_memory_cap().unwrap_or(0),
                         config
                             .memory_cap_by_class
@@ -2943,6 +2948,42 @@ fn supervise_started_command(
     Ok(())
 }
 
+#[derive(Default)]
+struct CleanupSignalDiagnostics {
+    reported: bool,
+    reported_after_grace: bool,
+}
+
+impl CleanupSignalDiagnostics {
+    /// Provenance: SWM-472. Implements: FR-005-AC-4.
+    fn observe(
+        &mut self,
+        error: nix::errno::Errno,
+        after_grace: bool,
+        absent: bool,
+    ) -> Option<String> {
+        if absent {
+            return None;
+        }
+        if after_grace {
+            if self.reported_after_grace {
+                return None;
+            }
+            self.reported_after_grace = true;
+            return Some(format!(
+                "cleanup: group remains after termination grace; signal failed: {error}; retaining lease until group gone"
+            ));
+        }
+        if self.reported {
+            return None;
+        }
+        self.reported = true;
+        Some(format!(
+            "cleanup: group still exiting; signal failed: {error}; verifying group disappearance"
+        ))
+    }
+}
+
 pub(crate) fn terminate_supervision_group(
     anchor: &mut Child,
     mut command: Option<&mut Child>,
@@ -2979,6 +3020,7 @@ pub(crate) fn terminate_supervision_group(
     };
     let started = std::time::Instant::now();
     let mut killed = false;
+    let mut signal_diagnostics = CleanupSignalDiagnostics::default();
     loop {
         let signal = if started.elapsed() >= Duration::from_millis(grace_ms) {
             Signal::SIGKILL
@@ -2992,7 +3034,13 @@ pub(crate) fn terminate_supervision_group(
                     Err(error) => {
                         // Keep ownership and occupancy rather than abandon
                         // live children if signaling is denied.
-                        eprintln!("supervision_lost: group cleanup signal failed: {error}");
+                        if let Some(message) = signal_diagnostics.observe(
+                            error,
+                            signal == Signal::SIGKILL,
+                            group_absent(u32::try_from(target.as_raw()).unwrap_or(0)),
+                        ) {
+                            eprintln!("{message}");
+                        }
                     }
                 }
             }

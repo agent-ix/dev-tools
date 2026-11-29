@@ -286,7 +286,7 @@ fn owned_oom_result_does_not_invent_a_memory_events_counter() -> Result<()> {
             request.lease_record = Some(LeaseRecord {memory_scope:scope.map(str::to_owned),memory_enforcement:MemoryEnforcement::SystemdScope,..Default::default()});
             record_scope_oom(request, Some(MemoryEnforcement::SystemdScope), count, result);
             state.finish(&id, Completion {signal:Some(9),..Completion::default()}, config, now_ms()?, clock_ms()?)?;
-            assert_eq!(state.find(&id)?.trace.diagnostic.message, Some(format!("ix-build: IB_OOM_KILLED request={} limit=policy.memory_limit_per_job_bytes*parallelism=67108864 measured=12345678 (rss_bytes; cgroup_oom_kill={counter}; cgroup_memory_peak_bytes=unavailable) killed={killed}", id.0)));
+            assert_eq!(state.find(&id)?.trace.diagnostic.message.as_deref().and_then(|message| message.split_once("; cap source=")).map(|parts| parts.0.to_owned()), Some(format!("ix-build: IB_OOM_KILLED request={} limit=policy.memory_limit_per_job_bytes*parallelism=67108864 measured=12345678 (rss_bytes; cgroup_oom_kill={counter}; cgroup_memory_peak_bytes=unavailable) killed={killed}", id.0)));
             assert_eq!(state.find(&id)?.lease_record.as_ref().map(|record|record.oom_kill_count), Some(count));
             assert_eq!(state.find(&id)?.reason.as_deref(), Some("rss_cap"));
             Ok(())
@@ -3041,7 +3041,13 @@ fn supervise_scope_exit(
     assert_eq!(report.requests[0].reason.as_deref(), Some(expected_reason));
     if expected_stop == Some(StopReason::MemoryCap) {
         assert_eq!(
-            report.requests[0].trace.diagnostic.message,
+            report.requests[0]
+                .trace
+                .diagnostic
+                .message
+                .as_deref()
+                .and_then(|message| message.split_once("; cap source="))
+                .map(|parts| parts.0.to_owned()),
             Some(format!(
                 "ix-build: IB_OOM_KILLED request={} limit=policy.memory_limit_per_job_bytes*parallelism=1000000 measured=123456 (rss_bytes; cgroup_oom_kill=1; cgroup_memory_peak_bytes=unavailable) killed=scope:owned.scope/true",
                 id.0
@@ -3391,7 +3397,11 @@ fn memory_cap_diagnostic_reports_measured_value_cap_and_metric() -> Result<()> {
         Ok(crate::diagnostics::for_request(&request, config, 100))
     })?;
     assert_eq!(
-        diagnostic.message,
+        diagnostic
+            .message
+            .as_deref()
+            .and_then(|message| message.split_once("; cap source="))
+            .map(|parts| parts.0.to_owned()),
         Some(format!(
             "ix-build: IB_RSS_CAP request={} limit=policy.memory_limit_per_job_bytes*parallelism=24000000000 measured=25000000000 (pss_anon) killed=pgid:42/true",
             id.0
@@ -6455,5 +6465,39 @@ fn launch_record_loss_finishes_once_without_returning_an_unscoped_worker_error()
         1
     );
     assert!(!store.path.join("failures.jsonl").exists());
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-472.
+#[test]
+fn cleanup_eperm_stream_is_deduplicated_and_never_claims_supervision_loss() -> Result<()> {
+    let mut diagnostics = CleanupSignalDiagnostics::default();
+    let mut messages = Vec::new();
+    for _ in 0..100 {
+        messages.extend(diagnostics.observe(nix::errno::Errno::EPERM, false, false));
+    }
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("group still exiting"));
+    assert!(!messages[0].contains("supervision_lost"));
+    assert!(
+        diagnostics
+            .observe(nix::errno::Errno::EPERM, true, true)
+            .is_none()
+    );
+    let expired = diagnostics
+        .observe(nix::errno::Errno::EPERM, true, false)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::State,
+                "missing live group after grace diagnostic",
+            )
+        })?;
+    assert!(expired.contains("remains after termination grace"));
+    assert!(!expired.contains("supervision_lost"));
+    assert!(
+        diagnostics
+            .observe(nix::errno::Errno::EPERM, true, false)
+            .is_none()
+    );
     Ok(())
 }
