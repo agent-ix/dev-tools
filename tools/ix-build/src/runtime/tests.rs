@@ -5814,7 +5814,7 @@ fn temporary_directory_ignores_empty_and_incomplete_git_markers() -> Result<()> 
         assert_eq!(request_tmp_directory(&policy, request)?, expected);
     }
     std::fs::remove_file(&marker)?;
-    nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::S_IRUSR)?;
+    nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::S_IRUSR).map_err(std::io::Error::from)?;
     assert_eq!(worktree_git_marker(&expected), None);
     Ok(())
 }
