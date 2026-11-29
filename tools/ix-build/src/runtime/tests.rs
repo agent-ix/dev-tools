@@ -6292,3 +6292,168 @@ fn live_four_job_queue_drains_under_the_cap_sum_and_host_reserve() -> Result<()>
     })?;
     Ok(())
 }
+
+/// Trace: FR-005-AC-4. Provenance: SWM-570.
+#[test]
+fn launch_identity_unreadable_retries_then_matches_without_launching_twice() -> Result<()> {
+    let mut request = crate::metrics::tests::request(1, "fixture".into(), Phase::Running);
+    let watchdog = ProcessIdentity {
+        pid: 77,
+        started_seconds: 42,
+    };
+    request.watchdog = Some(watchdog.clone());
+    let mut reads = 0;
+    let mut pauses = 0;
+    verify_launch_watchdog_with(
+        &request,
+        &watchdog,
+        || {
+            reads += 1;
+            Processes::test_snapshot([(
+                watchdog.clone(),
+                watchdog.pid,
+                if reads < 3 {
+                    vec![]
+                } else {
+                    vec!["watchdog".into(), request.id.0.clone()]
+                },
+            )])
+        },
+        || {
+            pauses += 1;
+        },
+    )?;
+    assert_eq!(reads, 3);
+    assert_eq!(pauses, 2);
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-570.
+#[test]
+fn launch_identity_names_record_mismatch_unreadable_and_absence() -> Result<()> {
+    let mut request = crate::metrics::tests::request(1, "fixture".into(), Phase::Running);
+    let watchdog = ProcessIdentity {
+        pid: 77,
+        started_seconds: 42,
+    };
+    request.watchdog = Some(watchdog.clone());
+    for (arguments, birth, check, expected_reads) in [
+        (vec![], 42, "watchdog_identity_unreadable", 3),
+        (
+            vec!["watchdog".into(), request.id.0.clone()],
+            43,
+            "watchdog_identity_mismatch",
+            1,
+        ),
+    ] {
+        let mut reads = 0;
+        let error = verify_launch_watchdog_with(
+            &request,
+            &watchdog,
+            || {
+                reads += 1;
+                Processes::test_snapshot([(
+                    ProcessIdentity {
+                        pid: 77,
+                        started_seconds: birth,
+                    },
+                    77,
+                    arguments.clone(),
+                )])
+            },
+            || {},
+        )
+        .err()
+        .ok_or_else(|| Error::new(ErrorCode::State, "bad identity allowed launch"))?;
+        assert_eq!(reads, expected_reads);
+        for text in [
+            check,
+            "pid=77",
+            "namespace=",
+            "errno=",
+            "command not started",
+            "retryable",
+        ] {
+            assert!(
+                error.message.contains(text),
+                "{} lacks {text}",
+                error.message
+            );
+        }
+    }
+    let absent =
+        verify_launch_watchdog_with(&request, &watchdog, || Processes::test_snapshot([]), || {})
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "absent watchdog allowed launch"))?;
+    assert!(absent.message.contains("watchdog_identity_absent"));
+    request.watchdog = None;
+    let changed = verify_launch_watchdog_with(
+        &request,
+        &watchdog,
+        || panic!("record change must not read processes"),
+        || {},
+    )
+    .err()
+    .ok_or_else(|| Error::new(ErrorCode::State, "changed record allowed launch"))?;
+    assert!(changed.message.contains("watchdog_record_changed"));
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-570.
+#[test]
+fn launch_record_loss_finishes_once_without_returning_an_unscoped_worker_error() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let worker = ProcessIdentity {
+        pid: u32::MAX - 1,
+        started_seconds: 1,
+    };
+    let fence = claim_worker(&store, &id, &worker)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
+    let mut anchor = Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()?;
+    let watchdog = Processes::read()
+        .member_identity(anchor.id())
+        .ok_or_else(|| Error::new(ErrorCode::State, "anchor identity missing"))?;
+    let request = store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.phase = Phase::Running;
+        request.watchdog = None; // The persisted record changed before start.
+        request.started_at_ms = Some(now_ms()?);
+        request.started_clock_ms = Some(clock_ms()?);
+        Ok(request.clone())
+    })?;
+    supervise(
+        &store,
+        &request,
+        &fence,
+        &watchdog,
+        &mut anchor,
+        &AtomicBool::new(false),
+    )?;
+    let (state, _) = store.snapshot()?;
+    let finished = state.find(&id)?;
+    assert_eq!(finished.phase, Phase::Failed);
+    assert!(finished.command_started_clock_ms.is_none());
+    assert_eq!(
+        finished.trace.diagnostic.code,
+        Some(ix_build::wire::Code::SupervisionLost)
+    );
+    let message = finished.trace.diagnostic.message.as_deref().unwrap_or("");
+    assert!(message.contains("watchdog_record_changed"), "{message}");
+    assert!(message.contains("retryable"), "{message}");
+    assert!(message.contains("killed=not-started/true"), "{message}");
+    assert_eq!(
+        state
+            .events
+            .iter()
+            .filter(|event| event.request_id == id && event.trace.diagnostic.code.is_some())
+            .count(),
+        1
+    );
+    assert!(!store.path.join("failures.jsonl").exists());
+    Ok(())
+}

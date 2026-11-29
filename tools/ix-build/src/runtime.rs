@@ -2783,8 +2783,7 @@ fn supervise(
             } else {
                 "supervision_lost"
             };
-            eprintln!("request={} reason={reason} detail={error}", request.id.0);
-            store.transaction(|state, config| {
+            let recorded = store.transaction(|state, config| {
                 if fence.owns(state.find(&request.id)?) {
                     state.find_mut(&request.id)?.supervision_detail =
                         Some(error.message.to_string());
@@ -2798,10 +2797,14 @@ fn supervise(
                         now_ms()?,
                         clock_ms()?,
                     )?;
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             })?;
-            return Err(error);
+            // The attached caller emits the persisted terminal diagnostic once.
+            // Returning the same failure from this worker would create a second,
+            // unrelated IB_STATE_UNAVAILABLE record for a not-started command.
+            return if recorded { Ok(()) } else { Err(error) };
         }
     };
     supervise_started_command(
@@ -3289,6 +3292,63 @@ fn finish_supervised_command(
     finish_owned(state, config, id, fence, group, completion)
 }
 
+/// Provenance: SWM-570. Implements: FR-005-AC-4.
+fn verify_launch_watchdog(
+    request: &Request,
+    watchdog: &crate::model::ProcessIdentity,
+) -> Result<()> {
+    verify_launch_watchdog_with(
+        request,
+        watchdog,
+        || Processes::read_workers(&[watchdog.pid]),
+        || {
+            std::thread::sleep(Duration::from_millis(25));
+        },
+    )
+}
+
+fn verify_launch_watchdog_with(
+    request: &Request,
+    watchdog: &crate::model::ProcessIdentity,
+    mut read: impl FnMut() -> Processes,
+    mut pause: impl FnMut(),
+) -> Result<()> {
+    if request.watchdog.as_ref() != Some(watchdog) {
+        return Err(Error::new(
+            ErrorCode::State,
+            format!(
+                "watchdog_record_changed expected_pid={} expected_birth={} recorded={:?} namespace={:?}; command not started; retryable",
+                watchdog.pid, watchdog.started_seconds, request.watchdog, request.pid_namespace
+            ),
+        ));
+    }
+    for attempt in 1..=3 {
+        let processes = read();
+        let identity = processes.role_identity(watchdog, &request.id, "watchdog", watchdog.pid);
+        match identity {
+            IdentityState::Matching => return Ok(()),
+            IdentityState::Unavailable if attempt < 3 => pause(),
+            IdentityState::Unavailable | IdentityState::Different | IdentityState::Absent => {
+                let check = match identity {
+                    IdentityState::Unavailable => "watchdog_identity_unreadable",
+                    IdentityState::Different => "watchdog_identity_mismatch",
+                    IdentityState::Absent => "watchdog_identity_absent",
+                    IdentityState::Matching => unreachable!("matching identity returned above"),
+                };
+                return Err(Error::new(
+                    ErrorCode::State,
+                    format!(
+                        "{check} attempts={attempt} recorded_namespace={:?} {}; command not started; retryable",
+                        request.pid_namespace,
+                        processes.identity_detail(watchdog)
+                    ),
+                ));
+            }
+        }
+    }
+    unreachable!("bounded identity loop returns on its final attempt")
+}
+
 fn start_command(
     store: &Store,
     request: &Request,
@@ -3297,15 +3357,7 @@ fn start_command(
 ) -> Result<CommandStart> {
     let launch = store.transaction(|state, config| {
         fence.require_running(state.find(&request.id)?)?;
-        if state.find(&request.id)?.watchdog.as_ref() != Some(watchdog)
-            || Processes::read().role_identity(watchdog, &request.id, "watchdog", watchdog.pid)
-                != IdentityState::Matching
-        {
-            return Err(Error::new(
-                ErrorCode::State,
-                "command group ownership unavailable",
-            ));
-        }
+        verify_launch_watchdog(state.find(&request.id)?, watchdog)?;
         if !normalize_uncapped_launch(state, config, &request.id)? {
             return Ok(None);
         }
@@ -3333,15 +3385,7 @@ fn start_command(
 
     store.transaction(|state, config| {
         fence.require_running(state.find(&request.id)?)?;
-        if state.find(&request.id)?.watchdog.as_ref() != Some(watchdog)
-            || Processes::read().role_identity(watchdog, &request.id, "watchdog", watchdog.pid)
-                != IdentityState::Matching
-        {
-            return Err(Error::new(
-                ErrorCode::State,
-                "command group ownership unavailable",
-            ));
-        }
+        verify_launch_watchdog(state.find(&request.id)?, watchdog)?;
         let program = request
             .command
             .first()

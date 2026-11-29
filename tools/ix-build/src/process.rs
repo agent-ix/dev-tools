@@ -341,6 +341,21 @@ impl Processes {
         }
     }
 
+    /// Describe failed identity reads without exposing command arguments.
+    pub(crate) fn identity_detail(&self, identity: &ProcessIdentity) -> String {
+        let row = self.rows.get(&identity.pid);
+        let resources = identity_resources_at(std::path::Path::new("/proc"), identity.pid);
+        format!(
+            "pid={} expected_birth={} observed_birth={:?} group={:?} command_readable={} census_complete={} {resources}",
+            identity.pid,
+            identity.started_seconds,
+            row.map(|row| row.start),
+            row.and_then(|row| row.group),
+            row.is_some_and(|row| !row.arguments.is_empty()),
+            self.complete
+        )
+    }
+
     pub(crate) fn current(&self) -> Result<ProcessIdentity> {
         self.current_member(std::process::id())
     }
@@ -622,6 +637,27 @@ impl Processes {
     }
 }
 
+fn identity_resources_at(root: &std::path::Path, pid: u32) -> String {
+    if !cfg!(target_os = "linux") {
+        return "namespace=platform-native errno=unavailable (native process census)".into();
+    }
+    let directory = root.join(pid.to_string());
+    let namespace = std::fs::read_link(directory.join("ns/pid"))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|error| format!("unreadable errno={:?} ({error})", error.raw_os_error()));
+    let reads: Vec<_> = ["stat", "cmdline"]
+        .into_iter()
+        .map(|name| match std::fs::read(directory.join(name)) {
+            Ok(bytes) => format!("{name}_bytes={} errno=none", bytes.len()),
+            Err(error) => format!(
+                "{name}=unreadable errno={:?} ({error})",
+                error.raw_os_error()
+            ),
+        })
+        .collect();
+    format!("namespace={namespace} {}", reads.join(" "))
+}
+
 #[cfg(test)]
 fn anonymous_memory_bytes(proc_root: &std::path::Path, pid: u32) -> Option<u64> {
     memory::read(proc_root, pid)
@@ -681,6 +717,27 @@ fn parse_oom_kill_count(events: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// Trace: FR-005-AC-4. Provenance: SWM-570.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fake_proc_identity_diagnostics_keep_namespace_and_errno() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let task = root.path().join("77");
+        std::fs::create_dir_all(task.join("ns"))?;
+        std::os::unix::fs::symlink("pid:[fixture]", task.join("ns/pid"))?;
+        std::fs::write(task.join("stat"), "fake-stat")?;
+        // A directory makes cmdline fail even when the test user is privileged.
+        std::fs::create_dir(task.join("cmdline"))?;
+        let detail = identity_resources_at(root.path(), 77);
+        assert!(detail.contains("namespace=pid:[fixture]"), "{detail}");
+        assert!(detail.contains("stat_bytes=9 errno=none"), "{detail}");
+        assert!(
+            detail.contains("cmdline=unreadable errno=Some(21)"),
+            "{detail}"
+        );
+        Ok(())
+    }
+
     /// Provenance: SWM-400. Trace: FR-005-AC-4
     #[test]
     fn missing_client_row_requires_kernel_absence_not_visibility_loss() {
