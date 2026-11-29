@@ -40,6 +40,38 @@ ix-build wait REQUEST-ID
 
 `queued` means the request is accepted and waiting for admission. Its command has not started. `running` means it owns a lease and its command has started. Use the request id from status to cancel queued or running work.
 
+`status` already emits JSON; it has no `--json` flag. Read `.requests[]`,
+including retained terminal requests, and select `lifecycle_state` before
+counting active work. Include `admitted`, which owns a lease before command start.
+Each request has string `owner`, `request_id` and
+`lifecycle_state`, numeric `queued_seconds`, and an array `blocked_reasons`.
+Each blocked reason is an object with `reason`, `value`, `limit` and `seconds`;
+extract `.reason` before joining text. It can remain on a completed request as
+historical queue evidence.
+
+Count queued, admitted and running requests by owner:
+
+```sh
+ix-build status | jq '[.requests[] | select(.lifecycle_state == "queued" or .lifecycle_state == "admitted" or .lifecycle_state == "running")] | group_by(.owner) | map({owner: .[0].owner, count: length})'
+```
+
+Observed result, with owner anonymized:
+
+```json
+[{"owner":"user@host-a:work","count":1}]
+```
+
+Print queued owner, request id, state, wait seconds and reason names:
+
+```sh
+ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.owner, .request_id, .lifecycle_state, .queued_seconds, ([.blocked_reasons[].reason] | join(","))] | @tsv'
+```
+
+The observed queue was empty, so the second command printed no rows while the
+owner count included one running request. `blocked_reasons` is `[]` when no
+block was recorded. See [status JSON](../../tools/ix-build/reference.md#status-json)
+for the captured object shape and field meanings.
+
 One elected scheduler batches admissions every 250 ms and recovery every two
 seconds. Queued workers and callers read notices, with a snapshot check at
 least every two seconds. Status reads an atomic snapshot without taking the

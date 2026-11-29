@@ -74,6 +74,68 @@ in each status request explain memory-budget waits. Backfill can use free
 budget until the head's `(maximum priority + 1) * aging_ms` reservation;
 must-fix always precedes aged lower classes.
 
+## Status JSON
+
+`ix-build status` emits a JSON object without a `--json` option. The envelope
+includes `schema_version`, `store_id`, `host`, `observed_at_ms`, `state_path`,
+`source_error`, capacity counters, `queue_hold`, `queued_by_owner`, `requests`,
+`events`, `sample`, `metrics`, `next_event_sequence` and `pruned_events`.
+`requests` includes retained terminal work as well as queued and running work.
+`queued_by_owner` counts only queued requests; it excludes running work.
+
+These fields select and explain individual requests:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `owner` | string | Owning lane label |
+| `request_id` | string | Durable store-qualified request identifier |
+| `lifecycle_state` | string | queued, admitted, running, succeeded, failed, timed_out, cancelled or refused |
+| `queued_seconds` | number | Accumulated queue wait in seconds |
+| `blocked_reasons` | array of objects | Recorded queue constraints and their durations |
+
+Each blocked-reason object has a string `reason` and numeric `seconds`,
+`value` and `limit`. Empty arrays mean no recorded block.
+Reasons persist as history after admission and completion; they are not a list
+of strings or proof that the request remains blocked. Use `lifecycle_state`
+to select current work.
+
+The following projection was captured from `ix-build status` on ix-build
+0.2.0, which exited 0. Owner and request identifiers are anonymized:
+
+```json
+{
+  "owner": "user@host-a:work",
+  "request_id": "store-a:r1181",
+  "lifecycle_state": "succeeded",
+  "queued_seconds": 5.678,
+  "blocked_reasons": [{
+    "reason": "memory_budget",
+    "value": 60000000000.0,
+    "limit": 51539607552.0,
+    "seconds": 5.519
+  }]
+}
+```
+
+Count active requests per owner, excluding terminal history:
+
+```sh
+ix-build status | jq '[.requests[] | select(.lifecycle_state == "queued" or .lifecycle_state == "admitted" or .lifecycle_state == "running")] | group_by(.owner) | map({owner: .[0].owner, count: length})'
+```
+
+The captured snapshot returned `[{"owner":"user@host-a:work","count":1}]`.
+Print the current queue, with reason names joined safely:
+
+```sh
+ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.owner, .request_id, .lifecycle_state, .queued_seconds, ([.blocked_reasons[].reason] | join(","))] | @tsv'
+```
+
+The captured snapshot had one running request and no queued requests, so the
+queue command printed no rows. The columns are owner, request id, lifecycle
+state, queued seconds, and comma-separated reason names. Preserve the status
+command's exit code and inspect `source_error` before interpreting an empty
+selection as an empty queue.
+
 ## Queue coordination
 
 One short-lived scheduler owns `scheduler.lock` until the queue empties.
