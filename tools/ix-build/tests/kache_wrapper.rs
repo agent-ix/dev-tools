@@ -83,10 +83,7 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
         let compiled: serde_json::Value =
             serde_json::from_slice(&std::fs::read(state.join(format!("{id}.stdout")))?)?;
         assert_eq!(compiled["compiled"], true);
-        assert_eq!(
-            compiled["local_only"],
-            if mode == "local" { "1" } else { "false" }
-        );
+        assert_eq!(compiled["local_only"], "1");
         assert_eq!(
             compiled["wrapper"].as_str().is_some_and(|p| !p.is_empty()),
             active

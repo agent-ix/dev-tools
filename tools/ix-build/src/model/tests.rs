@@ -53,6 +53,7 @@ fn sample() -> HostSample {
 
 fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
     Request {
+        cache_intent: Default::default(),
         telemetry: Default::default(),
         client: None,
         client_pid_namespace: None,

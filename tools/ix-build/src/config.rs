@@ -59,6 +59,27 @@ pub enum CacheRole {
     Server,
 }
 
+/// Whether an admitted build may publish artifacts to the configured remote.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePublish {
+    /// Shared caches are read-only unless publication is explicitly enabled.
+    #[default]
+    Never,
+    /// Push successful, unchanged builds of the configured main revision.
+    AutoMain,
+}
+
+fn publish_never(value: &CachePublish) -> bool {
+    *value == CachePublish::Never
+}
+fn main_ref_default(value: &str) -> bool {
+    value == "refs/remotes/origin/main"
+}
+fn push_timeout_default(value: &u64) -> bool {
+    *value == 60
+}
+
 /// Cache policy shared by request environments and telemetry.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -77,6 +98,21 @@ pub struct CachePolicy {
     pub remote_report_file: Option<PathBuf>,
     /// Optional recent doctor JSON snapshot used for remote reachability evidence.
     pub remote_status_file: Option<PathBuf>,
+    /// Automatic publication policy; defaults to never.
+    #[serde(skip_serializing_if = "publish_never")]
+    pub publish: CachePublish,
+    /// Explicit kache configuration used by automatic publishers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_config: Option<PathBuf>,
+    /// Local tracking reference checked without fetching during admission.
+    #[serde(skip_serializing_if = "main_ref_default")]
+    pub main_ref: String,
+    /// Allowed publisher hosts; an empty list permits any opted-in host.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub publisher_hosts: Vec<String>,
+    /// Maximum time for the optional post-build push.
+    #[serde(skip_serializing_if = "push_timeout_default")]
+    pub push_timeout_secs: u64,
 }
 
 impl Default for CachePolicy {
@@ -88,6 +124,11 @@ impl Default for CachePolicy {
             cache_role: CacheRole::Client,
             remote_report_file: None,
             remote_status_file: None,
+            publish: CachePublish::Never,
+            publish_config: None,
+            main_ref: "refs/remotes/origin/main".into(),
+            publisher_hosts: Vec::new(),
+            push_timeout_secs: 60,
         }
     }
 }
@@ -103,6 +144,7 @@ impl CachePolicy {
             &mut self.executable,
             &mut self.remote_report_file,
             &mut self.remote_status_file,
+            &mut self.publish_config,
         ]
         .into_iter()
         .flatten()
@@ -146,11 +188,13 @@ impl CachePolicy {
             .as_deref()
             .and_then(std::ffi::OsStr::to_str)
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-        if self.shared_enabled() {
+        if self.shared_enabled() && !caller_local {
             command.env("KACHE_LOCAL_ONLY", "false");
         } else if !caller_local {
             command.env("KACHE_LOCAL_ONLY", "true");
         }
+        // Compiler daemons remain read-only; eligible requests push explicitly.
+        command.env("KACHE_REMOTE_READONLY", "1");
     }
     pub(crate) fn append_info(&self, text: &mut String, host: &str) {
         text.push_str(&format!("# HELP ix_build_cache_policy_info Host cache permissions and role.\n# TYPE ix_build_cache_policy_info gauge\nix_build_cache_policy_info{{host=\"{}\",cache_role=\"{}\",cache_mode=\"{}\"}} 1\n", crate::metrics::escape_label(host), self.role_label(), self.mode_label()));
@@ -438,6 +482,24 @@ impl Config {
                 format!("invalid policy field `{field}`: {detail}"),
             )
         };
+        if self.cache.push_timeout_secs == 0 || self.cache.push_timeout_secs > 3600 {
+            return Err(invalid(
+                "cache.push_timeout_secs",
+                "must be between 1 and 3600",
+            ));
+        }
+        if !self.cache.main_ref.starts_with("refs/") || self.cache.main_ref.len() > 256 {
+            return Err(invalid(
+                "cache.main_ref",
+                "must be a full Git reference of at most 256 bytes",
+            ));
+        }
+        if self.cache.publish == CachePublish::AutoMain && self.cache.publish_config.is_none() {
+            return Err(invalid(
+                "cache.publish_config",
+                "required for auto_main publication",
+            ));
+        }
         if self.host.is_empty() || self.host.len() > 128 {
             return Err(invalid("host", "must contain 1 to 128 characters"));
         }

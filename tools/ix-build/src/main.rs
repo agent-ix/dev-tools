@@ -5,6 +5,7 @@
 mod build_disk;
 mod build_info;
 mod build_slice;
+mod cache_publish;
 mod config;
 mod diagnostics;
 mod error;
@@ -85,6 +86,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(hide = true)]
+    CacheRun { plan: PathBuf },
     #[command(hide = true)]
     ScopeCommand {
         #[arg(long)]
@@ -235,6 +238,9 @@ enum PolicyAction {
 }
 
 fn execute(cli: Cli) -> Result<i32> {
+    if let Action::CacheRun { plan } = &cli.command {
+        return cache_publish::run(plan);
+    }
     if let Action::WorktreeRun {
         repository,
         slot,
@@ -410,7 +416,7 @@ fn execute(cli: Cli) -> Result<i32> {
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
         Action::Parking => Ok(0),
-        Action::ScopeCommand { .. } => Ok(0),
+        Action::ScopeCommand { .. } | Action::CacheRun { .. } => Ok(0),
         Action::Run {
             owner,
             ticket,

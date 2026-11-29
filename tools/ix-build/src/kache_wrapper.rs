@@ -14,6 +14,13 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(crate) fn enabled_for(&self, current: &CachePolicy) -> bool {
+        current.enabled && current == &self.policy && self.status == CacheWrapperStatus::Enabled
+    }
+
+    pub(crate) fn binary(&self) -> Option<&Path> {
+        self.binary.as_deref()
+    }
     /// Runs before taking the command-start transaction lock.
     pub(crate) fn discover(policy: &CachePolicy) -> Self {
         if !policy.enabled {

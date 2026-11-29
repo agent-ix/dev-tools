@@ -100,6 +100,11 @@ impl Extensions {
             let Some(versions) = self.requests.get(&request.id.0) else {
                 continue;
             };
+            if !request.cache_intent.recorded
+                && let Some(saved) = versions.iter().rev().find(|saved| same_request(request, saved) && saved.cache_intent.recorded)
+            {
+                request.cache_intent = saved.cache_intent.clone();
+            }
             if request.client.is_none()
                 && let Some(saved) = versions
                     .iter()

@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: MIT
+//! Opt-in acceptance against real Git, Cargo and kache's filesystem backend.
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+struct Case {
+    root: tempfile::TempDir,
+    cargo: PathBuf,
+    kache: PathBuf,
+    repo: PathBuf,
+    state: PathBuf,
+    policy: PathBuf,
+    remote: PathBuf,
+}
+
+impl Case {
+    fn new() -> TestResult<Self> {
+        let root = tempfile::tempdir()?;
+        let cargo = PathBuf::from(
+            std::env::var_os("IX_BUILD_REAL_CARGO").ok_or("IX_BUILD_REAL_CARGO required")?,
+        );
+        let kache = PathBuf::from(
+            std::env::var_os("IX_BUILD_REAL_KACHE").ok_or("IX_BUILD_REAL_KACHE required")?,
+        );
+        let repo = root.path().join("repo");
+        let state = root.path().join("state");
+        let policy = root.path().join("policy.json");
+        let remote = root.path().join("remote");
+        std::fs::create_dir_all(repo.join("app/src"))?;
+        std::fs::create_dir_all(repo.join("dep/src"))?;
+        std::fs::create_dir(&remote)?;
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers=['app']\nexclude=['dep']\nresolver='3'\n",
+        )?;
+        std::fs::write(
+            repo.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel='1.100.0'\nprofile='minimal'\n",
+        )?;
+        std::fs::write(
+            repo.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname = 'auto_main_fixture'\nversion = '0.1.0'\ndependencies = ['cache_dep']\n[[package]]\nname = 'cache_dep'\nversion = '0.1.0'\n",
+        )?;
+        std::fs::write(
+            repo.join("dep/Cargo.toml"),
+            "[package]\nname='cache_dep'\nversion='0.1.0'\nedition='2024'\n",
+        )?;
+        std::fs::write(
+            repo.join("dep/src/lib.rs"),
+            "pub fn value() -> u64 { 23 }\n",
+        )?;
+        std::fs::write(
+            repo.join("app/Cargo.toml"),
+            "[package]\nname='auto_main_fixture'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ncache_dep={path='../dep'}\n",
+        )?;
+        std::fs::write(
+            repo.join("app/src/lib.rs"),
+            "pub fn answer() -> u64 { cache_dep::value() }\n",
+        )?;
+        let config = root.path().join("kache.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[cache]\nlocal_store={}\nlocal_only=false\n[cache.remote]\ntype='filesystem'\npath={}\nprefix='test'\n",
+                json!(root.path().join("reader-cache")),
+                json!(remote)
+            ),
+        )?;
+        std::fs::write(
+            &policy,
+            serde_json::to_vec_pretty(&json!({
+                "host":"auto-main-test", "disk_path":root.path(), "maximum_load":1000000,
+                "capacity_units":4, "maximum_units":4, "hold_ms":30000, "memory_reserve_bytes":0, "disk_reserve_bytes":0,
+                "memory_admission":"live_available", "memory_per_unit_bytes":1,
+                "target_root":null, "max_bytes":null, "real_cargo":cargo,
+                "cache":{"mode":"shared", "executable":kache, "publish":"auto_main", "publish_config":config}
+            }))?,
+        )?;
+        let case = Self {
+            root,
+            cargo,
+            kache,
+            repo,
+            state,
+            policy,
+            remote,
+        };
+        case.git(&["init", "-b", "main"])?;
+        case.git(&["config", "user.email", "tests@example.invalid"])?;
+        case.git(&["config", "user.name", "Tests"])?;
+        case.git(&["add", "."])?;
+        case.git(&["commit", "-m", "initial"])?;
+        case.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        Ok(case)
+    }
+
+    fn git(&self, args: &[&str]) -> TestResult {
+        let output = Command::new("git")
+            .current_dir(&self.repo)
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ix-build"));
+        command
+            .current_dir(&self.repo)
+            .args(["--state"])
+            .arg(&self.state)
+            .arg("--config")
+            .arg(&self.policy);
+        for key in [
+            "IX_BUILD_LEASE",
+            "LOCKED_BUILD_LEASE",
+            "IX_BUILD_STATE",
+            "LOCKED_BUILD_STATE",
+            "IX_BUILD_CONFIG",
+            "LOCKED_BUILD_CONFIG",
+            "KACHE_LOCAL_ONLY",
+            "KACHE_REMOTE_READONLY",
+            "KACHE_CONFIG",
+            "KACHE_CACHE_DIR",
+            "KACHE_RUNTIME_DIR",
+            "KACHE_SOCKET_PATH",
+            "CARGO_TARGET_DIR",
+        ] {
+            command.env_remove(key);
+        }
+        command
+    }
+
+    fn build(&self, name: &str) -> TestResult<Output> {
+        let output = self
+            .command()
+            .args([
+                "run",
+                "--owner",
+                "acceptance",
+                "--ticket",
+                "SWM-473",
+                "--class",
+                "point",
+                "--",
+            ])
+            .arg(&self.cargo)
+            .args(["build", "--locked", "-j", "4", "-vv"])
+            .env("CARGO_TARGET_DIR", self.root.path().join(name))
+            .output()?;
+        Ok(output)
+    }
+
+    fn request(&self) -> TestResult<Value> {
+        let output = self.command().arg("status").output()?;
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(report["requests"]
+            .as_array()
+            .and_then(|rs| rs.last())
+            .ok_or("request missing")?
+            .clone())
+    }
+
+    fn diagnostics(&self) -> String {
+        self.request()
+            .ok()
+            .and_then(|r| r["request_id"].as_str().map(str::to_owned))
+            .and_then(|id| std::fs::read_to_string(self.state.join(format!("{id}.stderr"))).ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        for group in ["cache-readers", "cache-publish"] {
+            let Ok(entries) = std::fs::read_dir(self.state.join(group)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let config = entry.path().join("kache.toml");
+                if config.is_file() {
+                    let Ok(socket) = std::fs::read_to_string(config.with_extension("socket"))
+                    else {
+                        continue;
+                    };
+                    let _ = Command::new(&self.kache)
+                        .env("KACHE_CONFIG", config)
+                        .env_remove("KACHE_CACHE_DIR")
+                        .env_remove("KACHE_RUNTIME_DIR")
+                        .env("KACHE_SOCKET_PATH", &socket)
+                        .env("KACHE_REMOTE_READONLY", "1")
+                        .args(["daemon", "stop"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    if let Some(directory) = Path::new(&socket).parent() {
+                        let _ = std::fs::remove_dir(directory);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn packs(path: &Path) -> TestResult<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for e in std::fs::read_dir(path)? {
+        let p = e?.path();
+        if p.is_dir() {
+            count += packs(&p)?;
+        } else if p.to_string_lossy().ends_with(".tar.zst") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Provenance: SWM-473 AC2/4/5/6/8; real dependency packs and a branch consumer.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_main_push_includes_dependencies_and_feature_builds_stay_readonly() -> TestResult {
+    let case = Case::new()?;
+    let built = case.build("main-target")?;
+    assert!(
+        built.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&built.stderr),
+        case.diagnostics()
+    );
+    let main = case.request()?;
+    let main_diagnostics = case.diagnostics();
+    assert_eq!(
+        main["cache_publication"]["status"],
+        "published",
+        "{}",
+        case.diagnostics()
+    );
+    assert!(
+        packs(&case.remote.join("test/v3/packs/cache_dep"))? > 0,
+        "{}",
+        case.diagnostics()
+    );
+    let published = packs(&case.remote)?;
+    assert!(published >= 2);
+    case.git(&["checkout", "-b", "feature"])?;
+    std::fs::write(
+        case.repo.join("app/src/lib.rs"),
+        "pub fn answer() -> u64 { cache_dep::value() + 1 }\n",
+    )?;
+    case.git(&["add", "."])?;
+    case.git(&["commit", "-m", "feature"])?;
+    assert!(
+        case.build("feature-target")?.status.success(),
+        "{}",
+        case.diagnostics()
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, published);
+    let mut events = String::new();
+    for entry in std::fs::read_dir(case.state.join("cache-readers"))? {
+        let cache = entry?.path().join("runtime/events.jsonl");
+        if cache.is_file() {
+            events.push_str(&std::fs::read_to_string(cache)?);
+        }
+    }
+    assert!(
+        events
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(
+                |e| (e["result"] == "remote_hit" || e["result"] == "prefetch_hit")
+                    && e["crate_name"] == "cache_dep"
+            ),
+        "branch did not reuse main dependency: {events}\nMAIN: {main_diagnostics}"
+    );
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC2/4/6; dirty or unsuccessful main builds never publish.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_dirty_and_failed_main_requests_do_not_write_the_remote() -> TestResult {
+    let case = Case::new()?;
+    std::fs::write(
+        case.repo.join("app/src/lib.rs"),
+        "pub fn answer() -> u64 { 24 }\n",
+    )?;
+    assert!(
+        case.build("dirty-target")?.status.success(),
+        "{}",
+        case.diagnostics()
+    );
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, 0);
+    std::fs::write(case.repo.join("app/src/lib.rs"), "this is not Rust\n")?;
+    case.git(&["add", "."])?;
+    case.git(&["commit", "-m", "broken main"])?;
+    case.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    assert!(!case.build("failed-target")?.status.success());
+    let result = case.request()?;
+    assert_eq!(
+        result["cache_publication"]["reason"],
+        "build_failed",
+        "{}",
+        case.diagnostics()
+    );
+    assert_eq!(packs(&case.remote)?, 0);
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC3/6; queue recovery cannot erase restrictive caller intent.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_caller_local_readonly_and_incremental_requests_never_publish() -> TestResult {
+    let case = Case::new()?;
+    for (name, key, value) in [
+        ("local", "KACHE_LOCAL_ONLY", "1"),
+        ("readonly", "KACHE_REMOTE_READONLY", "true"),
+        ("incremental", "CARGO_INCREMENTAL", "1"),
+    ] {
+        let output = case
+            .command()
+            .args([
+                "run",
+                "--owner",
+                "acceptance",
+                "--ticket",
+                "SWM-473",
+                "--class",
+                "point",
+                "--",
+            ])
+            .arg(&case.cargo)
+            .args(["build", "--locked", "-j", "4"])
+            .env("CARGO_TARGET_DIR", case.root.path().join(name))
+            .env(key, value)
+            .output()?;
+        assert!(output.status.success(), "{}", case.diagnostics());
+        assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+        assert_eq!(packs(&case.remote)?, 0);
+    }
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC3; a checkout changed while queued never becomes a publisher.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_queued_source_change_is_revalidated_before_build() -> TestResult {
+    let case = Case::new()?;
+    assert!(
+        case.command()
+            .args(["queue", "pause"])
+            .output()?
+            .status
+            .success()
+    );
+    let mut caller = case
+        .command()
+        .args([
+            "run",
+            "--owner",
+            "acceptance",
+            "--ticket",
+            "SWM-473",
+            "--class",
+            "point",
+            "--",
+        ])
+        .arg(&case.cargo)
+        .args(["build", "--locked", "-j", "4"])
+        .env("CARGO_TARGET_DIR", case.root.path().join("queued-target"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if case.request().ok().is_some_and(|r| r["state"] == "queued") {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = caller.kill();
+            let _ = caller.wait();
+            return Err("request did not queue".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    case.git(&["checkout", "-b", "changed-while-queued"])?;
+    std::fs::write(
+        case.repo.join("app/src/lib.rs"),
+        "pub fn answer() -> u64 { 42 }\n",
+    )?;
+    case.git(&["add", "."])?;
+    case.git(&["commit", "-m", "queued edit"])?;
+    assert!(
+        case.command()
+            .args(["queue", "resume"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(caller.wait()?.success(), "{}", case.diagnostics());
+    assert_eq!(case.request()?["cache_publication"]["status"], "skipped");
+    assert_eq!(packs(&case.remote)?, 0);
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC4; a successful build that edits tracked source is not published.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_source_change_during_successful_build_prevents_publication() -> TestResult {
+    let case = Case::new()?;
+    std::fs::write(
+        case.repo.join("app/build.rs"),
+        r#"fn main() {
+        let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        std::fs::write(std::path::Path::new(&root).join("src/lib.rs"), "pub fn answer() -> u64 { 100 }\n").unwrap();
+    }"#,
+    )?;
+    case.git(&["add", "."])?;
+    case.git(&["commit", "-m", "source-writing build"])?;
+    case.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    assert!(
+        case.build("source-change-target")?.status.success(),
+        "{}",
+        case.diagnostics()
+    );
+    assert_eq!(
+        case.request()?["cache_publication"]["reason"],
+        "source_changed"
+    );
+    assert_eq!(packs(&case.remote)?, 0);
+    Ok(())
+}
+
+/// Provenance: SWM-473 AC4/7; cancellation leaves no request cache and no remote packs.
+#[test]
+#[ignore = "requires IX_BUILD_REAL_KACHE and IX_BUILD_REAL_CARGO; filesystem only"]
+fn real_cancelled_build_is_cleaned_without_publication() -> TestResult {
+    let case = Case::new()?;
+    std::fs::write(
+        case.repo.join("app/build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(30)); }\n",
+    )?;
+    case.git(&["add", "."])?;
+    case.git(&["commit", "-m", "slow build"])?;
+    case.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let mut caller = case
+        .command()
+        .args([
+            "run",
+            "--owner",
+            "acceptance",
+            "--ticket",
+            "SWM-473",
+            "--class",
+            "point",
+            "--",
+        ])
+        .arg(&case.cargo)
+        .args(["build", "--locked", "-j", "4"])
+        .env(
+            "CARGO_TARGET_DIR",
+            case.root.path().join("cancelled-target"),
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let id = loop {
+        if let Ok(request) = case.request()
+            && request["cache_publication"]["status"] == "pending" {
+                break request["request_id"]
+                    .as_str()
+                    .ok_or("request id")?
+                    .to_owned();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = caller.kill();
+            let _ = caller.wait();
+            return Err("request did not start".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(
+        case.command()
+            .args(["cancel", &id])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(!caller.wait()?.success());
+    assert_eq!(packs(&case.remote)?, 0);
+    let work = case.state.join("cache-publish").join(id);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while work.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!work.exists(), "cancelled request retained its cache");
+    Ok(())
+}
