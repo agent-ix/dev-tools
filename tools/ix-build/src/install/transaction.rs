@@ -479,6 +479,9 @@ impl Transaction<Verified> {
         if let Some(election) = inner.hold.as_ref().and_then(|hold| hold.election.as_ref()) {
             pending.0 = successor(election.try_clone()?, &token)?;
         }
+        if let Some(hold) = inner.hold.as_ref() {
+            hold.check()?;
+        }
         crate::store::Store {
             path: inner.shared.clone(),
             config_path: inner.shared.join("policy.json"),
