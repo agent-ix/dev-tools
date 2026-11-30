@@ -1696,6 +1696,169 @@ fn concurrent_clients_never_duplicate_a_lease_and_run_in_fifo_order() -> TestRes
 
 /// Trace: FR-005-AC-4
 #[test]
+fn submitted_command_survives_caller_exit_waits_with_real_code_and_notifies_once() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let notification = harness.root.path().join("notification");
+    let notify_command = r#"printf '%s %s %s\n' "$1" "$2" "$3" >> "$IX_BUILD_NOTIFICATION_MARKER""#;
+    let output = harness
+        .cli()
+        .args(["submit", "--owner", "fixture", "--ticket", "SWM-621"])
+        .args(["--", "sh", "-c", "printf submitted-output; exit 75"])
+        .env("IX_BUILD_NOTIFY_COMMAND", notify_command)
+        .env("IX_BUILD_NOTIFICATION_MARKER", &notification)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = String::from_utf8(output.stdout)?
+        .trim()
+        .strip_prefix("request=")
+        .ok_or("submit did not return the request id")?
+        .to_owned();
+    let waited = harness.cli().args(["wait", &id]).output()?;
+    assert_eq!(waited.status.code(), Some(75));
+    assert_eq!(waited.stdout, b"submitted-output");
+    observed(|| {
+        fs::read_to_string(&notification).is_ok_and(|text| {
+            text.lines().count() == 1 && text.contains(&format!("{id} failed 75"))
+        })
+    });
+    assert_eq!(harness.cli().args(["wait", &id]).status()?.code(), Some(75));
+    assert_eq!(fs::read_to_string(&notification)?.lines().count(), 1);
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4
+#[test]
+fn submitted_cancel_runs_one_notification_and_notification_failure_is_harmless() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let notification = harness.root.path().join("notification");
+    let notify_command = r#"printf '%s %s %s\n' "$1" "$2" "$3" >> "$IX_BUILD_NOTIFICATION_MARKER""#;
+    let output = harness
+        .cli()
+        .args(["submit", "--owner", "fixture", "--ticket", "SWM-621"])
+        .arg("--notify-command")
+        .arg(notify_command)
+        .args(["--", "sleep", "60"])
+        .env("IX_BUILD_NOTIFICATION_MARKER", &notification)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = String::from_utf8(output.stdout)?
+        .trim()
+        .strip_prefix("request=")
+        .ok_or("submit did not return the request id")?
+        .to_owned();
+    observed(|| {
+        harness
+            .request(0)
+            .is_ok_and(|request| request["state"] == "running")
+    });
+    assert!(harness.cli().args(["cancel", &id]).status()?.success());
+    assert_eq!(
+        harness.cli().args(["wait", &id]).status()?.code(),
+        Some(130)
+    );
+    observed(|| {
+        fs::read_to_string(&notification).is_ok_and(|text| {
+            text.lines().count() == 1 && text.contains(&format!("{id} cancelled 130"))
+        })
+    });
+    assert_eq!(fs::read_to_string(&notification)?.lines().count(), 1);
+
+    let failed = harness
+        .cli()
+        .args(["submit", "--owner", "fixture", "--ticket", "SWM-621"])
+        .args(["--notify-command", "exit 9", "--", "sh", "-c", "exit 75"])
+        .output()?;
+    assert!(
+        failed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let failed_id = String::from_utf8(failed.stdout)?
+        .trim()
+        .strip_prefix("request=")
+        .ok_or("submit did not return the request id")?
+        .to_owned();
+    assert_eq!(
+        harness.cli().args(["wait", &failed_id]).status()?.code(),
+        Some(75)
+    );
+    let request = harness.request(1)?;
+    assert_eq!(request["request_id"], failed_id);
+    assert_eq!(request["state"], "failed");
+    assert_eq!(request["exit_code"], 75);
+    Ok(())
+}
+
+#[test]
+fn submitted_watchdog_failure_still_notifies_once() -> TestResult {
+    let harness = Harness::new(1, 30_000)?;
+    let marker = harness.root.path().join("started");
+    let release = harness.root.path().join("release");
+    let notification = harness.root.path().join("notification");
+    let notify_command = r#"printf '%s %s %s\n' "$1" "$2" "$3" >> "$IX_BUILD_NOTIFICATION_MARKER""#;
+    let output = harness
+        .cli()
+        .args(["submit", "--owner", "fixture", "--ticket", "SWM-621"])
+        .arg("--notify-command")
+        .arg(notify_command)
+        .arg("--")
+        .arg(std::env::current_exe()?)
+        .args(["--exact", "subprocess_fixture", "--ignored", "--nocapture"])
+        .arg("--skip")
+        .arg(&marker)
+        .env("IX_BUILD_FIXTURE_MODE", "block")
+        .env("IX_BUILD_FIXTURE_MARKER", &marker)
+        .env("IX_BUILD_FIXTURE_RELEASE", &release)
+        .env("IX_BUILD_NOTIFICATION_MARKER", &notification)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = String::from_utf8(output.stdout)?
+        .trim()
+        .strip_prefix("request=")
+        .ok_or("submit did not return the request id")?
+        .to_owned();
+    observed(|| marker.exists());
+    let watchdog = harness.persisted()?["requests"][0]["watchdog"]["pid"]
+        .as_u64()
+        .ok_or("watchdog PID missing")?;
+    kill(Pid::from_raw(i32::try_from(watchdog)?), Signal::SIGKILL)?;
+    observed(|| {
+        harness.persisted().is_ok_and(|state| {
+            state["requests"][0]["supervision_detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("watchdog exited"))
+        })
+    });
+    fs::write(&release, "finish after watchdog loss")?;
+    assert_eq!(harness.cli().args(["wait", &id]).status()?.code(), Some(0));
+    let request = harness.request(0)?;
+    assert_eq!(request["state"], "succeeded");
+    assert_eq!(
+        request["supervision_warning"],
+        "watchdog exited or its birth identity could not be verified; worker continued supervision"
+    );
+    observed(|| {
+        fs::read_to_string(&notification).is_ok_and(|text| {
+            text.lines().count() == 1 && text.contains(&format!("{id} succeeded 0"))
+        })
+    });
+    assert_eq!(fs::read_to_string(&notification)?.lines().count(), 1);
+    Ok(())
+}
+
+#[test]
 fn queued_cancel_never_runs_the_command() -> TestResult {
     let harness = Harness::new(0, 120000)?;
     let marker = harness.root.path().join("must-not-run");

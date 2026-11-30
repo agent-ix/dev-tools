@@ -125,6 +125,25 @@ enum Action {
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// Enqueue and return a request id while its detached supervisor runs.
+    Submit {
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        ticket: Option<String>,
+        #[arg(long, default_value_t = 1)]
+        units: u32,
+        #[arg(long)]
+        class: Option<String>,
+        /// Explicit total reservation and hard cap, e.g. 16GiB; policy bounded.
+        #[arg(long, value_parser = parse_memory)]
+        memory: Option<u64>,
+        /// Shell command run once at completion; receives request id, state, exit code.
+        #[arg(long)]
+        notify_command: Option<String>,
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
     /// Print a redacted JSON snapshot of capacity, requests and transitions.
     Status,
     /// Pause or resume admission without cancelling or reordering requests.
@@ -151,6 +170,8 @@ enum Action {
     },
     /// Reattach to an accepted request without submitting its command again.
     Wait { request: String },
+    #[command(hide = true)]
+    Notify { request: String },
     /// Remove terminal requests/events after the monitoring consumer saved them.
     Prune {
         #[arg(long)]
@@ -329,6 +350,7 @@ impl Action {
             self,
             Action::Status
                 | Action::Wait { .. }
+                | Action::Notify { .. }
                 | Action::Metrics { .. }
                 | Action::MetricsCollect
                 | Action::MetricsPublish { .. }
@@ -610,6 +632,67 @@ fn execute(cli: Cli) -> Result<i32> {
             let workers = runtime::spawn_worker(&store, &id)?.into_iter().collect();
             wait_and_report(&store, &id, workers)
         }
+        Action::Submit {
+            owner,
+            ticket,
+            units,
+            class,
+            memory,
+            notify_command,
+            command,
+        } => {
+            crate::cargo_home::check_command(&command)?;
+            if let Some(mut nested) = runtime::nested_command(&store, &command)? {
+                return Err(nested.exec().into());
+            }
+            let owner = owner.unwrap_or_else(default_owner);
+            let ticket = ticket.unwrap_or_else(default_ticket);
+            let class_name = class.as_deref().unwrap_or("periodic");
+            let priority = runtime::priority_for_class(&store, class_name)?;
+            let (_, config) = store.snapshot()?;
+            let notify_command = notify_command
+                .or_else(|| std::env::var("IX_BUILD_NOTIFY_COMMAND").ok())
+                .or(config.completion_notification_command);
+            if notify_command.as_ref().is_some_and(|command| {
+                command.trim().is_empty() || command.len() > 32_768 || command.contains('\0')
+            }) {
+                return Err(error::Error::new(
+                    error::ErrorCode::Request,
+                    "completion notification command must be nonempty and at most 32768 bytes",
+                ));
+            }
+            let id = runtime::enqueue_with_memory_and_notification(
+                &store,
+                &owner,
+                &ticket,
+                units,
+                priority,
+                Some(class_name),
+                &command,
+                memory,
+                notify_command.as_deref(),
+                true,
+            )?;
+            println!("request={}", id.0);
+            if let Err(error) = runtime::spawn_worker(&store, &id) {
+                eprintln!("ix-build: worker start deferred request={}: {error}", id.0);
+            }
+            if let Err(error) = scheduler::ensure(&store) {
+                eprintln!(
+                    "ix-build: scheduler start deferred request={}: {error}",
+                    id.0
+                );
+            }
+            if notify_command.is_some()
+                && let Err(error) = spawn_notification_waiter(&store, &id)
+            {
+                eprintln!(
+                    "ix-build: completion notification waiter not started request={}: {error}",
+                    id.0
+                );
+            }
+            Ok(0)
+        }
         Action::Status => {
             write_stdout(format_args!(
                 "{}\n",
@@ -667,6 +750,12 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Action::Wait { request } => wait_and_report(&store, &RequestId(request), Vec::new()),
+        Action::Notify { request } => {
+            let id = RequestId(request);
+            let _ = runtime::wait(&store, &id, Vec::new());
+            let _ = runtime::dispatch_completion_notification(&store, &id);
+            Ok(0)
+        }
         Action::Prune { exported_only } => {
             println!("{}", runtime::prune_exported(&store, exported_only)?);
             Ok(0)
@@ -734,6 +823,21 @@ fn wait_and_report(
         let _ = failure.emit(&store.path);
     }
     Ok(exit_code)
+}
+
+fn spawn_notification_waiter(store: &store::Store, id: &RequestId) -> Result<std::process::Child> {
+    Ok(Command::new(store.service_binary()?)
+        .arg("--state")
+        .arg(&store.path)
+        .arg("--config")
+        .arg(&store.config_path)
+        .arg("notify")
+        .arg(&id.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?)
 }
 
 fn valid_worktree_repository(repository: &str) -> bool {

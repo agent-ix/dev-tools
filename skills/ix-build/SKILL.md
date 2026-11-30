@@ -106,6 +106,17 @@ seconds. Queued workers and callers read notices, with a snapshot check at
 least every two seconds. Status reads an atomic snapshot without taking the
 state write lock. `wait` reattaches to an accepted request without enqueueing.
 
+Use `ix-build submit` when the caller should exit while the durable supervisor
+continues the build. It accepts the same admission options as `run` and prints
+`request=<id>` immediately. Run `ix-build wait <id>` in the background or set
+`--notify-command`; do not poll `status`. The notification shell command gets
+the request id, terminal state, and exit code as `$1`, `$2`, and `$3`. The flag
+overrides `IX_BUILD_NOTIFY_COMMAND`, which overrides the optional policy field
+`completion_notification_command`. Notification failures never change the
+build result. A user may configure, for example,
+`agent-msg send your-server:your-workspace:your-tab "Build $1: $2, exit $3"`;
+replace the placeholder with the intended lead address.
+
 The released busy-host rename uses the existing shared store and lock inodes.
 Run the normal installer while queued and running callers stay alive; it does
 not cancel work or require an idle queue. On every compatible upgrade, even

@@ -298,6 +298,7 @@ fn observe_with_clock(
                 processes.birth_identity_absent(root) && crate::process::group_absent(root.pid)
             });
         let abandoned_launch = command_absent
+            && !request.detached
             && request.client_pid_namespace == crate::process::pid_namespace()?
             && request
                 .client

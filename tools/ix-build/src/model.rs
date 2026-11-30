@@ -268,6 +268,9 @@ pub(crate) struct Request {
     pub client: Option<ProcessIdentity>,
     #[serde(default)]
     pub client_pid_namespace: Option<String>,
+    /// Request is independent of the submitting CLI process lifetime.
+    #[serde(default)]
+    pub detached: bool,
     #[serde(default)]
     pub telemetry: crate::telemetry::EventTelemetry,
     #[serde(default)]
@@ -350,6 +353,12 @@ pub(crate) struct Request {
     pub signal: Option<i32>,
     pub reason: Option<String>,
     pub command: Vec<String>,
+    /// User-configured command to run once after this request becomes terminal.
+    #[serde(default)]
+    pub completion_notification_command: Option<String>,
+    /// Durable at-most-once claim for the optional completion notification.
+    #[serde(default)]
+    pub completion_notification_claimed: bool,
     pub cwd: PathBuf,
 }
 

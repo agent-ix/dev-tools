@@ -327,6 +327,9 @@ pub struct Config {
     /// Real Cargo executable used by the optional PATH shim.
     #[serde(default)]
     pub real_cargo: Option<PathBuf>,
+    /// Optional shell command run after submitted requests reach a terminal state.
+    #[serde(default)]
+    pub completion_notification_command: Option<String>,
     /// Selects live available-memory admission or fixed lease accounting.
     #[serde(default)]
     pub memory_admission: MemoryAdmissionMode,
@@ -404,6 +407,7 @@ impl Default for Config {
             max_bytes: None,
             priority_classes,
             real_cargo: None,
+            completion_notification_command: None,
             memory_admission: MemoryAdmissionMode::LeaseAccounted,
             memory_budget_bytes,
             memory_reserve_per_job_bytes: 3_000_000_000,
@@ -688,6 +692,18 @@ impl Config {
         }
         if self.hold_ms == 0 {
             return Err(invalid("hold_ms", "must be positive"));
+        }
+        if self
+            .completion_notification_command
+            .as_ref()
+            .is_some_and(|command| {
+                command.trim().is_empty() || command.len() > 32_768 || command.contains('\0')
+            })
+        {
+            return Err(invalid(
+                "completion_notification_command",
+                "must be nonempty and at most 32768 bytes",
+            ));
         }
         if self.memory_sample_failure_limit == 0 {
             return Err(invalid("memory_sample_failure_limit", "must be positive"));

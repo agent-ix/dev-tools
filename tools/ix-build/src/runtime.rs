@@ -155,6 +155,24 @@ pub(crate) fn enqueue_with_memory(
     command: &[String],
     memory: Option<u64>,
 ) -> Result<RequestId> {
+    enqueue_with_memory_and_notification(
+        store, owner, ticket, units, priority, class, command, memory, None, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_with_memory_and_notification(
+    store: &Store,
+    owner: &str,
+    ticket: &str,
+    units: u32,
+    priority: u32,
+    class: Option<&str>,
+    command: &[String],
+    memory: Option<u64>,
+    completion_notification_command: Option<&str>,
+    detached: bool,
+) -> Result<RequestId> {
     if owner.is_empty()
         || owner.len() > 256
         || ticket.is_empty()
@@ -331,6 +349,7 @@ pub(crate) fn enqueue_with_memory(
                 telemetry: telemetry.clone(),
                 client: Some(Processes::self_identity()?),
                 client_pid_namespace: crate::process::pid_namespace()?,
+                detached,
                 supervision_detail: None,
                 memory_sample_failures: 0,
                 pid_namespace: crate::process::pid_namespace()?,
@@ -394,6 +413,9 @@ pub(crate) fn enqueue_with_memory(
                 signal: None,
                 reason: None,
                 command: command.to_vec(),
+                completion_notification_command: completion_notification_command
+                    .map(str::to_owned),
+                completion_notification_claimed: false,
                 cwd,
             });
             state.event(&id, config, now, clock)?;
@@ -2004,6 +2026,61 @@ pub(crate) fn wait_with_output(
     workers: Vec<Child>,
 ) -> Result<(i32, Option<String>)> {
     wait_inner(store, id, workers, true)
+}
+
+pub(crate) fn dispatch_completion_notification(store: &Store, id: &RequestId) -> Result<()> {
+    let notification = store.transaction(|state, _| {
+        let request = state.find_mut(id)?;
+        if !request.phase.terminal() || request.completion_notification_claimed {
+            return Ok(None);
+        }
+        let Some(command) = request.completion_notification_command.clone() else {
+            return Ok(None);
+        };
+        request.completion_notification_claimed = true;
+        let phase = match request.phase {
+            Phase::Succeeded => "succeeded",
+            Phase::Failed => "failed",
+            Phase::TimedOut => "timed_out",
+            Phase::Cancelled => "cancelled",
+            Phase::Queued | Phase::Running => return Ok(None),
+        };
+        let code = match request.phase {
+            Phase::Succeeded => 0,
+            Phase::TimedOut => 124,
+            Phase::Cancelled => 130,
+            Phase::Failed => request
+                .exit_code
+                .filter(|code| *code != 0)
+                .or_else(|| request.signal.map(|signal| 128_i32.saturating_add(signal)))
+                .unwrap_or(1),
+            Phase::Queued | Phase::Running => return Ok(None),
+        };
+        Ok(Some((command, phase, code)))
+    })?;
+    let Some((command, phase, code)) = notification else {
+        return Ok(());
+    };
+    let result = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .arg("ix-build-notify")
+        .arg(&id.0)
+        .arg(phase)
+        .arg(code.to_string())
+        .status();
+    match result {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "ix-build: completion notification failed request={} status={status}",
+            id.0
+        ),
+        Err(error) => eprintln!(
+            "ix-build: completion notification failed request={}: {error}",
+            id.0
+        ),
+    }
+    Ok(())
 }
 
 fn forward_output(
