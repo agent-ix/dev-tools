@@ -672,6 +672,98 @@
           ]
         }
       ]
+    },
+    {
+      "name": "FR-015-AC-3 daily compile savings and midnight-to-now total respect host and role filters",
+      "interval": "1h",
+      "input_series": [
+        {
+          "series": "ix_kache_hit_compile_seconds_total{host=\"host_a\",cache_role=\"client\",store=\"local\"}",
+          "values": "0+3600x48"
+        },
+        {
+          "series": "ix_kache_hit_compile_seconds_total{host=\"host_b\",cache_role=\"client\",store=\"local\"}",
+          "values": "0+7200x48"
+        },
+        {
+          "series": "ix_kache_hit_compile_seconds_total{host=\"host_c\",cache_role=\"server\",store=\"local\"}",
+          "values": "0+99999x48"
+        },
+        {
+          "series": "ix_build_cache_policy_info{host=\"host_a\",cache_role=\"client\"}",
+          "values": "1+0x48"
+        },
+        {
+          "series": "ix_build_cache_policy_info{host=\"host_b\",cache_role=\"client\"}",
+          "values": "1+0x48"
+        },
+        {
+          "series": "ix_build_cache_policy_info{host=\"host_c\",cache_role=\"server\"}",
+          "values": "1+0x48"
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "increase(ix_kache_hit_compile_seconds_total{host=~\".*\"}[1d]) and on(host) ix_build_cache_policy_info{cache_role=\"client\"}",
+          "eval_time": "36h",
+          "exp_samples": [
+            {
+              "labels": "{host=\"host_a\",cache_role=\"client\",store=\"local\"}",
+              "value": 86400
+            },
+            {
+              "labels": "{host=\"host_b\",cache_role=\"client\",store=\"local\"}",
+              "value": 172800
+            }
+          ]
+        },
+        {
+          "expr": "sum(increase(ix_kache_hit_compile_seconds_total{host=~\".*\"}[12h]) and on(host) ix_build_cache_policy_info{cache_role=\"client\"})",
+          "eval_time": "36h",
+          "exp_samples": [
+            {
+              "labels": "{}",
+              "value": 129600
+            }
+          ]
+        },
+        {
+          "expr": "sum(increase(ix_kache_hit_compile_seconds_total{host=~\"host_a\"}[12h]) and on(host) ix_build_cache_policy_info{cache_role=\"client\"})",
+          "eval_time": "36h",
+          "exp_samples": [
+            {
+              "labels": "{}",
+              "value": 43200
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FR-015-AC-3 compile savings handles counter resets before summing",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "ix_kache_hit_compile_seconds_total{host=\"host_a\"}",
+          "values": "100 160 0 60 120"
+        },
+        {
+          "series": "ix_build_cache_policy_info{host=\"host_a\",cache_role=\"client\"}",
+          "values": "1+0x4"
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "sum(increase(ix_kache_hit_compile_seconds_total{host=~\".*\"}[4m]) and on(host) ix_build_cache_policy_info{cache_role=\"client\"})",
+          "eval_time": "4m",
+          "exp_samples": [
+            {
+              "labels": "{}",
+              "value": 160
+            }
+          ]
+        }
+      ]
     }
   ]
 }
