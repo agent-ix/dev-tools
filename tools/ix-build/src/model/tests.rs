@@ -143,6 +143,7 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         telemetry: Default::default(),
         client: None,
         client_pid_namespace: None,
+        detached: false,
         supervision_detail: None,
         memory_sample_failures: 0,
         trace: Default::default(),
@@ -187,6 +188,8 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         signal: None,
         reason: None,
         command: vec!["/usr/bin/true".into()],
+        completion_notification_command: None,
+        completion_notification_claimed: false,
         cwd: PathBuf::from("/"),
     }
 }

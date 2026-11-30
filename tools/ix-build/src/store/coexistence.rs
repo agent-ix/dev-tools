@@ -106,6 +106,18 @@ impl Extensions {
             {
                 request.cache_intent = saved.cache_intent.clone();
             }
+            if let Some(saved) = versions
+                .iter()
+                .rev()
+                .find(|saved| same_request(request, saved))
+            {
+                request.detached |= saved.detached;
+                if request.completion_notification_command.is_none() {
+                    request.completion_notification_command =
+                        saved.completion_notification_command.clone();
+                }
+                request.completion_notification_claimed |= saved.completion_notification_claimed;
+            }
             if request.client.is_none()
                 && let Some(saved) = versions
                     .iter()
@@ -561,6 +573,37 @@ mod tests {
         let (state, _) = store.snapshot()?;
         assert_eq!(state.find(&id)?.client, expected);
         assert_eq!(state.find(&id)?.telemetry.repo, "stable-repo");
+        Ok(())
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-621.
+    #[test]
+    fn legacy_rewrite_preserves_detached_and_notification_metadata() -> Result<()> {
+        let (_root, store, id) = fixture()?;
+        store.transaction(|state, _| {
+            let request = state.find_mut(&id)?;
+            request.detached = true;
+            request.completion_notification_command = Some("exit 0".into());
+            request.completion_notification_claimed = true;
+            Ok(())
+        })?;
+        let mut legacy: State = serde_json::from_slice(&fs::read(store.path.join("state.json"))?)?;
+        let request = legacy.find_mut(&id)?;
+        request.detached = false;
+        request.completion_notification_command = None;
+        request.completion_notification_claimed = false;
+        fs::write(
+            store.path.join("state.json"),
+            ix_build::wire::persistence::to_vec(&legacy)?,
+        )?;
+        let (state, _) = store.snapshot()?;
+        let request = state.find(&id)?;
+        assert!(request.detached);
+        assert_eq!(
+            request.completion_notification_command.as_deref(),
+            Some("exit 0")
+        );
+        assert!(request.completion_notification_claimed);
         Ok(())
     }
 }

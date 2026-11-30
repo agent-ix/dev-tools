@@ -37,5 +37,6 @@
     "arch-test": 2,
     "kani": 0
   },
-  "real_cargo": null
+  "real_cargo": null,
+  "completion_notification_command": null
 }

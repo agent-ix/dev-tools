@@ -232,6 +232,27 @@ an atomic snapshot and remains available while a writer holds that lock.
 `wait` attaches to an existing request and returns its recorded exit status.
 It preserves the request id and queue age.
 
+Use `submit` when the caller should exit while the build continues. It accepts
+the same admission options as `run` and prints `request=<id>` immediately.
+Wait for the result in the background, or configure a completion command; do
+not poll `status`:
+
+```sh
+request_id=$(ix-build submit --class point -- cargo test -p package-name | sed 's/^request=//')
+ix-build wait "$request_id" >build.log 2>&1 &
+```
+
+`submit --notify-command '<shell command>'` runs the configured command once
+after completion. It receives the request id, terminal state, and exit code as
+`$1`, `$2`, and `$3`. Without the flag, `IX_BUILD_NOTIFY_COMMAND` takes
+precedence over the policy's optional `completion_notification_command`.
+Notification failures do not change the build result. For example, configure
+this command only after replacing the address with your own lead address:
+
+```sh
+ix-build submit --notify-command 'agent-msg send your-server:your-workspace:your-tab "Build $1: $2, exit $3"' -- cargo test -p package-name
+```
+
 In the default `lease_accounted` mode, Cargo leases reserve the resolved
 parallelism times `memory_reserve_per_job_bytes` (default 3 GB) against the
 host budget. Their enforced hard cap uses `memory_limit_per_job_bytes`

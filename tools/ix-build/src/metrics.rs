@@ -498,6 +498,7 @@ pub(crate) mod tests {
             cache_intent: Default::default(),
             client: None,
             client_pid_namespace: None,
+            detached: false,
             telemetry: Default::default(),
             supervision_detail: None,
             memory_sample_failures: 0,
@@ -543,6 +544,8 @@ pub(crate) mod tests {
             signal: None,
             reason: None,
             command: Vec::new(),
+            completion_notification_command: None,
+            completion_notification_claimed: false,
             cwd: "/tmp".into(),
         }
     }
@@ -644,6 +647,7 @@ pub(crate) mod tests {
             cache_intent: Default::default(),
             client: None,
             client_pid_namespace: None,
+            detached: false,
             telemetry: Default::default(),
             supervision_detail: None,
             memory_sample_failures: 0,
@@ -689,6 +693,8 @@ pub(crate) mod tests {
             signal: None,
             reason: Some("private-reason".to_owned()),
             command: vec!["private-command".to_owned()],
+            completion_notification_command: None,
+            completion_notification_claimed: false,
             cwd: "/private".into(),
         };
         request.cwd = "/PRIVATE-WORKDIR".into();
