@@ -409,7 +409,7 @@
           "sort": "desc"
         }
       },
-      "description": "One bar is the total reported compiler time saved across selected hosts and cache roles for a completed day. The query evaluates at midnight in the dashboard timezone with a one-day step; each bar extends backward from that midnight over the day it totals. Hover timestamps mark the end of the day. The top stat shows today so far separately. Counter resets are handled per series before summing; missing observations remain missing. The default view shows the past week; an absolute dashboard range overrides the panel range.",
+      "description": "One bar is the total reported compiler time saved across selected hosts and cache roles in a separate 24-hour bucket. The one-day query step aligns to midnight using the dashboard timezone offset at the end of the selected range. Each bar extends backward from its endpoint over the day it totals; hover timestamps mark that endpoint. Across daylight-saving changes, older bucket edges can shift one hour from local midnight because Prometheus days are fixed 24-hour durations. The top stat shows today since local midnight separately. Counter resets are handled per series before summing; missing observations remain missing. The default view shows the past week; an absolute dashboard range overrides the panel range.",
       "timeFrom": "now-7d/d",
       "interval": "1d"
     },
