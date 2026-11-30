@@ -588,6 +588,98 @@ mod tests {
         Ok((root, store, id))
     }
 
+    /// Trace: FR-005-AC-4.
+    #[test]
+    fn worker_tick_repair_requires_every_registration_fence_and_never_replaces_ticks() -> Result<()>
+    {
+        let (_root, store, id) = fixture()?;
+        let (mut state, _) = store.snapshot()?;
+        let worker = crate::model::ProcessIdentity {
+            pid: 41,
+            started_seconds: 7,
+            started_ticks: None,
+        };
+        let request = state.find_mut(&id)?;
+        request.worker = Some(worker.clone());
+        request.worker_generation = 1;
+        request.pid_namespace = Some("pid:[fixture]".into());
+        let claim = WorkerClaim {
+            protocol: 2,
+            store_id: state.store_id.clone(),
+            request_id: id.clone(),
+            generation: 1,
+            launcher: worker.clone(),
+            pid_namespace: Some("pid:[fixture]".into()),
+            worker: Some(crate::model::ProcessIdentity {
+                started_ticks: Some(701),
+                ..worker
+            }),
+        };
+        for changed in [
+            "none",
+            "protocol",
+            "store",
+            "request",
+            "generation",
+            "namespace",
+            "pid",
+            "seconds",
+            "absent",
+            "ticks",
+        ] {
+            let mut candidate: State = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
+            let mut saved = claim.clone();
+            match changed {
+                "protocol" => saved.protocol = 3,
+                "store" => saved.store_id = "other".into(),
+                "request" => saved.request_id.0 = "other".into(),
+                "generation" => saved.generation += 1,
+                "namespace" => saved.pid_namespace = None,
+                "absent" => saved.worker = None,
+                "pid" | "seconds" => {
+                    let identity = saved
+                        .worker
+                        .as_mut()
+                        .ok_or_else(|| Error::new(ErrorCode::State, "missing worker"))?;
+                    if changed == "pid" {
+                        identity.pid += 1;
+                    } else {
+                        identity.started_seconds += 1;
+                    }
+                }
+                "ticks" => {
+                    candidate
+                        .find_mut(&id)?
+                        .worker
+                        .as_mut()
+                        .ok_or_else(|| Error::new(ErrorCode::State, "missing worker"))?
+                        .started_ticks = Some(999)
+                }
+                _ => {}
+            }
+            // Keep the expected path even when the payload names another request.
+            store.write_atomic(
+                &format!("{}.launch.json", id.0),
+                &serde_json::to_vec(&saved)?,
+            )?;
+            store.restore_worker_ticks(&mut candidate)?;
+            assert_eq!(
+                candidate
+                    .find(&id)?
+                    .worker
+                    .as_ref()
+                    .and_then(|w| w.started_ticks),
+                match changed {
+                    "none" => Some(701),
+                    "ticks" => Some(999),
+                    _ => None,
+                },
+                "{changed}"
+            );
+        }
+        Ok(())
+    }
+
     /// Trace: FR-005-AC-4. Provenance: SWM-436.
     #[test]
     fn pending_generation_cannot_replace_committed_metadata_before_base_publication() -> Result<()>
