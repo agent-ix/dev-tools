@@ -16,6 +16,7 @@ use crate::process::{IdentityState, Processes, group_absent};
 use crate::runtime::{clock_ms, now_ms};
 use crate::store::Store;
 
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 pub(crate) fn launch(
     store: &Store,
     id: &RequestId,
@@ -28,7 +29,7 @@ pub(crate) fn launch(
         let ready = match store.transaction(|state, config| {
             let request = state.find_mut(id)?;
             if request.phase != Phase::Running
-                || request.worker.as_ref() != Some(worker)
+                || !crate::process::same_process(request.worker.as_ref(), Some(worker))
                 || request.worker_generation != generation
             {
                 return Err(Error::new(
@@ -103,6 +104,7 @@ fn startup_command(store: &Store, id: &RequestId, generation: u64) -> Result<Com
     Ok(command)
 }
 
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 pub(crate) fn run(store: &Store, id: &RequestId, generation: u64) -> Result<()> {
     let policy = Config::read(&store.config_path)?;
     let ignored = Arc::new(AtomicBool::new(false));
@@ -125,7 +127,7 @@ pub(crate) fn run(store: &Store, id: &RequestId, generation: u64) -> Result<()> 
     let registered = store.transaction(|state, _| {
         let request = state.find_mut(id)?;
         if request.phase != Phase::Running
-            || request.worker.as_ref() != Some(&worker)
+            || !crate::process::same_process(request.worker.as_ref(), Some(&worker))
             || request.worker_generation != generation
             || request.watchdog.is_some()
         {
@@ -145,7 +147,7 @@ pub(crate) fn run(store: &Store, id: &RequestId, generation: u64) -> Result<()> 
             let request = state.find_mut(id)?;
             if request.phase == Phase::Running
                 && request.worker_generation == generation
-                && request.watchdog.as_ref() == Some(&identity)
+                && crate::process::same_process(request.watchdog.as_ref(), Some(&identity))
             {
                 request.reason = Some("supervision_lost".to_owned());
                 request.supervision_detail = Some(error.message.to_string());
@@ -216,6 +218,7 @@ fn observe_at(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn observe_with_clock(
     store: &Store,
     id: &RequestId,
@@ -230,9 +233,9 @@ fn observe_with_clock(
         let processes = read_processes();
         let request = state.find_mut(id)?;
         if request.phase.terminal()
-            || request.worker.as_ref() != Some(worker)
+            || !crate::process::same_process(request.worker.as_ref(), Some(worker))
             || request.worker_generation != generation
-            || request.watchdog.as_ref() != Some(watchdog)
+            || !crate::process::same_process(request.watchdog.as_ref(), Some(watchdog))
         {
             return Ok(Decision::Done);
         }

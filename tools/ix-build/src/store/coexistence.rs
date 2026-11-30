@@ -22,7 +22,7 @@ pub(super) struct Extensions {
     requests: BTreeMap<String, Vec<Request>>,
     events: BTreeMap<String, Vec<Event>>,
 }
-fn same_request(left: &Request, right: &Request) -> bool {
+pub(super) fn same_request(left: &Request, right: &Request) -> bool {
     left.id == right.id
         && left.sequence == right.sequence
         && left.enqueued_at_ms == right.enqueued_at_ms
@@ -32,11 +32,11 @@ fn same_request(left: &Request, right: &Request) -> bool {
         && left.command == right.command
         && left.cwd == right.cwd
 }
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn same_worker(left: &Request, right: &Request) -> bool {
     same_request(left, right)
         && left.worker_generation == right.worker_generation
-        && left.worker.as_ref().map(|p| (p.pid, p.started_seconds))
-            == right.worker.as_ref().map(|p| (p.pid, p.started_seconds))
+        && crate::process::same_process(left.worker.as_ref(), right.worker.as_ref())
 }
 fn same_outcome(left: &Request, right: &Request) -> bool {
     left.phase == right.phase
@@ -90,6 +90,7 @@ impl Extensions {
         }
         Ok(value)
     }
+    /// Implements: FR-005-AC-4. Provenance: SWM-622.
     pub(super) fn apply(&self, state: &mut State) {
         let mut history = self.memory_history.clone();
         history.confirm(&state.requests);
@@ -150,11 +151,7 @@ impl Extensions {
             request.peak_rss_bytes = request.peak_rss_bytes.max(saved.peak_rss_bytes);
             if let (Some(current), Some(previous)) =
                 (&mut request.lease_record, &saved.lease_record)
-                && current.command.as_ref().map(|p| (p.pid, p.started_seconds))
-                    == previous
-                        .command
-                        .as_ref()
-                        .map(|p| (p.pid, p.started_seconds))
+                && crate::process::same_process(current.command.as_ref(), previous.command.as_ref())
             {
                 if current.cache_wrapper.is_none() {
                     current.cache_wrapper = previous.cache_wrapper.clone();

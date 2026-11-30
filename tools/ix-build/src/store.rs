@@ -11,6 +11,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::model::{RequestId, RequestNotice, State, WorkerClaim};
 use crate::process::{IdentityState, Processes};
 
+mod birth_tokens;
 mod coexistence;
 
 pub(crate) const READER_VERSION: u32 = 3;
@@ -344,8 +345,12 @@ impl Store {
         if self.coexisting()? {
             return Ok(());
         }
+        let mut snapshot_state = serde_json::to_value(state)?;
+        if let Some(previous) = self.read_member::<serde_json::Value>("state.json", STATE_LIMIT)? {
+            birth_tokens::preserve(&previous, &mut snapshot_state)?;
+        }
         let snapshot = Snapshot {
-            state,
+            state: &snapshot_state,
             metrics: &state.metrics,
             source_state: FileStamp::read(&self.path.join("state.json"))?,
             source_metrics: FileStamp::read(&self.path.join(self.metrics_file()?)).ok(),
@@ -406,6 +411,7 @@ impl Store {
         )
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-622.
     pub(crate) fn transaction_with_clock<T>(
         &self,
         mut read_clock: impl FnMut() -> Result<(u64, u64)>,
@@ -555,7 +561,7 @@ impl Store {
                     matches!(claim.protocol, 1 | 2)
                         && claim.store_id == store_id
                         && claim.generation == request.worker_generation
-                        && claim.worker.as_ref() == Some(worker)
+                        && crate::process::same_process(claim.worker.as_ref(), Some(worker))
                 }) && matches!(
                     self.try_lock_member(&format!("{}.spawn.lock", request.id.0)),
                     Ok(None)
@@ -661,7 +667,30 @@ impl Store {
         Ok(output)
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-622.
     pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        let preserved;
+        let bytes = if matches!(name, "state.json" | "state-v2.json")
+            && let Some(previous) = self.read_member::<serde_json::Value>(name, STATE_LIMIT * 2)?
+        {
+            let mut current: serde_json::Value = serde_json::from_slice(bytes)?;
+            birth_tokens::preserve(&previous, &mut current)?;
+            preserved = serde_json::to_vec(&current)?;
+            preserved.as_slice()
+        } else {
+            bytes
+        };
+        let limit = match name {
+            "state.json" => Some(STATE_LIMIT),
+            "state-v2.json" => Some(STATE_LIMIT * 2),
+            _ => None,
+        };
+        if limit.is_some_and(|limit| u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit) {
+            return Err(Error::new(
+                ErrorCode::State,
+                "preserved state exceeds size limit",
+            ));
+        }
         // Notifications can be repaired concurrently with a canonical commit.
         // Each publication needs its own temporary inode before atomic rename.
         let next = format!("{name}.{}.next", random_id()?);

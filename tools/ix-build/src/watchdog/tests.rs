@@ -10,6 +10,8 @@ fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {
     for (control, done) in [
         ("orphan", true),
         ("live-client", false),
+        ("drifted-live-client", !cfg!(target_os = "linux")),
+        ("reused-client", true),
         ("live-command", false),
         ("launched-orphan", true),
         ("successful-command", true),
@@ -84,11 +86,18 @@ fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {
                         vec![id.0.clone(), "watchdog".into()],
                     ),
                 ];
-                if control == "live-client" {
+                if matches!(
+                    control,
+                    "live-client" | "drifted-live-client" | "reused-client"
+                ) {
                     rows.push((
                         ProcessIdentity {
                             pid: 2_000_000_000,
-                            started_seconds: 1,
+                            started_seconds: match control {
+                                "drifted-live-client" => 2,
+                                "reused-client" => 3,
+                                _ => 1,
+                            },
                         },
                         2_000_000_000,
                         vec!["caller".into()],
@@ -572,5 +581,96 @@ fn moved_live_command_with_no_readable_memory_still_exhausts_failure_limit() -> 
         "{error}"
     );
     assert!(error.message.contains("pid=4294967295"), "{error}");
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-622.
+#[cfg(target_os = "linux")]
+#[test]
+fn birth_drift_does_not_exhaust_watchdog_memory_samples() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let policy = root.path().join("policy.json");
+    std::fs::write(&policy, include_bytes!("../../policy.example.json"))?;
+    let store = Store::open(&root.path().join("state"), &policy)?;
+    let id = crate::runtime::enqueue(&store, "owner", "SWM-622", 1, 0, None, &["cargo".into()])?;
+    let worker = ProcessIdentity {
+        pid: 10_000,
+        started_seconds: 100,
+    };
+    let watchdog = ProcessIdentity {
+        pid: 20_000,
+        started_seconds: 100,
+    };
+    let command = ProcessIdentity {
+        pid: std::process::id(),
+        started_seconds: 100,
+    };
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.worker = Some(worker.clone());
+        request.worker_generation = 1;
+        request.watchdog = Some(watchdog.clone());
+        request.phase = Phase::Running;
+        request.started_at_ms = Some(50);
+        request.started_clock_ms = Some(50);
+        request.command_started_clock_ms = Some(50);
+        request.memory_cap_bytes = Some(u64::MAX);
+        request.lease_record = Some(crate::model::LeaseRecord {
+            command: Some(command.clone()),
+            memory_enforcement: MemoryEnforcement::RssWatchdog,
+            ..Default::default()
+        });
+        Ok(())
+    })?;
+    for poll in 0..9 {
+        let decision = observe_at(
+            &store,
+            &id,
+            1,
+            &worker,
+            &watchdog,
+            100 + poll,
+            100 + poll,
+            || {
+                Processes::test_snapshot([
+                    (
+                        worker.clone(),
+                        worker.pid,
+                        vec![id.0.clone(), "worker".into()],
+                    ),
+                    (
+                        watchdog.clone(),
+                        watchdog.pid,
+                        vec![id.0.clone(), "watchdog".into()],
+                    ),
+                    (
+                        ProcessIdentity {
+                            started_seconds: 101,
+                            ..command.clone()
+                        },
+                        watchdog.pid,
+                        vec!["command".into()],
+                    ),
+                ])
+            },
+            |_| Ok(false),
+        )?;
+        assert!(
+            matches!(decision, Decision::Observe { stop: false, .. }),
+            "poll {poll}"
+        );
+    }
+    let (state, _) = store.snapshot()?;
+    let request = state.find(&id)?;
+    assert_eq!(request.phase, Phase::Running);
+    assert_eq!(request.stop, None);
+    assert_eq!(request.memory_sample_failures, 0);
+    assert!(
+        request
+            .lease_record
+            .as_ref()
+            .and_then(|r| r.latest_memory_sample.as_ref())
+            .is_some()
+    );
     Ok(())
 }

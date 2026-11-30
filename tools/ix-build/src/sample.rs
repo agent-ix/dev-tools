@@ -163,6 +163,7 @@ pub(crate) fn lease_health(state: &crate::model::State) -> Option<(usize, usize)
         .collect();
     lease_health_from_processes(state, &rows, namespace.as_deref())
 }
+/// Implements: FR-015-AC-15. Provenance: SWM-622.
 fn lease_health_from_processes(
     state: &crate::model::State,
     rows: &[ProcessRecord],
@@ -191,7 +192,10 @@ fn lease_health_from_processes(
                 .filter_map(|l| l.command.as_ref()),
         ) {
             if by_pid.get(&identity.pid).is_some_and(|r| {
-                r.state != 'Z' && r.start_time == identity.started_seconds.to_string()
+                r.state != 'Z'
+                    && r.start_time.parse::<u64>().is_ok_and(|observed| {
+                        crate::process::same_birth_second(identity.started_seconds, observed)
+                    })
             }) {
                 roots.insert(identity.pid);
                 present = true;
@@ -2018,6 +2022,32 @@ mod lease_tests {
     use super::*;
     use crate::metrics::tests::{request, state};
     use crate::model::{LeaseRecord, Phase, ProcessIdentity};
+    /// Trace: FR-015-AC-15. Provenance: SWM-622.
+    #[test]
+    fn telemetry_birth_drift_is_platform_bounded() {
+        let mut running = request(1, "owner".into(), Phase::Running);
+        running.worker = Some(ProcessIdentity {
+            pid: 10,
+            started_seconds: 100,
+        });
+        let state = state(vec![running]);
+        for birth in [99, 100, 101, 102] {
+            let rows = [ProcessRecord {
+                pid: 10,
+                parent_pid: 1,
+                process_group_id: 10,
+                start_time: birth.to_string(),
+                state: 'S',
+                uid: None,
+                arguments: vec!["cargo".into()],
+            }];
+            let matches = birth == 100 || (cfg!(target_os = "linux") && birth != 102);
+            assert_eq!(
+                lease_health_from_processes(&state, &rows, None),
+                Some((usize::from(!matches), usize::from(!matches)))
+            );
+        }
+    }
     /// Trace: FR-015-AC-15
     #[test]
     fn telemetry_unleased_compilers_exclude_verified_lease_descendants_and_reused_pids() {
@@ -2048,7 +2078,7 @@ mod lease_tests {
             row(11, 10, 7, "rustc"),
             row(20, 1, 7, "rustc"),
             row(30, 1, 7, "rustc-wrapper"),
-            row(40, 1, 9, "rustc"),
+            row(40, 1, 10, "rustc"),
         ];
         assert_eq!(
             lease_health_from_processes(&state(vec![running, missing]), &rows, None),

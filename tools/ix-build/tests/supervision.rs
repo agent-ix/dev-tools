@@ -3092,3 +3092,112 @@ fn cancel_prints_group_gone_only_after_terminal_cancelled_state() -> TestResult 
     assert_eq!(complete(&mut child)?.code(), Some(130));
     Ok(())
 }
+
+/// Trace: FR-005-AC-4. Provenance: SWM-622.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires IX_BUILD_COMPAT_BINARY pointing to a released ix-build binary"]
+fn mixed_version_writers_preserve_active_and_queued_commands() -> TestResult {
+    let released =
+        PathBuf::from(std::env::var_os("IX_BUILD_COMPAT_BINARY").ok_or("compat binary missing")?);
+    for coexisting in [false, true] {
+        for (first, second) in [
+            (released.clone(), smoke_binary()),
+            (smoke_binary(), released.clone()),
+        ] {
+            let harness = Harness::new(1, 120_000)?;
+            let start = |binary: &Path,
+                         marker: &Path,
+                         release: &Path|
+             -> Result<Child, Box<dyn std::error::Error>> {
+                Ok(Command::new(binary)
+                    .arg("--state")
+                    .arg(&harness.state)
+                    .arg("--config")
+                    .arg(&harness.config)
+                    .args(["run", "--owner", "fixture", "--ticket", "SWM-622", "--"])
+                    .arg(std::env::current_exe()?)
+                    .args(["--exact", "subprocess_fixture", "--ignored", "--nocapture"])
+                    .env("IX_BUILD_FIXTURE_MODE", "block")
+                    .env("IX_BUILD_FIXTURE_MARKER", marker)
+                    .env("IX_BUILD_FIXTURE_RELEASE", release)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()?)
+            };
+            let marker1 = harness.root.path().join("first");
+            let release1 = harness.root.path().join("release-first");
+            let marker2 = harness.root.path().join("second");
+            let release2 = harness.root.path().join("release-second");
+            let mut child1 = start(&first, &marker1, &release1)?;
+            observed(|| marker1.exists());
+            if coexisting {
+                // Establish the already-deployed coexistence shape under its lock,
+                // using the real running writer's records rather than synthesized identities.
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(harness.state.join("lock"))?;
+                lock.lock()?;
+                let state = harness.persisted()?;
+                let requests: serde_json::Map<String, Value> = state["requests"]
+                    .as_array()
+                    .ok_or("requests absent")?
+                    .iter()
+                    .map(|r| Ok((r["id"].as_str().ok_or("id absent")?.to_owned(), json!([r]))))
+                    .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+                let events: serde_json::Map<String, Value> = state["events"]
+                    .as_array()
+                    .ok_or("events absent")?
+                    .iter()
+                    .map(|e| {
+                        Ok((
+                            e["event_id"].as_str().ok_or("event id absent")?.to_owned(),
+                            json!([e]),
+                        ))
+                    })
+                    .collect::<Result<_, Box<dyn std::error::Error>>>()?;
+                fs::copy(
+                    harness.state.join("metrics.json"),
+                    harness.state.join("metrics-v2.json"),
+                )?;
+                fs::write(
+                    harness.state.join("state-v2.json"),
+                    serde_json::to_vec(&json!({
+                        "schema_version":1,"store_id":state["store_id"],"requests":requests,"events":events
+                    }))?,
+                )?;
+                fs::write(
+                    harness.state.join("coexistence.json"),
+                    serde_json::to_vec(&json!({
+                        "schema_version":1,"store_id":state["store_id"],"baseline_event_sequence":0
+                    }))?,
+                )?;
+                drop(lock);
+            }
+            let mut child2 = start(&second, &marker2, &release2)?;
+            observed(|| {
+                harness
+                    .report()
+                    .is_ok_and(|r| r["requests"].as_array().is_some_and(|v| v.len() == 2))
+            });
+            let report = harness.report()?;
+            assert!(
+                !serde_json::to_string(&report)?.contains("legacy_worker_requires_reattach"),
+                "{report}"
+            );
+            fs::write(&release1, "release")?;
+            assert!(complete(&mut child1)?.success());
+            observed(|| marker2.exists());
+            fs::write(&release2, "release")?;
+            assert!(complete(&mut child2)?.success());
+            let report = harness.report()?;
+            assert_eq!(report["used_units"], 0);
+            for request in report["requests"].as_array().ok_or("missing requests")? {
+                assert_eq!(request["state"], "succeeded", "{request}");
+                assert!(request["code"].is_null(), "{request}");
+            }
+        }
+    }
+    Ok(())
+}
