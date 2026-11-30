@@ -1694,7 +1694,7 @@ fn concurrent_clients_never_duplicate_a_lease_and_run_in_fifo_order() -> TestRes
     Ok(())
 }
 
-/// Trace: FR-005-AC-4
+/// Trace: FR-005-AC-7
 #[test]
 fn submitted_command_survives_caller_exit_waits_with_real_code_and_notifies_once() -> TestResult {
     let harness = Harness::new(1, 30_000)?;
@@ -1759,11 +1759,29 @@ fn submitted_cancel_runs_one_notification_and_notification_failure_is_harmless()
             .request(0)
             .is_ok_and(|request| request["state"] == "running")
     });
-    assert!(harness.cli().args(["cancel", &id]).status()?.success());
+    observed(|| {
+        harness
+            .persisted()
+            .is_ok_and(|state| state["requests"][0]["lease_record"]["command"]["pid"].is_u64())
+    });
+    let command_pid = i32::try_from(
+        harness.persisted()?["requests"][0]["lease_record"]["command"]["pid"]
+            .as_u64()
+            .ok_or("command PID missing")?,
+    )?;
+    let cancelled = harness.cli().args(["cancel", &id]).output()?;
+    assert!(cancelled.status.success());
+    assert!(String::from_utf8_lossy(&cancelled.stdout).contains("cancelled: group gone"));
+    assert_eq!(
+        kill(Pid::from_raw(command_pid), None),
+        Err(nix::errno::Errno::ESRCH)
+    );
     assert_eq!(
         harness.cli().args(["wait", &id]).status()?.code(),
         Some(130)
     );
+    assert_eq!(harness.request(0)?["state"], "cancelled");
+    assert_eq!(harness.report()?["used_units"], 0);
     observed(|| {
         fs::read_to_string(&notification).is_ok_and(|text| {
             text.lines().count() == 1 && text.contains(&format!("{id} cancelled 130"))
@@ -1797,6 +1815,7 @@ fn submitted_cancel_runs_one_notification_and_notification_failure_is_harmless()
     Ok(())
 }
 
+/// Trace: FR-005-AC-4
 #[test]
 fn submitted_watchdog_failure_still_notifies_once() -> TestResult {
     let harness = Harness::new(1, 30_000)?;
