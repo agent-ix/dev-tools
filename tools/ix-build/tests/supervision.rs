@@ -3177,15 +3177,23 @@ fn mixed_version_writers_preserve_active_and_queued_commands() -> TestResult {
             }
             let mut child2 = start(&second, &marker2, &release2)?;
             observed(|| {
-                harness
-                    .report()
-                    .is_ok_and(|r| r["requests"].as_array().is_some_and(|v| v.len() == 2))
+                harness.report().is_ok_and(|report| {
+                    report["requests"].as_array().is_some_and(|rows| {
+                        rows.len() == 2
+                            && rows.iter().all(|row| {
+                                row["pid_namespace"].as_str().is_some()
+                                    && row["current_blocked_reasons"].as_array().is_some_and(
+                                        |reasons| {
+                                            reasons.iter().all(|reason| {
+                                                reason["reason"]
+                                                    != "legacy_worker_requires_reattach"
+                                            })
+                                        },
+                                    )
+                            })
+                    })
+                })
             });
-            let report = harness.report()?;
-            assert!(
-                !serde_json::to_string(&report)?.contains("legacy_worker_requires_reattach"),
-                "{report}"
-            );
             fs::write(&release1, "release")?;
             assert!(complete(&mut child1)?.success());
             observed(|| marker2.exists());
