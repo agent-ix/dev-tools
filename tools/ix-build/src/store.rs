@@ -191,6 +191,18 @@ impl Store {
     }
 
     pub(crate) fn write_claim(&self, claim: &WorkerClaim) -> Result<()> {
+        if self.coexisting()? {
+            // Publish extensions first; a crash cannot apply them to a different
+            // canonical claim because the reader checks every legacy fence.
+            self.write_atomic(
+                &format!("{}.launch-v2.json", claim.request_id.0),
+                &serde_json::to_vec(claim)?,
+            )?;
+            return self.write_atomic(
+                &format!("{}.launch.json", claim.request_id.0),
+                &ix_build::wire::persistence::to_vec(claim)?,
+            );
+        }
         self.write_atomic(
             &format!("{}.launch.json", claim.request_id.0),
             &serde_json::to_vec(claim)?,
@@ -198,7 +210,28 @@ impl Store {
     }
 
     pub(crate) fn claim(&self, id: &RequestId) -> Result<Option<WorkerClaim>> {
-        self.read_member(&format!("{}.launch.json", id.0), 16_384)
+        let Some(mut claim) =
+            self.read_member::<WorkerClaim>(&format!("{}.launch.json", id.0), 16_384)?
+        else {
+            return Ok(None);
+        };
+        if self.coexisting()?
+            && let Some(saved) =
+                self.read_member::<WorkerClaim>(&format!("{}.launch-v2.json", id.0), 16_384)?
+            && claim.protocol == saved.protocol
+            && claim.store_id == saved.store_id
+            && claim.request_id == saved.request_id
+            && claim.generation == saved.generation
+            && claim.pid_namespace == saved.pid_namespace
+            && claim.launcher.legacy_eq(&saved.launcher)
+            && coexistence::same_legacy_identity(&claim.worker, &saved.worker)
+        {
+            claim.launcher.restore_ticks_from(&saved.launcher);
+            if let (Some(current), Some(previous)) = (&mut claim.worker, &saved.worker) {
+                current.restore_ticks_from(previous);
+            }
+        }
+        Ok(Some(claim))
     }
 
     pub(crate) fn notice(&self, id: &RequestId) -> Result<Option<RequestNotice>> {
@@ -681,7 +714,8 @@ impl Store {
                     | "state-v2.json"
                     | "metrics-v2.json"
                     | "coexistence.json"
-            ) || name.ends_with(".launch.json");
+            ) || name.ends_with(".launch.json")
+                || name.ends_with(".launch-v2.json");
             if durable {
                 file.sync_all()?;
             }

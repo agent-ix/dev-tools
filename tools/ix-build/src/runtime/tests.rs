@@ -6,6 +6,32 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-3, FR-005-AC-4. Provenance: SWM-622.
+#[test]
+fn swm622_kani_and_arch_test_enqueue_roundtrip_without_prior_failure() -> Result<()> {
+    for class in ["kani", "arch-test"] {
+        let root = tempfile::tempdir()?;
+        let store = store(root.path())?;
+        let mut config = Config::read(&store.config_path)?;
+        config.priority_classes.insert(class.into(), 1);
+        std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+        let id = enqueue(
+            &store,
+            "test:team:lead",
+            "SWM-622",
+            1,
+            1,
+            Some(class),
+            &["true".into()],
+        )?;
+        let (state, _) = store.snapshot()?;
+        assert_eq!(state.find(&id)?.class, class);
+        assert_eq!(state.find(&id)?.phase, Phase::Queued);
+        assert_eq!(state.requests.len(), 1);
+    }
+    Ok(())
+}
+
 /// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-601.
 #[test]
 fn status_reports_max_wait_countdown_and_reservation_position() -> Result<()> {
@@ -74,6 +100,7 @@ fn status_reports_worker_readiness_until_matching_claim_is_registered() -> Resul
     let worker = ProcessIdentity {
         pid: 123,
         started_seconds: 7,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
@@ -523,7 +550,7 @@ fn owned_oom_result_does_not_invent_a_memory_events_counter() -> Result<()> {
             request.memory_cap_bytes = Some(67_108_864);
             request.memory_limit_key = Some("policy.memory_limit_per_job_bytes*parallelism".into());
             request.measured_memory_bytes = Some(12_345_678);
-            request.watchdog = Some(ProcessIdentity {pid:42,started_seconds:7});
+            request.watchdog = Some(ProcessIdentity {pid:42,started_seconds:7,started_ticks:None});
             request.lease_record = Some(LeaseRecord {memory_scope:scope.map(str::to_owned),memory_enforcement:MemoryEnforcement::SystemdScope,..Default::default()});
             record_scope_oom(request, Some(MemoryEnforcement::SystemdScope), count, result);
             state.finish(&id, Completion {signal:Some(9),..Completion::default()}, config, now_ms()?, clock_ms()?)?;
@@ -709,6 +736,7 @@ fn owned_exit_result_corrects_an_orphan_inference_without_losing_success() -> Re
         let worker = ProcessIdentity {
             pid: 2_000_000_000,
             started_seconds: 1,
+            started_ticks: None,
         };
         let fence = claim_worker(&store, &id, &worker)?
             .ok_or_else(|| Error::new(ErrorCode::State, "no claim"))?;
@@ -798,6 +826,7 @@ fn explicit_memory_is_reserved_enforced_bounded_and_budget_authoritative() -> Re
         state.find_mut(&first)?.worker = Some(ProcessIdentity {
             pid: 2_000_000_000,
             started_seconds: 1,
+            started_ticks: None,
         });
         state.find_mut(&first)?.worker_generation = 1;
         state.find_mut(&first)?.started_at_ms = Some(now_ms()?);
@@ -806,6 +835,7 @@ fn explicit_memory_is_reserved_enforced_bounded_and_budget_authoritative() -> Re
         state.find_mut(&second)?.worker = Some(ProcessIdentity {
             pid: 2_000_000_001,
             started_seconds: 1,
+            started_ticks: None,
         });
         state.find_mut(&second)?.worker_generation = 1;
         state.find_mut(&second)?.started_at_ms = Some(now_ms()?);
@@ -1142,6 +1172,7 @@ fn queued_handoff_preserves_age_and_ids_and_never_replaces_running_workers() -> 
     let legacy = ProcessIdentity {
         pid: group,
         started_seconds: 1,
+        started_ticks: None,
     };
     let live_fence = claim_worker(&store, &running, &legacy)?
         .ok_or_else(|| Error::new(ErrorCode::State, "running claim missing"))?;
@@ -1255,6 +1286,7 @@ fn host_c_reservations_bound_admission_independently_of_hard_caps() -> Result<()
             let worker = ProcessIdentity {
                 pid: u32::MAX - sequence,
                 started_seconds: 7,
+                started_ticks: None,
             };
             let fence = claim_worker(&store, &id, &worker)?
                 .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
@@ -1323,6 +1355,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 7,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
@@ -1471,6 +1504,7 @@ fn injected_boot_jitter_keeps_a_running_lease_but_real_reboot_expires_it() -> Re
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 7,
+        started_ticks: None,
     };
     store.transaction(|state, _| {
         let request = state.find_mut(&id)?;
@@ -1547,10 +1581,12 @@ fn vanished_watchdog_scenario(fail: bool) -> Result<()> {
     let watchdog = ProcessIdentity {
         pid: watchdog_child.id(),
         started_seconds: 1,
+        started_ticks: None,
     };
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
@@ -1876,6 +1912,7 @@ fn refused_command_cannot_finish_after_worker_fence_changes() -> Result<()> {
         let identity = ProcessIdentity {
             pid: 41,
             started_seconds: 7,
+            started_ticks: None,
         };
         let request = state.find_mut(&id)?;
         request.phase = Phase::Running;
@@ -1925,6 +1962,7 @@ fn live_worker_process(id: &RequestId) -> Result<(Child, ProcessIdentity)> {
             let identity = ProcessIdentity {
                 pid: child.id(),
                 started_seconds: process.start_time(),
+                started_ticks: None,
             };
             if Processes::read().identity(&identity, id) == IdentityState::Matching {
                 return Ok((child, identity));
@@ -1959,6 +1997,7 @@ fn runtime_admission_and_completion_update_exported_metrics() -> Result<()> {
     let identity = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &identity)?
         .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -2017,6 +2056,7 @@ fn runtime_counts_one_blocked_interval_for_multiple_waiters_and_closes_it_on_las
         &ProcessIdentity {
             pid: u32::MAX - 1,
             started_seconds: 1,
+            started_ticks: None,
         },
     )?
     .ok_or_else(|| Error::new(ErrorCode::State, "first worker claim missing"))?;
@@ -2026,6 +2066,7 @@ fn runtime_counts_one_blocked_interval_for_multiple_waiters_and_closes_it_on_las
         &ProcessIdentity {
             pid: u32::MAX - 2,
             started_seconds: 1,
+            started_ticks: None,
         },
     )?
     .ok_or_else(|| Error::new(ErrorCode::State, "second worker claim missing"))?;
@@ -2184,6 +2225,7 @@ fn host_blocked_accumulator_survives_late_polls_recovery_and_interrupts() -> Res
         &ProcessIdentity {
             pid: u32::MAX - 3,
             started_seconds: 1,
+            started_ticks: None,
         },
     )?
     .ok_or_else(|| Error::new(ErrorCode::State, "recovered first worker claim missing"))?;
@@ -2276,6 +2318,7 @@ fn metrics_exposition_does_not_write_monotonic_or_utc_block_checkpoints() -> Res
         &ProcessIdentity {
             pid: u32::MAX - 7,
             started_seconds: 1,
+            started_ticks: None,
         },
     )?
     .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -2372,6 +2415,7 @@ fn host_interval_reselects_the_next_queued_reason_after_head_cancellation() -> R
             &ProcessIdentity {
                 pid,
                 started_seconds: 1,
+                started_ticks: None,
             },
         )?
         .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -2450,6 +2494,7 @@ fn hold_expiry_of_running_request_does_not_reset_queued_host_interval() -> Resul
         request.worker = Some(ProcessIdentity {
             pid: u32::MAX - 4,
             started_seconds: 1,
+            started_ticks: None,
         });
         request.worker_generation = 1;
         request.stop = Some(crate::model::StopReason::TimedOut);
@@ -2968,6 +3013,7 @@ fn start_environment_uses_the_exact_job_count_reserved_by_its_memory_cap() -> Re
             &ProcessIdentity {
                 pid: u32::MAX - index,
                 started_seconds: 1,
+                started_ticks: None,
             },
         )?
         .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -3045,6 +3091,7 @@ fn memory_budget_admits_exactly_twenty_one_one_job_leases_concurrently() -> Resu
         let identity = ProcessIdentity {
             pid: u32::MAX - sequence,
             started_seconds: 1,
+            started_ticks: None,
         };
         let fence = claim_worker(&store, &id, &identity)?
             .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -3142,6 +3189,7 @@ fn memory_budget_survives_reopen_and_releases_on_completion_and_cancel() -> Resu
             &ProcessIdentity {
                 pid: u32::MAX - sequence,
                 started_seconds: 1,
+                started_ticks: None,
             },
         )?
         .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -3369,10 +3417,12 @@ fn supervise_scope_exit(
     let watchdog = ProcessIdentity {
         pid: watchdog_child.id(),
         started_seconds: 1,
+        started_ticks: None,
     };
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -3535,6 +3585,7 @@ fn scope_oom_evidence_survives_watchdog_finalizing_first() -> Result<()> {
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     assert!(claim_worker(&store, &id, &worker)?.is_some());
     let events = root.path().join("memory.events");
@@ -3549,6 +3600,7 @@ fn scope_oom_evidence_survives_watchdog_finalizing_first() -> Result<()> {
         request.watchdog = Some(ProcessIdentity {
             pid: u32::MAX - 2,
             started_seconds: 1,
+            started_ticks: None,
         });
         record_scope_oom(
             request,
@@ -3592,6 +3644,7 @@ fn supervision_loss_scenario(lease_ends: bool) -> Result<()> {
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "missing claim"))?;
@@ -3614,6 +3667,7 @@ fn supervision_loss_scenario(lease_ends: bool) -> Result<()> {
     let watchdog = ProcessIdentity {
         pid: group,
         started_seconds: 1,
+        started_ticks: None,
     };
     store.transaction(|state, _| {
         let request = state.find_mut(&id)?;
@@ -3694,6 +3748,7 @@ fn boot_timestamp_drift_between_admission_and_watchdog_startup_keeps_the_lease()
     let worker = ProcessIdentity {
         pid: 10000,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
@@ -3739,6 +3794,7 @@ fn recovery_never_reaps_or_respawns_a_foreign_pid_namespace_lease() -> Result<()
     let worker = ProcessIdentity {
         pid: 99_999_998,
         started_seconds: 1,
+        started_ticks: None,
     };
     assert!(claim_worker(&store, &running, &worker)?.is_some());
     store.transaction(|state, _| {
@@ -3752,6 +3808,7 @@ fn recovery_never_reaps_or_respawns_a_foreign_pid_namespace_lease() -> Result<()
         request.watchdog = Some(ProcessIdentity {
             pid: 99_999_999,
             started_seconds: 1,
+            started_ticks: None,
         });
         Ok(())
     })?;
@@ -3788,6 +3845,7 @@ fn memory_cap_diagnostic_reports_measured_value_cap_and_metric() -> Result<()> {
         request.watchdog = Some(ProcessIdentity {
             pid: 42,
             started_seconds: 7,
+            started_ticks: None,
         });
         request.lease_record = Some(LeaseRecord {
             memory_sample: Some(sample),
@@ -4061,6 +4119,7 @@ fn target_cleanup_is_blocked_only_by_a_lease_using_the_same_target() -> Result<(
         running.worker = Some(ProcessIdentity {
             pid: 41,
             started_seconds: 7,
+            started_ticks: None,
         });
         running.worker_generation = 1;
         running.started_at_ms = Some(now_ms()?);
@@ -4376,6 +4435,7 @@ fn status_and_repeat_wait_polls_do_not_rewrite_unchanged_metrics_sidecar() -> Re
     let identity = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &identity)?
         .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -4419,6 +4479,7 @@ fn priorities_above_two_are_admitted_and_counted_under_gate() -> Result<()> {
         &ProcessIdentity {
             pid: u32::MAX - 1,
             started_seconds: 1,
+            started_ticks: None,
         },
     )?
     .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -4501,6 +4562,7 @@ fn metrics_scrape_completes_while_a_request_is_being_admitted() -> Result<()> {
         &ProcessIdentity {
             pid: u32::MAX - 1,
             started_seconds: 1,
+            started_ticks: None,
         },
     )?
     .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
@@ -4548,6 +4610,7 @@ fn recovery_snapshot_and_state_lock_do_not_erase_an_interleaved_claim() -> Resul
     let identity = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let (sampled_tx, sampled_rx) = mpsc::sync_channel(0);
     let (resume_tx, resume_rx) = mpsc::sync_channel(0);
@@ -4606,6 +4669,7 @@ fn superseded_worker_cannot_admit_or_complete_a_replacement_generation() -> Resu
     let identity = ProcessIdentity {
         pid: i32::MAX as u32 - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let old = claim_worker(&store, &id, &identity)?
         .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
@@ -4667,6 +4731,7 @@ fn recovery_keeps_actual_occupancy_for_a_command_born_after_pid_capture() -> Res
     let identity = ProcessIdentity {
         pid: child.id(),
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &identity)?
         .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
@@ -4713,6 +4778,7 @@ fn outcome_counters_survive_store_reopen_and_prune() -> Result<()> {
         request.worker = Some(ProcessIdentity {
             pid: u32::MAX - 1,
             started_seconds: 1,
+            started_ticks: None,
         });
         request.worker_generation = 1;
         state.boot_time = u64::MAX;
@@ -6145,6 +6211,7 @@ fn owner_status_and_metrics_expose_counts_ages_and_zero_samples() -> Result<()> 
         state.find_mut(&a)?.worker = Some(ProcessIdentity {
             pid: u32::MAX - 2,
             started_seconds: 1,
+            started_ticks: None,
         });
         state.find_mut(&a)?.started_at_ms = Some(100);
         state.find_mut(&a)?.worker_generation = 1;
@@ -6472,6 +6539,7 @@ fn memory_mode_status_and_metrics_separate_budget_caps_and_measured_usage() -> R
             request.worker = Some(ProcessIdentity {
                 pid: u32::MAX - 1,
                 started_seconds: 1,
+                started_ticks: None,
             });
             request.worker_generation = 1;
             request.started_at_ms = Some(now_ms()?);
@@ -6840,6 +6908,7 @@ fn launch_identity_unreadable_retries_then_matches_without_launching_twice() -> 
     let watchdog = ProcessIdentity {
         pid: 77,
         started_seconds: 42,
+        started_ticks: None,
     };
     request.watchdog = Some(watchdog.clone());
     let mut reads = 0;
@@ -6875,6 +6944,7 @@ fn launch_identity_names_record_mismatch_unreadable_and_absence() -> Result<()> 
     let watchdog = ProcessIdentity {
         pid: 77,
         started_seconds: 42,
+        started_ticks: None,
     };
     request.watchdog = Some(watchdog.clone());
     for (arguments, birth, check, expected_reads) in [
@@ -6896,6 +6966,7 @@ fn launch_identity_names_record_mismatch_unreadable_and_absence() -> Result<()> 
                     ProcessIdentity {
                         pid: 77,
                         started_seconds: birth,
+                        started_ticks: None,
                     },
                     77,
                     arguments.clone(),
@@ -6948,6 +7019,7 @@ fn launch_record_loss_finishes_once_without_returning_an_unscoped_worker_error()
     let worker = ProcessIdentity {
         pid: u32::MAX - 1,
         started_seconds: 1,
+        started_ticks: None,
     };
     let fence = claim_worker(&store, &id, &worker)?
         .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;

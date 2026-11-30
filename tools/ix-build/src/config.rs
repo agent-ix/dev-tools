@@ -9,6 +9,16 @@ use sysinfo::{Disks, MemoryRefreshKind, System};
 
 use crate::error::{Error, ErrorCode, Result};
 
+/// Class vocabulary shared by policy and persisted requests.
+pub(crate) const SUPPORTED_CLASSES: [&str; 6] = [
+    "must-fix",
+    "point",
+    "block",
+    "periodic",
+    "arch-test",
+    "kani",
+];
+
 pub(crate) const MAX_REQUESTS: usize = 100_000;
 pub(crate) const SAMPLE_MAX_AGE_MS: u64 = 5_000;
 pub(crate) const HEARTBEAT_MAX_AGE_MS: u64 = 10_000;
@@ -733,12 +743,11 @@ impl Config {
         if self.max_bytes.is_some() && self.target_root.is_none() {
             return Err(invalid("target_root", "is required when max_bytes is set"));
         }
-        if self.priority_classes.iter().any(|(name, _)| {
-            !matches!(
-                name.as_str(),
-                "must-fix" | "point" | "block" | "periodic" | "arch-test" | "kani"
-            )
-        }) {
+        if self
+            .priority_classes
+            .iter()
+            .any(|(name, _)| !SUPPORTED_CLASSES.contains(&name.as_str()))
+        {
             return Err(invalid("priority_classes", "contains an unknown class"));
         }
         if self.memory_limit_per_job_bytes == 0 {
@@ -757,14 +766,7 @@ impl Config {
                 "requires known classes and positive reservations",
             ));
         }
-        for class in [
-            "must-fix",
-            "point",
-            "block",
-            "periodic",
-            "arch-test",
-            "kani",
-        ] {
+        for class in SUPPORTED_CLASSES {
             let reservation = self
                 .memory_reserve_per_job_by_class
                 .get(class)
@@ -786,10 +788,8 @@ impl Config {
             .memory_per_job_by_class
             .iter()
             .any(|(class, estimate)| {
-                !matches!(
-                    class.as_str(),
-                    "must-fix" | "point" | "block" | "periodic" | "arch-test" | "kani"
-                ) || *estimate == 0
+                !SUPPORTED_CLASSES.contains(&class.as_str())
+                    || *estimate == 0
                     || self
                         .memory_cap_by_class
                         .get(class)
@@ -801,12 +801,11 @@ impl Config {
                 "estimates must be positive and no larger than the class memory cap",
             ));
         }
-        if self.memory_cap_by_class.iter().any(|(name, cap)| {
-            !matches!(
-                name.as_str(),
-                "must-fix" | "point" | "block" | "periodic" | "arch-test" | "kani"
-            ) || *cap == 0
-        }) {
+        if self
+            .memory_cap_by_class
+            .iter()
+            .any(|(name, cap)| !SUPPORTED_CLASSES.contains(&name.as_str()) || *cap == 0)
+        {
             return Err(invalid(
                 "memory_cap_by_class",
                 "contains an unknown class or zero cap",

@@ -90,6 +90,7 @@ struct ProcessRecord {
     parent_pid: u32,
     process_group_id: u32,
     start_time: String,
+    start_ticks: Option<u64>,
     state: char,
     uid: Option<u32>,
     arguments: Vec<OsString>,
@@ -133,6 +134,7 @@ struct SampleResult {
 /// Read-only lease/process observations; no signaling or scheduler mutation.
 pub(crate) fn lease_health(state: &crate::model::State) -> Option<(usize, usize)> {
     let namespace = crate::process::pid_namespace().ok()?;
+    let births = crate::process::birth_ticks();
     use sysinfo::{ProcessRefreshKind, RefreshKind, System};
     let system = System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_tasks()),
@@ -152,6 +154,7 @@ pub(crate) fn lease_health(state: &crate::model::State) -> Option<(usize, usize)
             parent_pid: p.parent().map_or(0, |p| p.as_u32()),
             process_group_id: 0,
             start_time: p.start_time().to_string(),
+            start_ticks: crate::process::stable_start_ticks(&births, pid.as_u32()),
             state: if p.status() == sysinfo::ProcessStatus::Zombie {
                 'Z'
             } else {
@@ -191,7 +194,12 @@ fn lease_health_from_processes(
                 .filter_map(|l| l.command.as_ref()),
         ) {
             if by_pid.get(&identity.pid).is_some_and(|r| {
-                r.state != 'Z' && r.start_time == identity.started_seconds.to_string()
+                r.state != 'Z'
+                    && r.start_time
+                        .parse()
+                        .ok()
+                        .and_then(|seconds| identity.birth_matches(seconds, r.start_ticks))
+                        == Some(true)
             }) {
                 roots.insert(identity.pid);
                 present = true;
@@ -654,6 +662,7 @@ fn macos_lockf_busy(lock_paths: &[PathBuf]) -> std::result::Result<u64, String> 
             parent_pid: summary.parent_pid,
             process_group_id: 0,
             start_time: String::new(),
+            start_ticks: None,
             state: summary.state,
             uid: None,
             arguments: lockf_arguments
@@ -1234,6 +1243,7 @@ fn process_table(
             parent_pid,
             process_group_id,
             start_time,
+            start_ticks: None,
             state,
             uid: Some(uid),
             arguments,
@@ -1355,6 +1365,7 @@ mod tests {
             parent_pid,
             process_group_id,
             start_time: "77".into(),
+            start_ticks: None,
             state,
             uid: Some(1000),
             arguments: arguments.iter().map(OsString::from).collect(),
@@ -2018,6 +2029,41 @@ mod lease_tests {
     use super::*;
     use crate::metrics::tests::{request, state};
     use crate::model::{LeaseRecord, Phase, ProcessIdentity};
+    /// Trace: FR-015-AC-15, FR-005-AC-4. Provenance: SWM-622.
+    #[test]
+    fn swm622_telemetry_uses_ticks_across_epoch_drift_and_detects_reuse() {
+        let mut running = request(1, "host_a:tooling:one".into(), Phase::Running);
+        running.worker = Some(ProcessIdentity {
+            pid: 10,
+            started_seconds: 7,
+            started_ticks: Some(1001),
+        });
+        let state = state(vec![running]);
+        let mut rows = [ProcessRecord {
+            pid: 10,
+            parent_pid: 1,
+            process_group_id: 10,
+            start_time: "8".into(),
+            start_ticks: Some(1001),
+            state: 'S',
+            uid: None,
+            arguments: vec!["cargo".into()],
+        }];
+        assert_eq!(
+            lease_health_from_processes(&state, &rows, None),
+            Some((0, 0))
+        );
+        rows[0].start_ticks = Some(1002);
+        assert_eq!(
+            lease_health_from_processes(&state, &rows, None),
+            Some((1, 1))
+        );
+        rows[0].start_ticks = None;
+        assert_eq!(
+            lease_health_from_processes(&state, &rows, None),
+            Some((1, 1))
+        );
+    }
     /// Trace: FR-015-AC-15
     #[test]
     fn telemetry_unleased_compilers_exclude_verified_lease_descendants_and_reused_pids() {
@@ -2026,6 +2072,7 @@ mod lease_tests {
             command: Some(ProcessIdentity {
                 pid: 10,
                 started_seconds: 7,
+                started_ticks: None,
             }),
             ..Default::default()
         });
@@ -2033,12 +2080,14 @@ mod lease_tests {
         missing.worker = Some(ProcessIdentity {
             pid: 40,
             started_seconds: 8,
+            started_ticks: None,
         });
         let row = |pid, parent, start: u64, command: &str| ProcessRecord {
             pid,
             parent_pid: parent,
             process_group_id: pid,
             start_time: start.to_string(),
+            start_ticks: None,
             state: 'S',
             uid: None,
             arguments: vec![command.into()],
@@ -2063,12 +2112,14 @@ mod lease_tests {
         running.worker = Some(ProcessIdentity {
             pid: 10,
             started_seconds: 7,
+            started_ticks: None,
         });
         let rows = vec![ProcessRecord {
             pid: 10,
             parent_pid: 1,
             process_group_id: 10,
             start_time: "7".into(),
+            start_ticks: None,
             state: 'S',
             uid: None,
             arguments: vec!["rustc".into()],
