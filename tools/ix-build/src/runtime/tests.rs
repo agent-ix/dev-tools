@@ -6,6 +6,169 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-621.
+#[test]
+fn submitted_worker_handoff_and_foreign_lifetime_lock_are_preserved() -> Result<()> {
+    for handoff in [true, false] {
+        let root = tempfile::tempdir()?;
+        let store = store(root.path())?;
+        let id = queued(&store)?;
+        let lease = spawn_worker_with(&store, &id, false, |_, lease| Ok(lease))?
+            .ok_or_else(|| Error::new(ErrorCode::State, "fixture spawn refused"))?;
+        let identity = ProcessIdentity {
+            pid: i32::MAX as u32,
+            started_seconds: 1,
+        };
+        claim_spawned_worker(&store, &id, &identity, 1)?;
+        store.transaction(|state, _| {
+            let mut claim = store
+                .claim(&id)?
+                .ok_or_else(|| Error::new(ErrorCode::State, "fixture claim missing"))?;
+            let request = state.find_mut(&id)?;
+            request.detached = true;
+            request.enqueued_clock_ms = clock_ms()?.saturating_sub(11_000);
+            if handoff {
+                claim.worker = None;
+            } else {
+                request.pid_namespace = Some("pid:[foreign-live]".into());
+                claim.pid_namespace = request.pid_namespace.clone();
+            }
+            store.write_claim(&claim)?;
+            Ok(())
+        })?;
+        let live = || {
+            Processes::test_snapshot([(
+                identity.clone(),
+                identity.pid,
+                vec!["ix-build".into(), "worker".into(), id.0.clone()],
+            )])
+        };
+        recover_with_processes(&store, live)?;
+        assert_eq!(
+            store.snapshot()?.0.find(&id)?.phase,
+            Phase::Queued,
+            "handoff={handoff}"
+        );
+        drop(lease);
+        recover_with_processes(&store, || Processes::test_snapshot([]))?;
+        assert_eq!(
+            store.snapshot()?.0.find(&id)?.phase,
+            Phase::Failed,
+            "handoff={handoff}"
+        );
+    }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-7. Provenance: SWM-621.
+#[test]
+fn submitted_worker_start_failure_is_terminal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    // Make the executable lookup fail after the launch claim is persisted.
+    store.publish_service_binary(&root.path().join("missing-worker"))?;
+    let Err(error) = start_submitted_worker(&store, &id) else {
+        panic!("missing worker must fail submit");
+    };
+    assert!(error.to_string().contains("use ix-build run"));
+    let request = store.snapshot()?.0.find(&id)?.clone();
+    assert_eq!(request.phase, Phase::Failed);
+    assert_eq!(request.reason.as_deref(), Some("supervision_lost"));
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-621.
+#[test]
+fn abandoned_submitted_worker_releases_queue_reservation() -> Result<()> {
+    for layout in ["no-claim", "pending", "gone"] {
+        let root = tempfile::tempdir()?;
+        let store = store(root.path())?;
+        let id = queued(&store)?;
+        let behind = queued(&store)?;
+        store.transaction(|state, _| {
+            let request = state.find_mut(&id)?;
+            request.detached = true;
+            request.priority = 3;
+            request.enqueued_clock_ms = clock_ms()?.saturating_sub(11_000);
+            Ok(())
+        })?;
+        if layout != "no-claim" {
+            spawn_worker_with(&store, &id, false, |_, _| Ok(()))?;
+            if layout == "gone" {
+                let identity = ProcessIdentity {
+                    pid: i32::MAX as u32,
+                    started_seconds: 1,
+                };
+                claim_spawned_worker(&store, &id, &identity, 1)?;
+            }
+        }
+        assert_eq!(status(&store)?.requests[0].trace.position, Some(1));
+        let respawn = recover(&store)?;
+        let (state, _) = store.snapshot()?;
+        let request = state.find(&id)?;
+        assert_eq!(request.phase, Phase::Failed, "{layout}");
+        assert_eq!(request.reason.as_deref(), Some("supervision_lost"));
+        assert!(!respawn.contains(&id));
+        assert_eq!(
+            state
+                .queue_positions(&Config::read(&store.config_path)?, clock_ms()?)
+                .get(&behind.0),
+            Some(&1)
+        );
+        assert_eq!(
+            status(&store)?.requests[0].trace.diagnostic.code,
+            Some(ix_build::wire::Code::SupervisionLost)
+        );
+    }
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-621.
+#[test]
+fn submitted_worker_startup_grace_and_live_legacy_are_preserved() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    store.transaction(|state, _| {
+        state.find_mut(&id)?.detached = true;
+        Ok(())
+    })?;
+    spawn_worker_with(&store, &id, false, |_, _| Ok(()))?;
+    recover(&store)?;
+    assert_eq!(store.snapshot()?.0.find(&id)?.phase, Phase::Queued);
+    let report = status(&store)?;
+    assert_eq!(
+        report.requests[0].reason.as_deref(),
+        Some("submitted_worker_not_registered")
+    );
+    assert!(
+        report.requests[0]
+            .current_blocked_reasons
+            .iter()
+            .all(|reason| !reason.reason.contains("legacy"))
+    );
+    // A worker predating launch claims keeps its original recovery behavior.
+    let identity = Processes::self_identity()?;
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.worker = Some(identity.clone());
+        request.pid_namespace = crate::process::pid_namespace()?;
+        request.enqueued_clock_ms = clock_ms()?.saturating_sub(11_000);
+        Ok(())
+    })?;
+    std::fs::remove_file(store.path.join(format!("{}.launch.json", id.0)))?;
+    recover_with_processes(&store, || {
+        Processes::test_snapshot([(
+            identity.clone(),
+            identity.pid,
+            vec!["ix-build".into(), "worker".into(), id.0.clone()],
+        )])
+    })?;
+    assert_eq!(store.snapshot()?.0.find(&id)?.phase, Phase::Queued);
+    Ok(())
+}
+
 /// Trace: FR-005-AC-4. Provenance: SWM-622.
 #[cfg(target_os = "linux")]
 #[test]

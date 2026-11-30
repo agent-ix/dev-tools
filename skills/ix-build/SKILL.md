@@ -109,7 +109,13 @@ state write lock. `wait` reattaches to an accepted request without enqueueing.
 
 Use `ix-build submit` when the caller should exit while the durable supervisor
 continues the build. It accepts the same admission options as `run` and prints
-`request=<id>` immediately. Run `ix-build wait <id>` in the background or set
+`request=<id>` after worker registration. On Linux, submit requires the installed
+store's verified host PID namespace. Use `run` in a sandbox or when that
+verification is unavailable: a detached process group still dies with its PID
+namespace. Abandoned detached queued requests end with `supervision_lost` after
+a ten-second startup grace, releasing their queue position and reservation;
+live legacy workers keep their existing behavior.
+Run `ix-build wait <id>` in the background or set
 `--notify-command`; do not poll `status`. The notification shell command gets
 the request id, terminal state, and exit code as `$1`, `$2`, and `$3`. The flag
 overrides `IX_BUILD_NOTIFY_COMMAND`, which overrides the optional policy field

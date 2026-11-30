@@ -644,6 +644,7 @@ fn execute(cli: Cli) -> Result<i32> {
             if let Some(mut nested) = runtime::nested_command(&store, &command)? {
                 return Err(nested.exec().into());
             }
+            runtime::check_submit_namespace(&store)?;
             let owner = owner.unwrap_or_else(default_owner);
             let ticket = ticket.unwrap_or_else(default_ticket);
             let class_name = class.as_deref().unwrap_or("periodic");
@@ -672,10 +673,8 @@ fn execute(cli: Cli) -> Result<i32> {
                 notify_command.as_deref(),
                 true,
             )?;
+            runtime::start_submitted_worker(&store, &id)?;
             println!("request={}", id.0);
-            if let Err(error) = runtime::spawn_worker(&store, &id) {
-                eprintln!("ix-build: worker start deferred request={}: {error}", id.0);
-            }
             if let Err(error) = scheduler::ensure(&store) {
                 eprintln!(
                     "ix-build: scheduler start deferred request={}: {error}",

@@ -1636,6 +1636,19 @@ fn exit_75_survives_forced_descendant_cleanup_and_reaps_its_watchdog() -> TestRe
     Ok(())
 }
 
+fn submit_harness() -> Result<Harness, Box<dyn std::error::Error>> {
+    let harness = Harness::new(1, 30_000)?;
+    #[cfg(target_os = "linux")]
+    fs::write(
+        harness.state.join("host-namespace.json"),
+        serde_json::to_vec(&json!({
+            "boot_id": fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+            "pid_namespace": fs::read_link("/proc/self/ns/pid")?.to_string_lossy(),
+        }))?,
+    )?;
+    Ok(harness)
+}
+
 /// Trace: FR-005-AC-7
 #[test]
 fn a_signaled_command_returns_non_success() -> TestResult {
@@ -1697,7 +1710,7 @@ fn concurrent_clients_never_duplicate_a_lease_and_run_in_fifo_order() -> TestRes
 /// Trace: FR-005-AC-7
 #[test]
 fn submitted_command_survives_caller_exit_waits_with_real_code_and_notifies_once() -> TestResult {
-    let harness = Harness::new(1, 30_000)?;
+    let harness = submit_harness()?;
     let notification = harness.root.path().join("notification");
     let notify_command = r#"printf '%s %s %s\n' "$1" "$2" "$3" >> "$IX_BUILD_NOTIFICATION_MARKER""#;
     let output = harness
@@ -1730,10 +1743,39 @@ fn submitted_command_survives_caller_exit_waits_with_real_code_and_notifies_once
     Ok(())
 }
 
+/// Trace: FR-005-AC-7. Provenance: SWM-621.
+#[cfg(target_os = "linux")]
+#[test]
+fn submitted_unverified_namespace_is_refused_before_enqueue() -> TestResult {
+    let harness = submit_harness()?;
+    for marker in [None, Some("pid:[different]")] {
+        if let Some(namespace) = marker {
+            fs::write(
+                harness.state.join("host-namespace.json"),
+                serde_json::to_vec(&json!({
+                    "boot_id": fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+                    "pid_namespace": namespace,
+                }))?,
+            )?;
+        } else {
+            fs::remove_file(harness.state.join("host-namespace.json"))?;
+        }
+        let output = harness.cli().args(["submit", "--", "true"]).output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("use ix-build run"));
+        assert_eq!(
+            harness.report()?["requests"].as_array().map(Vec::len),
+            Some(0)
+        );
+    }
+    Ok(())
+}
+
 /// Trace: FR-005-AC-4
 #[test]
 fn submitted_cancel_runs_one_notification_and_notification_failure_is_harmless() -> TestResult {
-    let harness = Harness::new(1, 30_000)?;
+    let harness = submit_harness()?;
     let notification = harness.root.path().join("notification");
     let notify_command = r#"printf '%s %s %s\n' "$1" "$2" "$3" >> "$IX_BUILD_NOTIFICATION_MARKER""#;
     let output = harness
@@ -1818,7 +1860,7 @@ fn submitted_cancel_runs_one_notification_and_notification_failure_is_harmless()
 /// Trace: FR-005-AC-4
 #[test]
 fn submitted_watchdog_failure_still_notifies_once() -> TestResult {
-    let harness = Harness::new(1, 30_000)?;
+    let harness = submit_harness()?;
     let marker = harness.root.path().join("started");
     let release = harness.root.path().join("release");
     let notification = harness.root.path().join("notification");
