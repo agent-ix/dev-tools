@@ -33,57 +33,12 @@ fn default_request_class() -> String {
 }
 
 /// A supervisor identity includes its unguessable request token, not only PID.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ProcessIdentity {
     /// Native process ID; the owning group is verified separately for its role.
     pub pid: u32,
     /// Native process start time, combined with the exact command token.
     pub started_seconds: u64,
-    /// Linux /proc/PID/stat starttime ticks, independent of wall-clock adjustments.
-    /// Absent in legacy records and on other platforms.
-    #[serde(default, skip_serializing_if = "hide_start_ticks")]
-    pub started_ticks: Option<u64>,
-}
-
-fn hide_start_ticks(ticks: &Option<u64>) -> bool {
-    ticks.is_none() || ix_build::wire::persistence::active()
-}
-
-impl PartialEq for ProcessIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        self.pid == other.pid
-            && match (self.started_ticks, other.started_ticks) {
-                (Some(left), Some(right)) => left == right,
-                (None, None) => self.started_seconds == other.started_seconds,
-                _ => false,
-            }
-    }
-}
-
-impl Eq for ProcessIdentity {}
-
-impl ProcessIdentity {
-    /// Match the strict legacy projection before restoring a sidecar token.
-    pub(crate) fn legacy_eq(&self, other: &Self) -> bool {
-        self.pid == other.pid && self.started_seconds == other.started_seconds
-    }
-
-    /// Retain the authoritative identity and fill only its omitted extension.
-    pub(crate) fn restore_ticks_from(&mut self, saved: &Self) {
-        if self.started_ticks.is_none() && self.legacy_eq(saved) {
-            self.started_ticks = saved.started_ticks;
-        }
-    }
-
-    /// Compare the kernel token when captured, retaining strict legacy matching.
-    /// None means a required token could not be read; it never proves PID reuse.
-    /// Implements: FR-005-AC-4. Provenance: SWM-622.
-    pub(crate) fn birth_matches(&self, seconds: u64, ticks: Option<u64>) -> Option<bool> {
-        match self.started_ticks {
-            Some(expected) => ticks.map(|observed| expected == observed),
-            None => Some(self.started_seconds == seconds),
-        }
-    }
 }
 
 /// Durable launch authorization, written before a worker process is created.

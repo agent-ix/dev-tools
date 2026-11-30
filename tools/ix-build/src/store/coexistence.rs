@@ -35,18 +35,8 @@ fn same_request(left: &Request, right: &Request) -> bool {
 fn same_worker(left: &Request, right: &Request) -> bool {
     same_request(left, right)
         && left.worker_generation == right.worker_generation
-        && same_legacy_identity(&left.worker, &right.worker)
-}
-
-pub(super) fn same_legacy_identity(
-    left: &Option<crate::model::ProcessIdentity>,
-    right: &Option<crate::model::ProcessIdentity>,
-) -> bool {
-    match (left, right) {
-        (Some(left), Some(right)) => left.legacy_eq(right),
-        (None, None) => true,
-        _ => false,
-    }
+        && left.worker.as_ref().map(|p| (p.pid, p.started_seconds))
+            == right.worker.as_ref().map(|p| (p.pid, p.started_seconds))
 }
 fn same_outcome(left: &Request, right: &Request) -> bool {
     left.phase == right.phase
@@ -137,14 +127,6 @@ impl Extensions {
                 request.client = saved.client.clone();
                 request.client_pid_namespace = saved.client_pid_namespace.clone();
             }
-            if let Some(saved) = versions.iter().rev().find(|saved| {
-                same_request(request, saved)
-                    && request.client_pid_namespace == saved.client_pid_namespace
-                    && same_legacy_identity(&request.client, &saved.client)
-            }) && let (Some(current), Some(previous)) = (&mut request.client, &saved.client)
-            {
-                current.restore_ticks_from(previous);
-            }
             if request.telemetry.repo.is_empty()
                 && let Some(saved) = versions
                     .iter()
@@ -160,16 +142,6 @@ impl Extensions {
             else {
                 continue;
             };
-            if request.pid_namespace == saved.pid_namespace {
-                for (current, previous) in [
-                    (&mut request.worker, &saved.worker),
-                    (&mut request.watchdog, &saved.watchdog),
-                ] {
-                    if let (Some(current), Some(previous)) = (current, previous) {
-                        current.restore_ticks_from(previous);
-                    }
-                }
-            }
             request.memory_parallelism = request.memory_parallelism.or(saved.memory_parallelism);
             request.memory_cargo_jobs = request.memory_cargo_jobs.or(saved.memory_cargo_jobs);
             request.memory_rust_test_threads = request
@@ -178,14 +150,12 @@ impl Extensions {
             request.peak_rss_bytes = request.peak_rss_bytes.max(saved.peak_rss_bytes);
             if let (Some(current), Some(previous)) =
                 (&mut request.lease_record, &saved.lease_record)
-                && same_legacy_identity(&current.command, &previous.command)
+                && current.command.as_ref().map(|p| (p.pid, p.started_seconds))
+                    == previous
+                        .command
+                        .as_ref()
+                        .map(|p| (p.pid, p.started_seconds))
             {
-                if request.pid_namespace == saved.pid_namespace
-                    && let (Some(command), Some(previous)) =
-                        (&mut current.command, &previous.command)
-                {
-                    command.restore_ticks_from(previous);
-                }
                 if current.cache_wrapper.is_none() {
                     current.cache_wrapper = previous.cache_wrapper.clone();
                 }
@@ -365,208 +335,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Frozen v0.3.9 identity reader rejects every extension field.
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct LegacyIdentity {
-        pid: u32,
-        started_seconds: u64,
-    }
-
-    /// Trace: FR-005-AC-4. Provenance: SWM-622.
-    #[test]
-    fn swm622_legacy_projection_and_rewrite_preserve_only_matching_birth_tokens() -> Result<()> {
-        let (_root, store, id) = fixture()?;
-        store.transaction(|state, _| {
-            let request = state.find_mut(&id)?;
-            request.phase = crate::model::Phase::Running;
-            request.started_at_ms = Some(100);
-            request.started_clock_ms = Some(100);
-            request.worker_generation = 1;
-            request.client = Some(crate::model::ProcessIdentity {
-                pid: 40,
-                started_seconds: 7,
-                started_ticks: Some(700),
-            });
-            request.worker = Some(crate::model::ProcessIdentity {
-                pid: 41,
-                started_seconds: 7,
-                started_ticks: Some(701),
-            });
-            request.watchdog = Some(crate::model::ProcessIdentity {
-                pid: 42,
-                started_seconds: 7,
-                started_ticks: Some(702),
-            });
-            request.lease_record = Some(crate::model::LeaseRecord {
-                command: Some(crate::model::ProcessIdentity {
-                    pid: 43,
-                    started_seconds: 7,
-                    started_ticks: Some(703),
-                }),
-                ..Default::default()
-            });
-            Ok(())
-        })?;
-        let raw = fs::read(store.path.join("state.json"))?;
-        let wire: serde_json::Value = serde_json::from_slice(&raw)?;
-        for field in [
-            &wire["requests"][0]["client"],
-            &wire["requests"][0]["worker"],
-            &wire["requests"][0]["watchdog"],
-            &wire["requests"][0]["lease_record"]["command"],
-        ] {
-            let old: LegacyIdentity = serde_json::from_value(field.clone())?;
-            assert!((40..=43).contains(&old.pid));
-            assert_eq!(old.started_seconds, 7);
-        }
-        for changed in [
-            "none",
-            "client_pid",
-            "worker_pid",
-            "generation",
-            "command_pid",
-            "watchdog_pid",
-        ] {
-            let mut legacy: State = serde_json::from_slice(&raw)?;
-            let request = legacy.find_mut(&id)?;
-            match changed {
-                "client_pid" => {
-                    request
-                        .client
-                        .as_mut()
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing client"))?
-                        .pid += 100;
-                }
-                "worker_pid" => {
-                    request
-                        .worker
-                        .as_mut()
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing worker"))?
-                        .pid += 100
-                }
-                "generation" => request.worker_generation += 1,
-                "command_pid" => {
-                    request
-                        .lease_record
-                        .as_mut()
-                        .and_then(|r| r.command.as_mut())
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing command"))?
-                        .pid += 100
-                }
-                "watchdog_pid" => {
-                    request
-                        .watchdog
-                        .as_mut()
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing watchdog"))?
-                        .pid += 100
-                }
-                _ => {}
-            }
-            fs::write(
-                store.path.join("state.json"),
-                ix_build::wire::persistence::to_vec(&legacy)?,
-            )?;
-            let (restored, _) = store.snapshot()?;
-            let request = restored.find(&id)?;
-            let generation_matches = !matches!(changed, "worker_pid" | "generation");
-            assert_eq!(
-                request.client.as_ref().and_then(|p| p.started_ticks),
-                (changed != "client_pid").then_some(700),
-                "{changed}"
-            );
-            assert_eq!(
-                request.worker.as_ref().and_then(|p| p.started_ticks),
-                generation_matches.then_some(701),
-                "{changed}"
-            );
-            assert_eq!(
-                request.watchdog.as_ref().and_then(|p| p.started_ticks),
-                (generation_matches && changed != "watchdog_pid").then_some(702),
-                "{changed}"
-            );
-            assert_eq!(
-                request
-                    .lease_record
-                    .as_ref()
-                    .and_then(|r| r.command.as_ref())
-                    .and_then(|p| p.started_ticks),
-                (generation_matches && changed != "command_pid").then_some(703),
-                "{changed}"
-            );
-        }
-        Ok(())
-    }
-
-    /// Trace: FR-005-AC-4. Provenance: SWM-622.
-    #[test]
-    fn swm622_legacy_claim_preserves_ticks_only_for_the_same_launch() -> Result<()> {
-        let (_root, store, id) = fixture()?;
-        let (state, _) = store.snapshot()?;
-        let identity = crate::model::ProcessIdentity {
-            pid: 41,
-            started_seconds: 7,
-            started_ticks: Some(701),
-        };
-        let claim = WorkerClaim {
-            protocol: 2,
-            store_id: state.store_id,
-            request_id: id.clone(),
-            generation: 1,
-            launcher: identity.clone(),
-            pid_namespace: Some("pid:[fixture]".into()),
-            worker: Some(identity),
-        };
-        store.write_claim(&claim)?;
-        let path = store.path.join(format!("{}.launch.json", id.0));
-        let raw = fs::read(&path)?;
-        let wire: serde_json::Value = serde_json::from_slice(&raw)?;
-        for field in [&wire["launcher"], &wire["worker"]] {
-            let old: LegacyIdentity = serde_json::from_value(field.clone())?;
-            assert_eq!((old.pid, old.started_seconds), (41, 7));
-        }
-        for changed in [
-            "none",
-            "generation",
-            "worker_pid",
-            "launcher_pid",
-            "store_id",
-            "request_id",
-            "namespace",
-            "worker_absent",
-        ] {
-            let mut legacy: WorkerClaim = serde_json::from_slice(&raw)?;
-            match changed {
-                "generation" => legacy.generation += 1,
-                "worker_pid" => {
-                    legacy
-                        .worker
-                        .as_mut()
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing worker"))?
-                        .pid += 1
-                }
-                "launcher_pid" => legacy.launcher.pid += 1,
-                "store_id" => legacy.store_id = "another-store".into(),
-                "request_id" => legacy.request_id.0 = "another-request".into(),
-                "namespace" => legacy.pid_namespace = None,
-                "worker_absent" => legacy.worker = None,
-                _ => {}
-            }
-            fs::write(&path, ix_build::wire::persistence::to_vec(&legacy)?)?;
-            let restored = store
-                .claim(&id)?
-                .ok_or_else(|| Error::new(ErrorCode::State, "missing claim"))?;
-            let expected = (changed == "none").then_some(701);
-            assert_eq!(restored.launcher.started_ticks, expected, "{changed}");
-            assert_eq!(
-                restored.worker.as_ref().and_then(|p| p.started_ticks),
-                expected,
-                "{changed}"
-            );
-        }
-        Ok(())
-    }
     pub(super) fn fixture() -> Result<(tempfile::TempDir, Store, crate::model::RequestId)> {
         let root = tempfile::tempdir()?;
         let policy = root.path().join("policy.json");
@@ -586,98 +354,6 @@ mod tests {
         )?;
         store.begin_coexistence()?;
         Ok((root, store, id))
-    }
-
-    /// Trace: FR-005-AC-4.
-    #[test]
-    fn worker_tick_repair_requires_every_registration_fence_and_never_replaces_ticks() -> Result<()>
-    {
-        let (_root, store, id) = fixture()?;
-        let (mut state, _) = store.snapshot()?;
-        let worker = crate::model::ProcessIdentity {
-            pid: 41,
-            started_seconds: 7,
-            started_ticks: None,
-        };
-        let request = state.find_mut(&id)?;
-        request.worker = Some(worker.clone());
-        request.worker_generation = 1;
-        request.pid_namespace = Some("pid:[fixture]".into());
-        let claim = WorkerClaim {
-            protocol: 2,
-            store_id: state.store_id.clone(),
-            request_id: id.clone(),
-            generation: 1,
-            launcher: worker.clone(),
-            pid_namespace: Some("pid:[fixture]".into()),
-            worker: Some(crate::model::ProcessIdentity {
-                started_ticks: Some(701),
-                ..worker
-            }),
-        };
-        for changed in [
-            "none",
-            "protocol",
-            "store",
-            "request",
-            "generation",
-            "namespace",
-            "pid",
-            "seconds",
-            "absent",
-            "ticks",
-        ] {
-            let mut candidate: State = serde_json::from_slice(&serde_json::to_vec(&state)?)?;
-            let mut saved = claim.clone();
-            match changed {
-                "protocol" => saved.protocol = 3,
-                "store" => saved.store_id = "other".into(),
-                "request" => saved.request_id.0 = "other".into(),
-                "generation" => saved.generation += 1,
-                "namespace" => saved.pid_namespace = None,
-                "absent" => saved.worker = None,
-                "pid" | "seconds" => {
-                    let identity = saved
-                        .worker
-                        .as_mut()
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing worker"))?;
-                    if changed == "pid" {
-                        identity.pid += 1;
-                    } else {
-                        identity.started_seconds += 1;
-                    }
-                }
-                "ticks" => {
-                    candidate
-                        .find_mut(&id)?
-                        .worker
-                        .as_mut()
-                        .ok_or_else(|| Error::new(ErrorCode::State, "missing worker"))?
-                        .started_ticks = Some(999)
-                }
-                _ => {}
-            }
-            // Keep the expected path even when the payload names another request.
-            store.write_atomic(
-                &format!("{}.launch.json", id.0),
-                &serde_json::to_vec(&saved)?,
-            )?;
-            store.restore_worker_ticks(&mut candidate)?;
-            assert_eq!(
-                candidate
-                    .find(&id)?
-                    .worker
-                    .as_ref()
-                    .and_then(|w| w.started_ticks),
-                match changed {
-                    "none" => Some(701),
-                    "ticks" => Some(999),
-                    _ => None,
-                },
-                "{changed}"
-            );
-        }
-        Ok(())
     }
 
     /// Trace: FR-005-AC-4. Provenance: SWM-436.
