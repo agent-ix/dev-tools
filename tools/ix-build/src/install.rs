@@ -865,7 +865,7 @@ pub(crate) fn check_install(manifest_path: Option<&Path>, state: Option<&Path>) 
         None => read_manifest(TOOL_MANIFEST)?,
     };
     let mut mismatches = 0_u32;
-    let override_state = crate::transition_env::os("IX_BUILD_STATE").map(PathBuf::from);
+    let override_state = std::env::var_os("IX_BUILD_STATE").map(PathBuf::from);
     let state = crate::writable::state_path(state.or(override_state.as_deref()))?;
     match runtime_check::store_header(&state) {
         Ok(()) => println!(

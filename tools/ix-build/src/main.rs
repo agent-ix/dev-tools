@@ -37,7 +37,6 @@ mod scope_properties;
 mod store;
 mod swap_io;
 mod telemetry;
-mod transition_env;
 mod watchdog;
 mod writable;
 
@@ -309,7 +308,7 @@ fn read_only_paths(
 ) -> Result<(PathBuf, PathBuf)> {
     let state = state
         .map(PathBuf::from)
-        .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
+        .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
         .map(|state| writable::state_path(Some(&state)))
         .unwrap_or_else(writable::shared_path)?;
     require_state_directory(&state)?;
@@ -317,7 +316,7 @@ fn read_only_paths(
     check_named_shared_policy(&state, home.as_deref(), writable::shared_path)?;
     let config = config
         .map(PathBuf::from)
-        .or_else(|| transition_env::os("IX_BUILD_CONFIG").map(PathBuf::from))
+        .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
         .map(Ok)
         .unwrap_or_else(|| {
             writable::validated_host_root(home.as_deref()).map(|root| root.join("policy.json"))
@@ -364,7 +363,7 @@ fn execute(cli: Cli) -> Result<i32> {
         let explicit = cli
             .state
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from));
+            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from));
         if let Some(state) = explicit {
             require_state_directory(&state)?;
         }
@@ -376,13 +375,13 @@ fn execute(cli: Cli) -> Result<i32> {
         let state = cli
             .state
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
+            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
             .map(Ok)
             .unwrap_or_else(writable::shared_path)?;
         let config = cli
             .config
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_CONFIG").map(PathBuf::from))
+            .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
             .map(Ok)
             .unwrap_or_else(|| {
                 writable::validated_host_root(
@@ -505,13 +504,13 @@ fn execute(cli: Cli) -> Result<i32> {
         let state = cli
             .state
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
+            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
             .map(|state| writable::state_path(Some(&state)))
             .unwrap_or_else(writable::shared_path)?;
         let config = cli
             .config
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_CONFIG").map(PathBuf::from))
+            .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
             .unwrap_or_else(|| state.join("policy.json"));
         if let Action::Metrics { output } = &cli.command {
             let text = exporter::collect(&state, &config, output.as_deref())?;
@@ -546,13 +545,13 @@ fn execute(cli: Cli) -> Result<i32> {
         let state = cli
             .state
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_STATE").map(PathBuf::from))
+            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
             .map(|state| writable::state_path(Some(&state)))
             .unwrap_or_else(writable::shared_path)?;
         let config = cli
             .config
             .clone()
-            .or_else(|| transition_env::os("IX_BUILD_CONFIG").map(PathBuf::from))
+            .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
             .unwrap_or_else(|| state.join("policy.json"));
         let store = store::Store::open_existing(&state, &config)?;
         let report = recovery::run(&store, release.as_deref(), reason.as_deref(), *dry_run)?;
@@ -872,12 +871,12 @@ fn resolve_paths(
 ) -> Result<(PathBuf, PathBuf)> {
     let state = state_flag
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env))
+        .or_else(|| env("IX_BUILD_STATE"))
         .map(|state| writable::state_path(Some(&state)))
         .transpose()?;
     let config = config_flag
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
+        .or_else(|| env("IX_BUILD_CONFIG"));
     if let (Some(state), Some(config)) = (&state, &config) {
         check_named_shared_policy(state, env("HOME").as_deref(), writable::shared_path)?;
         return Ok((state.clone(), config.clone()));
@@ -898,12 +897,12 @@ fn resolve_paths_with_shared(
 ) -> Result<(PathBuf, PathBuf)> {
     let state = state_flag
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_STATE", &mut env))
+        .or_else(|| env("IX_BUILD_STATE"))
         .map(|state| writable::state_path(Some(&state)))
         .transpose()?;
     let config = config_flag
         .map(PathBuf::from)
-        .or_else(|| transition_env::read("IX_BUILD_CONFIG", &mut env));
+        .or_else(|| env("IX_BUILD_CONFIG"));
     if let (Some(state), Some(config)) = (&state, &config) {
         check_shared_policy(state, shared, env("HOME").as_deref())?;
         return Ok((state.clone(), config.clone()));
@@ -916,18 +915,17 @@ fn resolve_paths_with_shared(
     };
     let config = config.unwrap_or_else(|| root.join("policy.json"));
     check_shared_policy(&state, shared, home.as_deref())?;
-    let config =
-        if config_flag.is_none() && transition_env::read("IX_BUILD_CONFIG", &mut env).is_none() {
-            // Writable routes prepare an automatic store's policy alias before
-            // first use, including an explicit state directory not yet created.
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&state)?;
-            default_policy_path(&config, &state)?
-        } else {
-            config
-        };
+    let config = if config_flag.is_none() && env("IX_BUILD_CONFIG").is_none() {
+        // Writable routes prepare an automatic store's policy alias before
+        // first use, including an explicit state directory not yet created.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&state)?;
+        default_policy_path(&config, &state)?
+    } else {
+        config
+    };
     Ok((state, config))
 }
 
@@ -1034,7 +1032,7 @@ fn read_shim_config_with_discovery(
 }
 
 fn default_owner() -> String {
-    if let Some(owner) = transition_env::os("IX_BUILD_OWNER") {
+    if let Some(owner) = std::env::var_os("IX_BUILD_OWNER") {
         return owner.to_string_lossy().into_owned();
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_owned());
@@ -1055,11 +1053,11 @@ fn cargo_shim_owner(
     mut read_env: impl FnMut(&str) -> Option<String>,
     fallback: impl FnOnce() -> String,
 ) -> String {
-    transition_env::read("IX_BUILD_OWNER", &mut read_env).unwrap_or_else(fallback)
+    read_env("IX_BUILD_OWNER").unwrap_or_else(fallback)
 }
 
 fn default_ticket() -> String {
-    if let Some(ticket) = transition_env::os("IX_BUILD_TICKET") {
+    if let Some(ticket) = std::env::var_os("IX_BUILD_TICKET") {
         return ticket.to_string_lossy().into_owned();
     }
     let branch = Command::new("git")
@@ -1219,8 +1217,9 @@ fn cargo_shim(arguments: &[OsString]) -> Result<i32> {
     })?;
     let class = cargo_shim_class(|name| std::env::var(name).ok());
     let owner = cargo_shim_owner(|name| std::env::var(name).ok(), default_owner);
-    let ticket =
-        transition_env::string("IX_BUILD_TICKET").unwrap_or_else(|| DEFAULT_CARGO_TICKET.into());
+    let ticket = std::env::var_os("IX_BUILD_TICKET")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| DEFAULT_CARGO_TICKET.into());
     let mut command = cargo_shim_command(CargoShimInvocation {
         arguments,
         real_cargo,
@@ -1262,7 +1261,7 @@ fn cargo_read_only(arguments: &[OsString]) -> bool {
 }
 
 fn inside_admitted_run(mut env: impl FnMut(&str) -> Option<String>) -> bool {
-    transition_env::read("IX_BUILD_LEASE", &mut env).as_deref() == Some("1")
+    env("IX_BUILD_LEASE").as_deref() == Some("1")
         || (env("CARGO_TARGET_DIR").is_some_and(|value| !value.is_empty())
             && env("CARGO_BUILD_JOBS").is_some_and(|value| {
                 value.parse::<u32>().is_ok_and(|jobs| jobs > 0)
@@ -1271,7 +1270,7 @@ fn inside_admitted_run(mut env: impl FnMut(&str) -> Option<String>) -> bool {
 }
 
 fn nested_real_cargo() -> Result<PathBuf> {
-    if let Some(path) = transition_env::os("IX_BUILD_REAL_CARGO") {
+    if let Some(path) = std::env::var_os("IX_BUILD_REAL_CARGO") {
         return Ok(PathBuf::from(path));
     }
     std::env::var_os("PATH")
@@ -1281,8 +1280,7 @@ fn nested_real_cargo() -> Result<PathBuf> {
 }
 
 fn cargo_shim_class(mut read_env: impl FnMut(&str) -> Option<String>) -> String {
-    transition_env::read("IX_BUILD_CLASS", &mut read_env)
-        .unwrap_or_else(|| DEFAULT_CARGO_CLASS.to_owned())
+    read_env("IX_BUILD_CLASS").unwrap_or_else(|| DEFAULT_CARGO_CLASS.to_owned())
 }
 
 fn main() {
@@ -1386,6 +1384,23 @@ fn emit_error(error: &error::Error, explicit_state: Option<&std::path::Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trace: FR-011-AC-7
+    #[test]
+    fn legacy_build_environment_does_not_override_shim_defaults() {
+        let legacy = |name: &str| match name {
+            "LOCKED_BUILD_OWNER" => Some("legacy-owner".to_owned()),
+            "LOCKED_BUILD_CLASS" => Some("block".to_owned()),
+            "LOCKED_BUILD_LEASE" => Some("1".to_owned()),
+            _ => None,
+        };
+        assert_eq!(
+            cargo_shim_owner(legacy, || "default-owner".into()),
+            "default-owner"
+        );
+        assert_eq!(cargo_shim_class(legacy), DEFAULT_CARGO_CLASS);
+        assert!(!inside_admitted_run(legacy));
+    }
 
     /// Provenance: SWM-429. Trace: FR-011-AC-7
     #[test]
@@ -1786,6 +1801,7 @@ mod tests {
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7
     #[test]
     fn run_and_shim_paths_default_from_ix_home_and_honor_precedence() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1795,6 +1811,8 @@ mod tests {
         let vars = [
             ("HOME", home.clone()),
             ("IX_HOME", root.path().join("ix-home")),
+            ("LOCKED_BUILD_STATE", root.path().join("ignored-state")),
+            ("LOCKED_BUILD_CONFIG", root.path().join("ignored-policy")),
         ];
         let (state, config) = resolve_paths_with_shared(
             None,
