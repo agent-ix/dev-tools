@@ -45,10 +45,10 @@ fn request(previous: &Value, current: &mut Value) -> Result<()> {
     if !same_request(&old, &new) {
         return Ok(());
     }
-    if old.client_pid_namespace == new.client_pid_namespace {
-        if let Some(client) = current.get_mut("client") {
-            identity(&previous["client"], client);
-        }
+    if old.client_pid_namespace == new.client_pid_namespace
+        && let Some(client) = current.get_mut("client")
+    {
+        identity(&previous["client"], client);
     }
     if old.worker_generation == new.worker_generation && old.pid_namespace == new.pid_namespace {
         if let Some(worker) = current.get_mut("worker") {
