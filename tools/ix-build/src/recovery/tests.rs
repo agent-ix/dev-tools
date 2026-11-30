@@ -4,6 +4,38 @@
 use super::*;
 use crate::model::{Phase, ProcessIdentity};
 
+/// Trace: FR-005-AC-4. Provenance: SWM-622.
+#[test]
+fn swm622_recovery_retains_drifted_or_unreadable_tick_identity() {
+    let mut request = request();
+    request.worker = Some(ProcessIdentity {
+        pid: 8,
+        started_seconds: 12,
+        started_ticks: Some(1001),
+    });
+    let mut rows = [Observed {
+        host_pid: 91,
+        local_pid: Some(8),
+        namespace: request.pid_namespace.clone(),
+        started_seconds: Some(13),
+        started_ticks: Some(1001),
+        arguments: vec![],
+        live: true,
+    }];
+    let live = decide(&request, 1000, 200, Some(true), &rows, true);
+    assert_eq!(live.action, Action::Refused);
+    assert!(!live.owner_worker_dead);
+    assert_eq!(live.live_evidence, ["worker:host_pid=91"]);
+    rows[0].started_ticks = None;
+    let unknown = decide(&request, 1000, 200, Some(true), &rows, true);
+    assert_eq!(unknown.action, Action::Refused);
+    assert!(!unknown.owner_worker_dead);
+    rows[0].started_ticks = Some(1002);
+    let reused = decide(&request, 1000, 200, Some(true), &rows, true);
+    assert!(reused.owner_worker_dead);
+    assert!(reused.live_evidence.is_empty());
+}
+
 /// Provenance: SWM-421, SWM-400. Trace: FR-005-AC-4
 #[cfg(target_os = "linux")]
 #[test]
@@ -71,6 +103,7 @@ fn request() -> Request {
     request.worker = Some(ProcessIdentity {
         pid: 8,
         started_seconds: 12,
+        started_ticks: None,
     });
     request.pid_namespace = Some("pid:[foreign]".into());
     request.started_clock_ms = Some(100);
@@ -86,6 +119,7 @@ fn operator_release_refuses_live_evidence_even_after_the_hold_deadline() {
         local_pid: Some(8),
         namespace: request.pid_namespace.clone(),
         started_seconds: Some(12),
+        started_ticks: None,
         arguments: vec![],
         live: true,
     }];
@@ -104,6 +138,7 @@ fn uncertain_owner_requires_expired_hold_but_a_dead_owner_can_release_earlier() 
         local_pid: None,
         namespace: None,
         started_seconds: None,
+        started_ticks: None,
         arguments: vec![],
         live: true,
     }];
@@ -138,6 +173,7 @@ fn readable_request_identity_refuses_release_despite_birth_timestamp_drift() {
         local_pid: Some(8),
         namespace: None,
         started_seconds: Some(13),
+        started_ticks: None,
         arguments: vec!["worker".into(), request.id.0.clone()],
         live: true,
     }];
@@ -157,6 +193,7 @@ fn unknown_or_changed_namespace_never_discards_live_request_identity() {
         local_pid: Some(8),
         namespace: Some("pid:[visible]".into()),
         started_seconds: Some(12),
+        started_ticks: None,
         arguments: vec![],
         live: true,
     };
@@ -169,6 +206,7 @@ fn unknown_or_changed_namespace_never_discards_live_request_identity() {
         local_pid: Some(8),
         namespace: Some("pid:[other]".into()),
         started_seconds: Some(99),
+        started_ticks: None,
         arguments: vec!["worker".into(), request.id.0.clone()],
         live: true,
     };
@@ -196,6 +234,7 @@ fn tagged_processes_forbid_release_before_their_identity_is_registered() {
             local_pid: Some(8),
             namespace: None,
             started_seconds: Some(99),
+            started_ticks: None,
             arguments: vec![role.into(), request.id.0.clone()],
             live: true,
         }];

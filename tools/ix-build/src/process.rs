@@ -13,6 +13,49 @@ use crate::model::{ProcessIdentity, RequestId};
 
 mod memory;
 
+/// Read the unconverted Linux kernel birth token. comm may contain ')' or spaces.
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
+pub(crate) fn start_ticks_at(root: &std::path::Path, pid: u32) -> Option<u64> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(root.join(pid.to_string()).join("stat"))
+        .ok()?
+        .take(16_385)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 16_384 {
+        return None;
+    }
+    let command_end = bytes.iter().rposition(|byte| *byte == b')')?;
+    let field = bytes
+        .get(command_end + 1..)?
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .nth(19)?; // stat field 22, after pid and (comm).
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+/// Tokens read before a sysinfo census fence PID reuse while collecting metadata.
+pub(crate) fn birth_ticks() -> BTreeMap<u32, u64> {
+    if !cfg!(target_os = "linux") {
+        return BTreeMap::new();
+    }
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            Some((pid, start_ticks_at(std::path::Path::new("/proc"), pid)?))
+        })
+        .collect()
+}
+
+pub(crate) fn stable_start_ticks(before: &BTreeMap<u32, u64>, pid: u32) -> Option<u64> {
+    let ticks = *before.get(&pid)?;
+    (start_ticks_at(std::path::Path::new("/proc"), pid) == Some(ticks)).then_some(ticks)
+}
+
 pub(crate) fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -173,6 +216,7 @@ pub(crate) struct Processes {
 
 struct Row {
     start: u64,
+    start_ticks: Option<u64>,
     group: Option<u32>,
     parent: Option<u32>,
     memory_bytes: u64,
@@ -192,11 +236,9 @@ impl Processes {
     /// Verify a caller belongs to the live command tree, including its birth identity.
     /// Implements: FR-005-AC-4. Provenance: SWM-380B.
     pub(crate) fn command_descendant(&self, root: &ProcessIdentity, mut pid: u32) -> bool {
-        if self
-            .rows
-            .get(&root.pid)
-            .is_none_or(|row| row.start != root.started_seconds || row.zombie)
-        {
+        if self.rows.get(&root.pid).is_none_or(|row| {
+            root.birth_matches(row.start, row.start_ticks) != Some(true) || row.zombie
+        }) {
             return false;
         }
         for _ in 0..self.rows.len() {
@@ -212,20 +254,9 @@ impl Processes {
     }
 
     pub(crate) fn self_identity() -> Result<ProcessIdentity> {
-        let pid = sysinfo::Pid::from_u32(std::process::id());
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::everything().without_tasks(),
-        );
-        let process = system
-            .process(pid)
-            .ok_or_else(|| Error::new(ErrorCode::State, "cannot verify launcher identity"))?;
-        Ok(ProcessIdentity {
-            pid: pid.as_u32(),
-            started_seconds: process.start_time(),
-        })
+        Self::read_workers(&[])
+            .member_identity(std::process::id())
+            .ok_or_else(|| Error::new(ErrorCode::State, "cannot verify launcher identity"))
     }
     #[cfg(test)]
     pub(crate) fn test_snapshot(
@@ -239,6 +270,7 @@ impl Processes {
                         identity.pid,
                         Row {
                             start: identity.started_seconds,
+                            start_ticks: identity.started_ticks,
                             group: Some(group),
                             parent: None,
                             memory_bytes: 0,
@@ -253,15 +285,25 @@ impl Processes {
     }
 
     pub(crate) fn read() -> Self {
+        let births = birth_ticks();
         let system = System::new_with_specifics(
             // Linux tasks share one address space. Including TIDs counts a
             // rustc's memory once per compiler thread instead of once per PID.
             RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_tasks()),
         );
-        Self::from_system(system)
+        Self::from_system(system, &births)
     }
 
     pub(crate) fn read_workers(pids: &[u32]) -> Self {
+        let births = if cfg!(target_os = "linux") {
+            pids.iter()
+                .copied()
+                .chain([std::process::id()])
+                .filter_map(|pid| Some((pid, start_ticks_at(std::path::Path::new("/proc"), pid)?)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut pids: Vec<_> = pids.iter().copied().map(sysinfo::Pid::from_u32).collect();
         pids.push(sysinfo::Pid::from_u32(std::process::id()));
         let mut system = System::new();
@@ -270,10 +312,10 @@ impl Processes {
             true,
             ProcessRefreshKind::everything().without_tasks(),
         );
-        Self::from_system(system)
+        Self::from_system(system, &births)
     }
 
-    fn from_system(system: System) -> Self {
+    fn from_system(system: System, births: &BTreeMap<u32, u64>) -> Self {
         let rows: BTreeMap<u32, Row> = system
             .processes()
             .iter()
@@ -290,6 +332,7 @@ impl Processes {
                     number,
                     Row {
                         start: process.start_time(),
+                        start_ticks: stable_start_ticks(births, number),
                         group,
                         parent: process.parent().map(|parent| parent.as_u32()),
                         memory_bytes: process.memory(),
@@ -330,7 +373,10 @@ impl Processes {
         if row.arguments.is_empty() || row.group.is_none() {
             return IdentityState::Unavailable;
         }
-        if row.start == identity.started_seconds
+        let Some(birth_matches) = identity.birth_matches(row.start, row.start_ticks) else {
+            return IdentityState::Unavailable;
+        };
+        if birth_matches
             && row.group == Some(group)
             && row.arguments.iter().any(|argument| argument == &id.0)
             && row.arguments.iter().any(|argument| argument == role)
@@ -346,10 +392,12 @@ impl Processes {
         let row = self.rows.get(&identity.pid);
         let resources = identity_resources_at(std::path::Path::new("/proc"), identity.pid);
         format!(
-            "pid={} expected_birth={} observed_birth={:?} group={:?} command_readable={} census_complete={} {resources}",
+            "pid={} expected_birth={} observed_birth={:?} expected_ticks={:?} observed_ticks={:?} group={:?} command_readable={} census_complete={} {resources}",
             identity.pid,
             identity.started_seconds,
             row.map(|row| row.start),
+            identity.started_ticks,
+            row.and_then(|row| row.start_ticks),
             row.and_then(|row| row.group),
             row.is_some_and(|row| !row.arguments.is_empty()),
             self.complete
@@ -372,10 +420,8 @@ impl Processes {
                 "supervisor must own an isolated process group",
             ));
         }
-        Ok(ProcessIdentity {
-            pid,
-            started_seconds: row.start,
-        })
+        self.member_identity(pid)
+            .ok_or_else(|| Error::new(ErrorCode::State, "cannot verify supervisor birth token"))
     }
 
     /// Provenance: SWM-412. Trace: FR-005-AC-4
@@ -427,9 +473,13 @@ impl Processes {
 
     pub(crate) fn member_identity(&self, pid: u32) -> Option<ProcessIdentity> {
         let row = self.rows.get(&pid).filter(|row| !row.zombie)?;
+        if cfg!(target_os = "linux") && row.start_ticks.is_none() {
+            return None;
+        }
         Some(ProcessIdentity {
             pid,
             started_seconds: row.start,
+            started_ticks: row.start_ticks,
         })
     }
 
@@ -452,7 +502,9 @@ impl Processes {
             return false;
         }
         match self.rows.get(&identity.pid) {
-            Some(row) => row.zombie || row.start != identity.started_seconds,
+            Some(row) => {
+                row.zombie || identity.birth_matches(row.start, row.start_ticks) == Some(false)
+            }
             None => kernel_absent(identity.pid),
         }
     }
@@ -487,12 +539,16 @@ impl Processes {
                 ),
             ));
         };
-        if root_row.start != root.started_seconds {
+        if root.birth_matches(root_row.start, root_row.start_ticks) != Some(true) {
             return Err(Error::new(
                 ErrorCode::State,
                 format!(
-                    "command-tree root birth identity changed pid={} expected={} observed={}",
-                    root.pid, root.started_seconds, root_row.start
+                    "command-tree root birth identity changed or unavailable pid={} expected={} observed={} expected_ticks={:?} observed_ticks={:?}",
+                    root.pid,
+                    root.started_seconds,
+                    root_row.start,
+                    root.started_ticks,
+                    root_row.start_ticks
                 ),
             ));
         }
@@ -559,7 +615,8 @@ impl Processes {
         metric: crate::model::MemoryMetric,
         mut memory: impl FnMut(u32, &Row) -> Option<u64>,
     ) -> Option<crate::model::MemorySample> {
-        if self.rows.get(&root.pid)?.start != root.started_seconds {
+        let row = self.rows.get(&root.pid)?;
+        if root.birth_matches(row.start, row.start_ticks) != Some(true) {
             return None;
         }
         let mut members = BTreeSet::from([root.pid]);
@@ -743,6 +800,149 @@ fn parse_oom_kill_count(events: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    fn regression_drifting_timestamp_snapshot() -> Result<(Processes, ProcessIdentity)> {
+        let root = ProcessIdentity {
+            pid: 16,
+            started_seconds: 1_796_001_224,
+            started_ticks: Some(123_456),
+        };
+        let mut processes =
+            Processes::test_snapshot([(root.clone(), 16, vec!["worker".into(), "token".into()])]);
+        let row = processes
+            .rows
+            .get_mut(&16)
+            .ok_or_else(|| Error::new(ErrorCode::State, "fixture root missing"))?;
+        row.start += 1;
+        row.memory_bytes = 4096;
+        Ok((processes, root))
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-622.
+    #[test]
+    fn swm622_birth_ticks_survive_one_second_epoch_drift() -> Result<()> {
+        let (processes, root) = regression_drifting_timestamp_snapshot()?;
+        assert_eq!(
+            processes.role_identity(&root, &RequestId("token".into()), "worker", 16),
+            IdentityState::Matching
+        );
+        assert!(!processes.birth_identity_absent_with(&root, |_| false));
+        assert!(processes.command_descendant(&root, 16));
+        assert_eq!(processes.command_rss_bytes(&root), Some(4096));
+        Ok(())
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-622.
+    #[test]
+    fn swm622_tick_identity_rejects_same_second_pid_reuse_and_retains_unknown() -> Result<()> {
+        let (mut processes, root) = regression_drifting_timestamp_snapshot()?;
+        let id = RequestId("token".into());
+        let row = processes
+            .rows
+            .get_mut(&16)
+            .ok_or_else(|| Error::new(ErrorCode::State, "fixture root missing"))?;
+        row.start = root.started_seconds;
+        row.start_ticks = Some(123_457);
+        assert_eq!(processes.identity(&root, &id), IdentityState::Different);
+        assert!(!processes.command_descendant(&root, 16));
+        assert_eq!(processes.command_rss_bytes(&root), None);
+        assert!(processes.birth_identity_absent_with(&root, |_| false));
+        processes
+            .rows
+            .get_mut(&16)
+            .ok_or_else(|| Error::new(ErrorCode::State, "fixture root missing"))?
+            .start_ticks = None;
+        assert_eq!(processes.identity(&root, &id), IdentityState::Unavailable);
+        assert!(!processes.birth_identity_absent_with(&root, |_| false));
+        assert!(processes.group_has_live_members(16, None));
+        Ok(())
+    }
+
+    /// Trace: FR-005-AC-4. Provenance: SWM-622.
+    #[test]
+    fn swm622_raw_proc_ticks_and_eight_memory_polls_ignore_epoch_drift() -> Result<()> {
+        let root_dir = tempfile::tempdir()?;
+        let directory = root_dir.path().join("16");
+        std::fs::create_dir(&directory)?;
+        // Linux stat's comm is parenthesized and can itself contain ')'.
+        let stat = format!("16 (cargo ) worker) S {}123456 0 0", "0 ".repeat(18));
+        std::fs::write(directory.join("stat"), stat)?;
+        assert_eq!(start_ticks_at(root_dir.path(), 16), Some(123_456));
+        std::fs::write(directory.join("status"), "RssAnon: 4 kB\n")?;
+        let (processes, root) = regression_drifting_timestamp_snapshot()?;
+        for _ in 0..8 {
+            if cfg!(target_os = "linux") {
+                let sample = processes.command_memory_sample_at(&root, root_dir.path())?;
+                assert_eq!(sample.bytes, 4096);
+                assert_eq!(sample.contributors[0].pid, 16);
+            } else {
+                assert_eq!(processes.command_rss_bytes(&root), Some(4096));
+            }
+        }
+        for invalid in ["16 (bad) S", "16 (bad) S invalid", "16 no terminator"] {
+            std::fs::write(directory.join("stat"), invalid)?;
+            assert_eq!(start_ticks_at(root_dir.path(), 16), None);
+        }
+        std::fs::remove_file(directory.join("stat"))?;
+        assert_eq!(start_ticks_at(root_dir.path(), 16), None);
+        Ok(())
+    }
+
+    /// Real sysinfo conversion under a private btime mount; no host clock changes.
+    /// Trace: FR-005-AC-4. Provenance: SWM-622.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "Linux bwrap btime fault-injection lane; run explicitly"]
+    fn swm622_sysinfo_btime_shift_preserves_kernel_identity() -> Result<()> {
+        const ENV: &str = "IX_BUILD_SWM622_BTIME_FIXTURE";
+        if let Some(path) = std::env::var_os(ENV) {
+            let old = Processes::self_identity()?;
+            assert!(old.started_ticks.is_some());
+            std::fs::write(path, "btime 1795826447\n")?;
+            let new = Processes::self_identity()?;
+            assert_eq!(new.started_seconds, old.started_seconds + 1);
+            assert_eq!(new.started_ticks, old.started_ticks);
+            assert_eq!(old, new);
+            assert!(Processes::read().command_rss_bytes(&old).is_some());
+            eprintln!("btime injection: before={old:?} after={new:?}");
+            return Ok(());
+        }
+        let root = tempfile::tempdir()?;
+        let stat = root.path().join("stat");
+        std::fs::write(&stat, "btime 1795826446\n")?;
+        let output = std::process::Command::new("bwrap")
+            .args(["--die-with-parent", "--ro-bind", "/", "/", "--bind"])
+            .arg(root.path())
+            .arg(root.path())
+            .args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--proc",
+                "/proc",
+                "--ro-bind",
+            ])
+            .arg(&stat)
+            .arg("/proc/stat")
+            .arg("--")
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "process::tests::swm622_sysinfo_btime_shift_preserves_kernel_identity",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ENV, &stat)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    }
+
     /// Trace: FR-005-AC-4. Provenance: SWM-570.
     #[cfg(target_os = "linux")]
     #[test]
@@ -770,6 +970,7 @@ mod tests {
         let client = crate::model::ProcessIdentity {
             pid: 42,
             started_seconds: 7,
+            started_ticks: None,
         };
         let snapshot = super::Processes::test_snapshot(vec![]);
         assert!(!snapshot.birth_identity_absent_with(&client, |_| false));
@@ -778,6 +979,7 @@ mod tests {
             crate::model::ProcessIdentity {
                 pid: 42,
                 started_seconds: 8,
+                started_ticks: None,
             },
             42,
             vec!["unrelated".into()],
@@ -858,6 +1060,7 @@ mod tests {
                 ProcessIdentity {
                     pid: 77,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 77,
                 vec![],
@@ -866,6 +1069,7 @@ mod tests {
                 ProcessIdentity {
                     pid: 78,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 77,
                 vec![],
@@ -874,6 +1078,7 @@ mod tests {
                 ProcessIdentity {
                     pid: 79,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 79,
                 vec![],
@@ -898,14 +1103,17 @@ mod tests {
         let command = ProcessIdentity {
             pid: 77,
             started_seconds: 1,
+            started_ticks: None,
         };
         let nested = ProcessIdentity {
             pid: 78,
             started_seconds: 1,
+            started_ticks: None,
         };
         let outside = ProcessIdentity {
             pid: 88,
             started_seconds: 1,
+            started_ticks: None,
         };
         let mut processes = Processes::test_snapshot([
             (command.clone(), 77, vec!["cargo".into()]),
@@ -959,7 +1167,8 @@ mod tests {
             processes.identity(
                 &ProcessIdentity {
                     pid: 77,
-                    started_seconds: 1
+                    started_seconds: 1,
+                    started_ticks: None,
                 },
                 &RequestId("token".into())
             ),
@@ -976,6 +1185,7 @@ mod tests {
                 77,
                 Row {
                     start: 100,
+                    start_ticks: None,
                     parent: None,
                     group: Some(77),
                     memory_bytes: 4_096,
@@ -987,6 +1197,7 @@ mod tests {
         let identity = ProcessIdentity {
             pid: 77,
             started_seconds: 100,
+            started_ticks: None,
         };
         let id = RequestId("secret-token".into());
         assert_eq!(processes.identity(&identity, &id), IdentityState::Different);
@@ -1008,6 +1219,7 @@ mod tests {
                     77,
                     Row {
                         start: 1,
+                        start_ticks: None,
                         group: Some(77),
                         memory_bytes: 100,
                         parent: None,
@@ -1019,6 +1231,7 @@ mod tests {
                     78,
                     Row {
                         start: 1,
+                        start_ticks: None,
                         group: Some(77),
                         memory_bytes: 600,
                         parent: None,
@@ -1030,6 +1243,7 @@ mod tests {
                     79,
                     Row {
                         start: 1,
+                        start_ticks: None,
                         group: Some(77),
                         memory_bytes: 900,
                         parent: None,
@@ -1044,7 +1258,8 @@ mod tests {
                 .command_memory_sample_with(
                     &ProcessIdentity {
                         pid: 78,
-                        started_seconds: 1
+                        started_seconds: 1,
+                        started_ticks: None,
                     },
                     crate::model::MemoryMetric::Rss,
                     |_, row| Some(row.memory_bytes)
@@ -1078,6 +1293,7 @@ mod tests {
                 ProcessIdentity {
                     pid: parent_pid,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 77,
                 vec![],
@@ -1086,6 +1302,7 @@ mod tests {
                 ProcessIdentity {
                     pid: child_pid,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 77,
                 vec![],
@@ -1102,7 +1319,8 @@ mod tests {
                 .command_memory_sample_with(
                     &ProcessIdentity {
                         pid: parent_pid,
-                        started_seconds: 1
+                        started_seconds: 1,
+                        started_ticks: None,
                     },
                     crate::model::MemoryMetric::PssAnon,
                     |pid, _| anonymous_memory_bytes(root.path(), pid)
@@ -1121,7 +1339,8 @@ mod tests {
                 .command_memory_sample_with(
                     &ProcessIdentity {
                         pid: parent_pid,
-                        started_seconds: 1
+                        started_seconds: 1,
+                        started_ticks: None,
                     },
                     crate::model::MemoryMetric::PssAnon,
                     |pid, _| anonymous_memory_bytes(root.path(), pid)
@@ -1139,6 +1358,7 @@ mod tests {
         let cargo = ProcessIdentity {
             pid: 78,
             started_seconds: 1,
+            started_ticks: None,
         };
         // Use an existing PID so ESRCH alone cannot hide this race.
         let rustc = std::process::id();
@@ -1155,6 +1375,7 @@ mod tests {
                 ProcessIdentity {
                     pid: rustc,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 77,
                 vec!["rustc".into()],
@@ -1374,6 +1595,7 @@ mod memory_tree_tests {
         let identity = ProcessIdentity {
             pid: parent,
             started_seconds: 1,
+            started_ticks: None,
         };
         let mut processes = Processes::test_snapshot([
             (identity.clone(), parent, vec![]),
@@ -1381,6 +1603,7 @@ mod memory_tree_tests {
                 ProcessIdentity {
                     pid: child,
                     started_seconds: 1,
+                    started_ticks: None,
                 },
                 parent,
                 vec![],

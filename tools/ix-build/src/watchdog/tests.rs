@@ -25,16 +25,19 @@ fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {
         let worker = ProcessIdentity {
             pid: 10_000,
             started_seconds: 1,
+            started_ticks: None,
         };
         let watchdog = ProcessIdentity {
             pid: 20_000,
             started_seconds: 1,
+            started_ticks: None,
         };
         store.transaction(|state, _| {
             let row = state.find_mut(&id)?;
             row.client = Some(ProcessIdentity {
                 pid: 2_000_000_000,
                 started_seconds: 1,
+                started_ticks: None,
             });
             if control == "foreign-client" {
                 row.client_pid_namespace = Some("foreign-namespace".into());
@@ -45,6 +48,7 @@ fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {
                     command: Some(ProcessIdentity {
                         pid: 2_000_000_001,
                         started_seconds: 1,
+                        started_ticks: None,
                     }),
                     ..crate::model::LeaseRecord::default()
                 });
@@ -89,6 +93,7 @@ fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {
                         ProcessIdentity {
                             pid: 2_000_000_000,
                             started_seconds: 1,
+                            started_ticks: None,
                         },
                         2_000_000_000,
                         vec!["caller".into()],
@@ -99,6 +104,7 @@ fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {
                         ProcessIdentity {
                             pid: 20_001,
                             started_seconds: 1,
+                            started_ticks: None,
                         },
                         20_000,
                         vec!["rustc".into()],
@@ -172,6 +178,7 @@ fn simulated_processes(
         let command = ProcessIdentity {
             pid: watchdog.pid + index + 1,
             started_seconds: 1,
+            started_ticks: None,
         };
         (command, watchdog.pid, vec!["cargo-command".to_owned()])
     }));
@@ -195,10 +202,12 @@ fn scenario(command_members: u32) -> Result<()> {
     let worker = ProcessIdentity {
         pid: 10_000,
         started_seconds: 1,
+        started_ticks: None,
     };
     let watchdog = ProcessIdentity {
         pid: 20_000,
         started_seconds: 1,
+        started_ticks: None,
     };
     let now = crate::runtime::now_ms()?;
     let clock = crate::runtime::clock_ms()?;
@@ -382,10 +391,12 @@ fn completed_command_missing_from_census_does_not_exhaust_one_poll_limit() -> Re
     let worker = ProcessIdentity {
         pid: 10_000,
         started_seconds: 1,
+        started_ticks: None,
     };
     let watchdog = ProcessIdentity {
         pid: 20_000,
         started_seconds: 1,
+        started_ticks: None,
     };
     store.transaction(|state, _| {
         let request = state.find_mut(&id)?;
@@ -400,6 +411,7 @@ fn completed_command_missing_from_census_does_not_exhaust_one_poll_limit() -> Re
             command: Some(ProcessIdentity {
                 pid: 2_000_000_000,
                 started_seconds: 1,
+                started_ticks: None,
             }),
             memory_enforcement: MemoryEnforcement::RssWatchdog,
             ..Default::default()
@@ -505,10 +517,12 @@ fn moved_live_command_with_no_readable_memory_still_exhausts_failure_limit() -> 
     let worker = ProcessIdentity {
         pid: 10_000,
         started_seconds: 1,
+        started_ticks: None,
     };
     let watchdog = ProcessIdentity {
         pid: 20_000,
         started_seconds: 1,
+        started_ticks: None,
     };
     store.transaction(|state, _| {
         let request = state.find_mut(&id)?;
@@ -523,6 +537,7 @@ fn moved_live_command_with_no_readable_memory_still_exhausts_failure_limit() -> 
             command: Some(ProcessIdentity {
                 pid: u32::MAX,
                 started_seconds: 1,
+                started_ticks: None,
             }),
             memory_enforcement: MemoryEnforcement::RssWatchdog,
             ..Default::default()
@@ -541,6 +556,7 @@ fn moved_live_command_with_no_readable_memory_still_exhausts_failure_limit() -> 
                     ProcessIdentity {
                         pid: u32::MAX,
                         started_seconds: 1,
+                        started_ticks: None,
                     },
                     u32::MAX,
                     vec!["moved-command".into()],

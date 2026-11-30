@@ -52,11 +52,13 @@ struct Observed {
     local_pid: Option<u32>,
     namespace: Option<String>,
     started_seconds: Option<u64>,
+    started_ticks: Option<u64>,
     arguments: Vec<String>,
     live: bool,
 }
 
 fn observations() -> Result<Vec<Observed>> {
+    let births = crate::process::birth_ticks();
     let system = System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::everything().without_tasks()),
     );
@@ -94,6 +96,7 @@ fn observations() -> Result<Vec<Observed>> {
             local_pid,
             namespace,
             started_seconds: process.map(|row| row.start_time()),
+            started_ticks: crate::process::stable_start_ticks(&births, host_pid),
             arguments: process
                 .map(|row| {
                     row.cmd()
@@ -142,15 +145,18 @@ fn decide(
             {
                 continue;
             }
-            let birth_matches = identity
-                .is_some_and(|identity| row.started_seconds == Some(identity.started_seconds));
+            let birth = identity.and_then(|identity| {
+                row.started_seconds
+                    .and_then(|seconds| identity.birth_matches(seconds, row.started_ticks))
+            });
+            let birth_matches = birth == Some(true);
             if identity.is_some_and(|identity| row.local_pid == Some(identity.pid) && birth_matches)
                 || tagged
             {
                 live_evidence.push(format!("{role}:host_pid={}", row.host_pid));
                 worker_live |= role == "worker";
             } else if role == "worker"
-                && (row.started_seconds.is_none() || birth_matches || tagged)
+                && (birth.is_none() || birth_matches || tagged)
                 && identity.is_some_and(|identity| {
                     row.local_pid.is_none() || row.local_pid == Some(identity.pid)
                 })
