@@ -1089,6 +1089,7 @@ pub(crate) fn handoff_worker(store: &Store, id: &RequestId) -> Result<Option<Chi
     })
 }
 
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn spawn_worker_with<T>(
     store: &Store,
     id: &RequestId,
@@ -1130,7 +1131,11 @@ fn spawn_worker_with<T>(
                 && claim.store_id == store_id
                 && claim.request_id == *id
                 && claim.generation == request.worker_generation
-                && (claim.worker.is_none() || claim.worker.as_ref() != request.worker.as_ref())
+                && (claim.worker.is_none()
+                    || !crate::process::same_process(
+                        claim.worker.as_ref(),
+                        request.worker.as_ref(),
+                    ))
         });
         if !pending
             && request
@@ -1372,6 +1377,7 @@ fn recover_with_processes(
     )
 }
 
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn recover_with_boot(
     store: &Store,
     read_processes: impl FnOnce() -> Processes,
@@ -1411,7 +1417,7 @@ fn recover_with_boot(
             let mut origin_namespace = request.pid_namespace.clone();
             if request.phase == Phase::Queued && let Some(claim) = store.claim(&request.id)?
                 && matches!(claim.protocol, 1 | 2) && claim.store_id == state.store_id && claim.generation == request.worker_generation
-                && (claim.worker.is_none() || claim.worker.as_ref() != request.worker.as_ref()) {
+                && (claim.worker.is_none() || !crate::process::same_process(claim.worker.as_ref(), request.worker.as_ref())) {
                 if claim.pid_namespace == pid_namespace {
                     respawn.push(request.id.clone());
                     continue;
@@ -2272,8 +2278,9 @@ struct WorkerFence {
 }
 
 impl WorkerFence {
+    /// Implements: FR-005-AC-4. Provenance: SWM-622.
     fn owns(&self, request: &Request) -> bool {
-        request.worker.as_ref() == Some(&self.identity)
+        crate::process::same_process(request.worker.as_ref(), Some(&self.identity))
             && request.worker_generation == self.generation
     }
 
@@ -2300,7 +2307,7 @@ fn registered_worker(
             && claim.request_id == request.id
             && claim.generation == request.worker_generation
             && claim.worker.is_some()
-            && claim.worker.as_ref() == request.worker.as_ref()
+            && crate::process::same_process(claim.worker.as_ref(), request.worker.as_ref())
     })
 }
 
@@ -3523,13 +3530,14 @@ fn verify_launch_watchdog(
     )
 }
 
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn verify_launch_watchdog_with(
     request: &Request,
     watchdog: &crate::model::ProcessIdentity,
     mut read: impl FnMut() -> Processes,
     mut pause: impl FnMut(),
 ) -> Result<()> {
-    if request.watchdog.as_ref() != Some(watchdog) {
+    if !crate::process::same_process(request.watchdog.as_ref(), Some(watchdog)) {
         return Err(Error::new(
             ErrorCode::State,
             format!(

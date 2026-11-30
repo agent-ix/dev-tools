@@ -6,6 +6,51 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-4. Provenance: SWM-622.
+#[cfg(target_os = "linux")]
+#[test]
+fn birth_drift_preserves_registered_worker_and_fence() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let identity = ProcessIdentity {
+        pid: 42,
+        started_seconds: 100,
+    };
+    let fence = claim_worker(&store, &id, &identity)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing fence"))?;
+    let (state, _) = store.snapshot()?;
+    let original = state.find(&id)?.clone();
+    let claim = crate::model::WorkerClaim {
+        protocol: 2,
+        store_id: state.store_id.clone(),
+        request_id: id,
+        generation: fence.generation,
+        launcher: identity.clone(),
+        pid_namespace: None,
+        worker: Some(identity),
+    };
+    for birth in [99, 100, 101, 102] {
+        let mut request = original.clone();
+        if let Some(worker) = request.worker.as_mut() {
+            worker.started_seconds = birth;
+        }
+        assert_eq!(fence.owns(&request), birth != 102, "birth={birth}");
+        assert_eq!(
+            registered_worker(&request, &state.store_id, Some(&claim)),
+            birth != 102,
+            "birth={birth}"
+        );
+    }
+    let mut reused = original;
+    if let Some(worker) = reused.worker.as_mut() {
+        worker.pid += 1;
+    }
+    assert!(!fence.owns(&reused));
+    assert!(!registered_worker(&reused, &state.store_id, Some(&claim)));
+    Ok(())
+}
+
 /// Trace: FR-005-AC-4. Provenance: SWM-622 revert.
 #[test]
 fn reverted_reader_admits_0328_and_0329_state_and_protocol_two_claims() -> Result<()> {
@@ -6984,7 +7029,7 @@ fn launch_identity_names_record_mismatch_unreadable_and_absence() -> Result<()> 
         (vec![], 42, "watchdog_identity_unreadable", 3),
         (
             vec!["watchdog".into(), request.id.0.clone()],
-            43,
+            44,
             "watchdog_identity_mismatch",
             1,
         ),
@@ -7131,6 +7176,51 @@ fn cleanup_eperm_stream_is_deduplicated_and_never_claims_supervision_loss() -> R
         diagnostics
             .observe(nix::errno::Errno::EPERM, true, false)
             .is_none()
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-622.
+#[test]
+fn birth_drift_fix_reads_current_state_without_rewriting_identity_fields() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path())?;
+    let id = queued(&store)?;
+    let identity = ProcessIdentity {
+        pid: 42,
+        started_seconds: 100,
+    };
+    claim_worker(&store, &id, &identity)?;
+    let (before, _) = store.snapshot()?;
+    let claim = crate::model::WorkerClaim {
+        protocol: 2,
+        store_id: before.store_id.clone(),
+        request_id: id.clone(),
+        generation: 1,
+        launcher: identity.clone(),
+        pid_namespace: None,
+        worker: Some(identity.clone()),
+    };
+    store.write_claim(&claim)?;
+    let bytes = std::fs::read(store.path.join("state.json"))?;
+    let claims = std::fs::read(store.path.join(format!("{}.launch.json", id.0)))?;
+    let (loaded, _) = store.snapshot()?;
+    assert_eq!(loaded.find(&id)?.worker.as_ref(), Some(&identity));
+    let loaded_claim = store
+        .claim(&id)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "claim absent"))?;
+    assert_eq!(
+        serde_json::to_value(&loaded_claim)?,
+        serde_json::to_value(&claim)?
+    );
+    assert_eq!(
+        serde_json::to_value(&identity)?,
+        serde_json::json!({"pid":42,"started_seconds":100})
+    );
+    assert_eq!(std::fs::read(store.path.join("state.json"))?, bytes);
+    assert_eq!(
+        std::fs::read(store.path.join(format!("{}.launch.json", id.0)))?,
+        claims
     );
     Ok(())
 }

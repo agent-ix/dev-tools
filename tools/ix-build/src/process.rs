@@ -13,6 +13,32 @@ use crate::model::{ProcessIdentity, RequestId};
 
 mod memory;
 
+/// Compare independently observed birth seconds without changing stored values.
+/// Linux sysinfo adds `/proc/stat` btime to integer start ticks; that boot epoch
+/// can move by one second between censuses. Accept only that observed ±1 second
+/// drift. Other platforms retain exact matching. PID, role, group and request
+/// token checks remain the caller's responsibility; this is not transitive Eq.
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
+pub(crate) fn same_birth_second(recorded: u64, observed: u64) -> bool {
+    recorded.abs_diff(observed) <= u64::from(cfg!(target_os = "linux"))
+}
+
+/// Compare optional process identities while preserving absence and exact PIDs.
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
+pub(crate) fn same_process(
+    recorded: Option<&ProcessIdentity>,
+    observed: Option<&ProcessIdentity>,
+) -> bool {
+    match (recorded, observed) {
+        (Some(recorded), Some(observed)) => {
+            recorded.pid == observed.pid
+                && same_birth_second(recorded.started_seconds, observed.started_seconds)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -195,7 +221,7 @@ impl Processes {
         if self
             .rows
             .get(&root.pid)
-            .is_none_or(|row| row.start != root.started_seconds || row.zombie)
+            .is_none_or(|row| !same_birth_second(root.started_seconds, row.start) || row.zombie)
         {
             return false;
         }
@@ -311,6 +337,7 @@ impl Processes {
         self.role_identity(identity, id, "worker", identity.pid)
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-622.
     pub(crate) fn role_identity(
         &self,
         identity: &ProcessIdentity,
@@ -330,7 +357,7 @@ impl Processes {
         if row.arguments.is_empty() || row.group.is_none() {
             return IdentityState::Unavailable;
         }
-        if row.start == identity.started_seconds
+        if same_birth_second(identity.started_seconds, row.start)
             && row.group == Some(group)
             && row.arguments.iter().any(|argument| argument == &id.0)
             && row.arguments.iter().any(|argument| argument == role)
@@ -443,6 +470,7 @@ impl Processes {
         })
     }
 
+    /// Implements: FR-005-AC-4. Provenance: SWM-622.
     fn birth_identity_absent_with(
         &self,
         identity: &ProcessIdentity,
@@ -452,7 +480,7 @@ impl Processes {
             return false;
         }
         match self.rows.get(&identity.pid) {
-            Some(row) => row.zombie || row.start != identity.started_seconds,
+            Some(row) => row.zombie || !same_birth_second(identity.started_seconds, row.start),
             None => kernel_absent(identity.pid),
         }
     }
@@ -487,7 +515,7 @@ impl Processes {
                 ),
             ));
         };
-        if root_row.start != root.started_seconds {
+        if !same_birth_second(root.started_seconds, root_row.start) {
             return Err(Error::new(
                 ErrorCode::State,
                 format!(
@@ -559,7 +587,7 @@ impl Processes {
         metric: crate::model::MemoryMetric,
         mut memory: impl FnMut(u32, &Row) -> Option<u64>,
     ) -> Option<crate::model::MemorySample> {
-        if self.rows.get(&root.pid)?.start != root.started_seconds {
+        if !same_birth_second(root.started_seconds, self.rows.get(&root.pid)?.start) {
             return None;
         }
         let mut members = BTreeSet::from([root.pid]);
@@ -743,6 +771,83 @@ fn parse_oom_kill_count(events: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// Trace: FR-005-AC-4. Provenance: SWM-622.
+    #[test]
+    fn birth_comparison_has_a_fixed_platform_bound_without_overflow() {
+        let adjacent = cfg!(target_os = "linux");
+        assert!(same_birth_second(100, 100));
+        assert_eq!(same_birth_second(100, 101), adjacent);
+        assert_eq!(same_birth_second(100, 99), adjacent);
+        assert!(!same_birth_second(100, 102));
+        assert!(!same_birth_second(100, 98));
+        assert!(!same_birth_second(0, u64::MAX));
+        assert_eq!(same_birth_second(u64::MAX, u64::MAX - 1), adjacent);
+        assert!(same_process(None, None));
+        let identity = ProcessIdentity {
+            pid: 1,
+            started_seconds: 100,
+        };
+        assert!(!same_process(None, Some(&identity)));
+        assert!(!same_process(Some(&identity), None));
+    }
+    /// Trace: FR-005-AC-4. Provenance: SWM-622.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn birth_drift_keeps_command_sampling_and_ownership() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            started_seconds: 100,
+        };
+        let task = root.path().join(identity.pid.to_string());
+        std::fs::create_dir(&task)?;
+        std::fs::write(task.join("stat"), "1 (command) R 1 1 1\n")?;
+        std::fs::write(task.join("smaps_rollup"), "Pss_Anon: 100 kB\n")?;
+        let id = RequestId("store:r1".into());
+        for observed in [101, 99, 100, 102] {
+            let snapshot = Processes::test_snapshot([(
+                ProcessIdentity {
+                    started_seconds: observed,
+                    ..identity.clone()
+                },
+                identity.pid,
+                vec![id.0.clone(), "worker".into()],
+            )]);
+            if observed == 102 {
+                assert!(
+                    snapshot
+                        .command_memory_sample_at(&identity, root.path())
+                        .is_err()
+                );
+                assert!(snapshot.birth_identity_absent(&identity));
+                assert_eq!(snapshot.identity(&identity, &id), IdentityState::Different);
+            } else {
+                // Repeating beyond the watchdog's failure limit must keep sampling.
+                for _ in 0..9 {
+                    let sample = snapshot.command_memory_sample_at(&identity, root.path())?;
+                    assert_eq!(sample.bytes, 102_400);
+                }
+                assert!(!snapshot.birth_identity_absent(&identity));
+                assert!(snapshot.command_descendant(&identity, identity.pid));
+                assert_eq!(snapshot.identity(&identity, &id), IdentityState::Matching);
+            }
+        }
+        for (group, arguments) in [
+            (identity.pid + 1, vec![id.0.clone(), "worker".into()]),
+            (identity.pid, vec!["other".into()]),
+        ] {
+            let snapshot = Processes::test_snapshot([(
+                ProcessIdentity {
+                    started_seconds: 101,
+                    ..identity.clone()
+                },
+                group,
+                arguments,
+            )]);
+            assert_eq!(snapshot.identity(&identity, &id), IdentityState::Different);
+        }
+        Ok(())
+    }
     /// Trace: FR-005-AC-4. Provenance: SWM-570.
     #[cfg(target_os = "linux")]
     #[test]
@@ -777,7 +882,7 @@ mod tests {
         let reused = super::Processes::test_snapshot(vec![(
             crate::model::ProcessIdentity {
                 pid: 42,
-                started_seconds: 8,
+                started_seconds: 9,
             },
             42,
             vec!["unrelated".into()],

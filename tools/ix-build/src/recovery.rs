@@ -108,6 +108,7 @@ fn observations() -> Result<Vec<Observed>> {
     Ok(rows)
 }
 
+/// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn decide(
     request: &Request,
     hold_ms: u64,
@@ -142,8 +143,11 @@ fn decide(
             {
                 continue;
             }
-            let birth_matches = identity
-                .is_some_and(|identity| row.started_seconds == Some(identity.started_seconds));
+            let birth_matches = identity.is_some_and(|identity| {
+                row.started_seconds.is_some_and(|observed| {
+                    crate::process::same_birth_second(identity.started_seconds, observed)
+                })
+            });
             if identity.is_some_and(|identity| row.local_pid == Some(identity.pid) && birth_matches)
                 || tagged
             {
