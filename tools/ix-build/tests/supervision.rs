@@ -1849,6 +1849,16 @@ fn submitted_watchdog_failure_still_notifies_once() -> TestResult {
         .ok_or("submit did not return the request id")?
         .to_owned();
     observed(|| marker.exists());
+    observed(|| {
+        harness
+            .persisted()
+            .is_ok_and(|state| state["requests"][0]["lease_record"]["command"]["pid"].is_u64())
+    });
+    let command_pid = i32::try_from(
+        harness.persisted()?["requests"][0]["lease_record"]["command"]["pid"]
+            .as_u64()
+            .ok_or("command PID missing")?,
+    )?;
     let watchdog = harness.persisted()?["requests"][0]["watchdog"]["pid"]
         .as_u64()
         .ok_or("watchdog PID missing")?;
@@ -1864,6 +1874,11 @@ fn submitted_watchdog_failure_still_notifies_once() -> TestResult {
     assert_eq!(harness.cli().args(["wait", &id]).status()?.code(), Some(0));
     let request = harness.request(0)?;
     assert_eq!(request["state"], "succeeded");
+    assert_eq!(harness.report()?["used_units"], 0);
+    assert_eq!(
+        kill(Pid::from_raw(command_pid), None),
+        Err(nix::errno::Errno::ESRCH)
+    );
     assert_eq!(
         request["supervision_warning"],
         "watchdog exited or its birth identity could not be verified; worker continued supervision"
