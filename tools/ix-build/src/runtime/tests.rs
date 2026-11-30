@@ -6,6 +6,82 @@ use std::sync::mpsc;
 
 use super::*;
 
+/// Trace: FR-005-AC-4.
+#[test]
+fn linux_tick_worker_admits_after_coexistence_roundtrip() -> Result<()> {
+    for legacy_rewrite in [false, true] {
+        let root = tempfile::tempdir()?;
+        let store = store(root.path())?;
+        let id = queued(&store)?;
+        store.begin_coexistence()?;
+        let identity = ProcessIdentity {
+            pid: std::process::id(),
+            started_seconds: 7,
+            started_ticks: Some(701),
+        };
+        let (generation, _lease) = spawn_worker_with(&store, &id, false, |claim, lease| {
+            Ok((claim.generation, lease))
+        })?
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing launch"))?;
+        let fence = claim_spawned_worker(&store, &id, &identity, generation)?
+            .ok_or_else(|| Error::new(ErrorCode::State, "missing worker fence"))?;
+        if legacy_rewrite {
+            // Pre-#112 writers deserialize and rewrite state-v2 without ticks.
+            let path = store.path.join("state-v2.json");
+            let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            for versions in value["requests"]
+                .as_object_mut()
+                .into_iter()
+                .flat_map(|v| v.values_mut())
+            {
+                for request in versions.as_array_mut().into_iter().flatten() {
+                    for role in ["client", "worker", "watchdog"] {
+                        if let Some(identity) = request[role].as_object_mut() {
+                            identity.remove("started_ticks");
+                        }
+                    }
+                }
+            }
+            std::fs::write(path, serde_json::to_vec(&value)?)?;
+            let versions = value["requests"][&id.0]
+                .as_array()
+                .ok_or_else(|| Error::new(ErrorCode::State, "missing legacy request versions"))?;
+            assert!(
+                versions
+                    .iter()
+                    .any(|request| request["worker"]["pid"] == identity.pid)
+            );
+            assert!(
+                versions
+                    .iter()
+                    .all(|request| request["worker"].get("started_ticks").is_none())
+            );
+            assert_eq!(
+                store
+                    .claim(&id)?
+                    .and_then(|claim| claim.worker)
+                    .and_then(|worker| worker.started_ticks),
+                Some(701)
+            );
+        }
+        let (state, _) = store.snapshot()?;
+        let claim = store.claim(&id)?;
+        assert!(fence.owns(state.find(&id)?));
+        assert!(
+            registered_worker(state.find(&id)?, &state.store_id, claim.as_ref()),
+            "legacy_rewrite={legacy_rewrite}"
+        );
+        assert_eq!(status(&store)?.requests[0].reason, None);
+        store.transaction(|state, _| {
+            assert!(fence.owns(state.find(&id)?));
+            Ok(())
+        })?;
+        schedule_queue(&store)?;
+        assert_eq!(store.snapshot()?.0.find(&id)?.phase, Phase::Running);
+    }
+    Ok(())
+}
+
 /// Trace: FR-005-AC-3, FR-005-AC-4. Provenance: SWM-622.
 #[test]
 fn swm622_kani_and_arch_test_enqueue_roundtrip_without_prior_failure() -> Result<()> {

@@ -234,6 +234,31 @@ impl Store {
         Ok(Some(claim))
     }
 
+    /// Restore the birth token that pre-#112 writers omit from state-v2.json.
+    /// The launch sidecar is not rewritten by those writers. Every registration
+    /// fence must still match before it can supply a missing worker extension.
+    /// Implements: FR-005-AC-4.
+    fn restore_worker_ticks(&self, state: &mut State) -> Result<()> {
+        for request in &mut state.requests {
+            if request.phase.terminal() {
+                continue;
+            }
+            let Some(claim) = self.claim(&request.id)? else {
+                continue;
+            };
+            if matches!(claim.protocol, 1 | 2)
+                && claim.store_id == state.store_id
+                && claim.request_id == request.id
+                && claim.generation == request.worker_generation
+                && claim.pid_namespace == request.pid_namespace
+                && let (Some(worker), Some(saved)) = (&mut request.worker, &claim.worker)
+            {
+                worker.restore_ticks_from(saved);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn notice(&self, id: &RequestId) -> Result<Option<RequestNotice>> {
         self.read_member(&format!("{}.notice.json", id.0), 16_384)
     }
@@ -336,6 +361,7 @@ impl Store {
             if coexisting {
                 let extra = coexistence::Extensions::load(self, &state)?;
                 extra.apply(&mut state);
+                self.restore_worker_ticks(&mut state)?;
                 metrics.allow_legacy_gaps(&state)?;
             }
             metrics.reconcile_events(&state.events, state.next_event)?;
@@ -498,6 +524,7 @@ impl Store {
             .transpose()?;
         if let Some(extra) = &mut extensions {
             extra.apply(&mut state);
+            self.restore_worker_ticks(&mut state)?;
             extra.retain(&state);
             extra.capture(&state);
         }
