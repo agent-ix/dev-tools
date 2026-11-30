@@ -97,6 +97,64 @@
       "targets": []
     },
     {
+      "id": 101,
+      "title": "Compile time saved today",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 24,
+        "h": 4
+      },
+      "timeFrom": "now/d",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(ix_kache_hit_compile_seconds_total{host=~\"$host\"}[$__range]) and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"})",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "No observations",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "center",
+        "orientation": "horizontal",
+        "textMode": "value",
+        "text": {
+          "valueSize": 64
+        },
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        }
+      },
+      "description": "Total reported compiler time saved on cache hits since midnight in the dashboard timezone, across the selected hosts and cache roles. Counter resets are handled per series before summing. Missing observations are not shown as zero. When an absolute dashboard range is selected, this stat totals that selected range instead (Grafana disables panel time overrides)."
+    },
+    {
       "id": 2,
       "title": "Kache availability and observation",
       "type": "timeseries",
@@ -106,7 +164,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 1,
+        "y": 5,
         "w": 24,
         "h": 6
       },
@@ -139,7 +197,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 1,
+        "y": 5,
         "w": 8,
         "h": 7
       },
@@ -237,7 +295,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 1,
+        "y": 5,
         "w": 8,
         "h": 7
       },
@@ -287,7 +345,7 @@
     },
     {
       "id": 5,
-      "title": "Compile time saved per hour — stacked total",
+      "title": "Compile time saved per day — stacked total",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -295,14 +353,14 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 8,
+        "y": 12,
         "w": 8,
         "h": 7
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "ix_kache:time_saved_seconds_1h{host=~\"$host\"} and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"}",
+          "expr": "increase(ix_kache_hit_compile_seconds_total{host=~\"$host\"}[1d]) and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"}",
           "legendFormat": "{{host}}",
           "datasource": {
             "type": "prometheus",
@@ -341,7 +399,7 @@
           "sort": "desc"
         }
       },
-      "description": "Rolling one-hour compile time saved on cache hits, stacked by selected host. The top of the stack is total reported time saved across those hosts; each layer shows one host’s contribution. Host-wide kache activity, not attributed to an individual build."
+      "description": "Rolling 24-hour compile time saved on cache hits, stacked by selected host. The top edge is the total across those hosts. Host-wide reported compiler time saved, not elapsed wall-clock time or attributed to an individual build."
     },
     {
       "id": 6,
@@ -353,7 +411,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 8,
+        "y": 12,
         "w": 8,
         "h": 7
       },
@@ -410,6 +468,66 @@
                 "value": 0
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^draco (used|cap)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^luna (used|cap)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^titan (used|cap)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^terra (used|cap)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
           }
         ]
       },
@@ -438,7 +556,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 8,
+        "y": 12,
         "w": 8,
         "h": 7
       },
@@ -507,7 +625,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 15,
+        "y": 19,
         "w": 8,
         "h": 7
       },
@@ -554,7 +672,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 15,
+        "y": 19,
         "w": 8,
         "h": 7
       },
@@ -601,7 +719,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 15,
+        "y": 19,
         "w": 8,
         "h": 7
       },
@@ -657,7 +775,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 22,
+        "y": 26,
         "w": 8,
         "h": 7
       },
@@ -728,7 +846,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 29,
+        "y": 33,
         "w": 24,
         "h": 1
       },
@@ -745,7 +863,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 30,
+        "y": 34,
         "w": 8,
         "h": 7
       },
@@ -802,7 +920,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 30,
+        "y": 34,
         "w": 8,
         "h": 7
       },
@@ -850,7 +968,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 30,
+        "y": 34,
         "w": 8,
         "h": 7
       },
@@ -908,7 +1026,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 37,
+        "y": 41,
         "w": 8,
         "h": 7
       },
@@ -956,7 +1074,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 37,
+        "y": 41,
         "w": 8,
         "h": 7
       },
@@ -1011,7 +1129,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 44,
+        "y": 48,
         "w": 24,
         "h": 1
       },
@@ -1028,7 +1146,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 45,
+        "y": 49,
         "w": 8,
         "h": 7
       },
@@ -1102,7 +1220,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 45,
+        "y": 49,
         "w": 8,
         "h": 7
       },
@@ -1150,7 +1268,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 99,
+        "y": 103,
         "w": 24,
         "h": 6
       },
