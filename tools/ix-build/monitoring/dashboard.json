@@ -345,7 +345,7 @@
     },
     {
       "id": 5,
-      "title": "Compile time saved per day — stacked total",
+      "title": "Compile time saved per day",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -360,34 +360,44 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "increase(ix_kache_hit_compile_seconds_total{host=~\"$host\"}[1d]) and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"}",
-          "legendFormat": "{{host}}",
+          "expr": "sum(increase(ix_kache_hit_compile_seconds_total{host=~\"$host\"}[1d]) and on(host) ix_build_cache_policy_info{cache_role=~\"$cache_role\"})",
+          "legendFormat": "Total saved",
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
-          }
+          },
+          "interval": "1d",
+          "instant": false,
+          "range": true
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "s",
           "custom": {
-            "fillOpacity": 45,
+            "fillOpacity": 90,
             "lineInterpolation": "linear",
-            "lineWidth": 2,
+            "lineWidth": 0,
             "showPoints": "never",
             "stacking": {
-              "mode": "normal",
+              "mode": "none",
               "group": "A"
-            }
+            },
+            "drawStyle": "bars",
+            "barAlignment": -1,
+            "barWidthFactor": 0.8
           },
-          "min": 0
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          }
         },
         "overrides": []
       },
       "options": {
         "legend": {
-          "showLegend": true,
+          "showLegend": false,
           "placement": "bottom",
           "displayMode": "table",
           "calcs": [
@@ -395,11 +405,13 @@
           ]
         },
         "tooltip": {
-          "mode": "multi",
+          "mode": "single",
           "sort": "desc"
         }
       },
-      "description": "Rolling 24-hour compile time saved on cache hits, stacked by selected host. The top edge is the total across those hosts. Host-wide reported compiler time saved, not elapsed wall-clock time or attributed to an individual build."
+      "description": "One bar is the total reported compiler time saved across selected hosts and cache roles for a completed day. The query evaluates at midnight in the dashboard timezone with a one-day step; each bar extends backward from that midnight over the day it totals. Hover timestamps mark the end of the day. The top stat shows today so far separately. Counter resets are handled per series before summing; missing observations remain missing. The default view shows the past week; an absolute dashboard range overrides the panel range.",
+      "timeFrom": "now-7d/d",
+      "interval": "1d"
     },
     {
       "id": 6,
