@@ -232,8 +232,14 @@ an atomic snapshot and remains available while a writer holds that lock.
 `wait` attaches to an existing request and returns its recorded exit status.
 It preserves the request id and queue age.
 
-Use `submit` when the caller should exit while the build continues. It accepts
-the same admission options as `run` and prints `request=<id>` immediately.
+Use `submit` when the caller should exit while the build continues. On Linux it
+requires the installed store's verified host PID namespace; sandboxes and stores
+without that verification must use `run`. A process group cannot survive the
+destruction of its PID namespace. Submit reports success only after its worker
+registers. An abandoned detached queued request ends with `supervision_lost`
+after a ten-second startup grace, freeing its queue position and reservation.
+Live legacy workers retain their existing behavior. Submit accepts the same
+admission options as `run` and prints `request=<id>` after worker registration.
 Wait for the result in the background, or configure a completion command; do
 not poll `status`:
 

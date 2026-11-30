@@ -1077,6 +1077,80 @@ pub(crate) fn spawn_worker(store: &Store, id: &RequestId) -> Result<Option<Child
     })
 }
 
+/// Trace: FR-005-AC-7. Provenance: SWM-621.
+pub(crate) fn check_submit_namespace(store: &Store) -> Result<()> {
+    if cfg!(target_os = "linux")
+        && !crate::writable::is_installed_host_namespace(
+            &store.path,
+            crate::process::boot_id().as_deref(),
+            crate::process::pid_namespace().ok().flatten().as_deref(),
+        )
+    {
+        return Err(Error::new(
+            ErrorCode::Request,
+            "submit requires the verified host PID namespace; use ix-build run in a sandbox or when the host namespace cannot be verified",
+        ));
+    }
+    Ok(())
+}
+
+const SUBMIT_REGISTRATION_MS: u64 = 10_000;
+
+/// Trace: FR-005-AC-7. Provenance: SWM-621.
+pub(crate) fn start_submitted_worker(store: &Store, id: &RequestId) -> Result<()> {
+    let result = (|| {
+        let mut child = spawn_worker(store, id)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::State,
+                "submit worker could not start; use ix-build run",
+            )
+        })?;
+        let started = std::time::Instant::now();
+        loop {
+            let (state, _) = store.snapshot()?;
+            let request = state.find(id)?;
+            if request.phase != Phase::Queued
+                || registered_worker(request, &state.store_id, store.claim(id)?.as_ref())
+            {
+                crate::scheduler::detach(child);
+                return Ok(());
+            }
+            if child.try_wait()?.is_some()
+                || started.elapsed() >= Duration::from_millis(SUBMIT_REGISTRATION_MS)
+            {
+                crate::scheduler::detach(child);
+                return Err(Error::new(
+                    ErrorCode::State,
+                    "submit worker did not register; use ix-build run",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    if let Err(error) = &result {
+        store.transaction(|state, config| {
+            if state.find(id)?.phase == Phase::Queued {
+                state.find_mut(id)?.supervision_detail = Some(error.to_string());
+                state.finish(
+                    id,
+                    Completion {
+                        reason: Some("supervision_lost"),
+                        ..Completion::default()
+                    },
+                    config,
+                    now_ms()?,
+                    clock_ms()?,
+                )?;
+            }
+            Ok(())
+        })?;
+    }
+    result.map_err(|mut error| {
+        error.message = format!("submit worker failed: {}; use ix-build run", error.message).into();
+        error
+    })
+}
+
 pub(crate) fn handoff_worker(store: &Store, id: &RequestId) -> Result<Option<Child>> {
     if !cfg!(target_os = "linux") {
         return Err(Error::new(
@@ -1410,9 +1484,46 @@ fn recover_with_boot(
         }
         let mut respawn = Vec::new();
         let mut finish = Vec::new();
+        let mut abandoned = Vec::new();
         for request in &mut state.requests {
             if request.phase.terminal() {
                 continue;
+            }
+            if request.detached && request.phase == Phase::Queued
+                && clock.saturating_sub(request.enqueued_clock_ms) >= SUBMIT_REGISTRATION_MS
+            {
+                let claim = store.claim(&request.id)?;
+                let pending = claim.as_ref().is_some_and(|claim| {
+                    matches!(claim.protocol, 1 | 2) && claim.store_id == state.store_id
+                        && claim.generation == request.worker_generation
+                        && !registered_worker(request, &state.store_id, Some(claim))
+                });
+                let namespace = claim.as_ref().filter(|claim| {
+                    claim.store_id == state.store_id && claim.generation == request.worker_generation
+                }).map_or(&request.pid_namespace, |claim| &claim.pid_namespace);
+                // Protocol-2 workers own this lock for their entire lifetime,
+                // including install handoff. Unlike PIDs, it crosses namespaces.
+                let claimed_worker_gone = claim.as_ref().is_some_and(|claim| {
+                    claim.protocol == 2 && claim.store_id == state.store_id
+                        && claim.request_id == request.id
+                        && claim.generation == request.worker_generation
+                }) && store.try_lock_member(&format!("{}.spawn.lock", request.id.0))?.is_some();
+                let pending_launcher = pending && namespace == &pid_namespace
+                    && request.worker.as_ref().is_some_and(|worker| {
+                        matches!(processes.identity(worker, &request.id), IdentityState::Absent | IdentityState::Different)
+                    });
+                let dead = request.worker.as_ref().is_none_or(|worker| {
+                    namespace == &pid_namespace
+                        && matches!(processes.identity(worker, &request.id), IdentityState::Absent | IdentityState::Different)
+                        && group_absent(worker.pid)
+                }) || namespace.as_ref().is_some_and(|namespace| {
+                    namespaces.as_ref().and_then(|snapshot| snapshot.alive(namespace)) == Some(false)
+                });
+                if claimed_worker_gone || pending_launcher || dead || rebooted {
+                    request.supervision_detail = Some("submitted worker never registered or is gone; use ix-build run to retry".into());
+                    abandoned.push(request.id.clone());
+                    continue;
+                }
             }
             let mut origin_namespace = request.pid_namespace.clone();
             if request.phase == Phase::Queued && let Some(claim) = store.claim(&request.id)?
@@ -1487,6 +1598,11 @@ fn recover_with_boot(
                 }
                 Phase::Succeeded | Phase::Failed | Phase::TimedOut | Phase::Cancelled => {}
             }
+        }
+        for id in abandoned {
+            state.finish(&id, Completion {
+                reason: Some("supervision_lost"), ..Completion::default()
+            }, config, now, clock)?;
         }
         finish.sort_by(|left, right| left.0.cmp(&right.0));
         finish.dedup();
@@ -1603,7 +1719,7 @@ fn status_with_clock(
                 }
                 if worker_unregistered {
                     blocks.push(ix_build::wire::BlockObservation {
-                        reason: "legacy_worker_requires_reattach".into(),
+                        reason: queued_worker_reason(request).into(),
                         value: 1.0,
                         limit: 0.0,
                         seconds: 0.0,
@@ -1690,7 +1806,7 @@ fn status_with_clock(
                     if queue_hold.is_some() {
                         Some("install_drain".into())
                     } else if worker_unregistered {
-                        Some("legacy_worker_requires_reattach".into())
+                        Some(queued_worker_reason(request).into())
                     } else {
                         state
                             .admission_reason(&request.id, &config, sample.as_ref(), now, clock)?
@@ -2295,6 +2411,14 @@ impl WorkerFence {
     }
 }
 
+fn queued_worker_reason(request: &Request) -> &'static str {
+    if request.detached {
+        "submitted_worker_not_registered"
+    } else {
+        "legacy_worker_requires_reattach"
+    }
+}
+
 /// Implements: FR-005-AC-4. Provenance: SWM-580.
 fn registered_worker(
     request: &Request,
@@ -2467,7 +2591,7 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
                 request.trace.position = positions.get(&id.0).copied();
                 request.reason = reason.map(str::to_owned);
                 if request.worker.is_some() && !registered {
-                    request.reason = Some("legacy_worker_requires_reattach".to_owned());
+                    request.reason = Some(queued_worker_reason(request).to_owned());
                 }
                 if changed {
                     state.event(&id, config, now, clock)?;
