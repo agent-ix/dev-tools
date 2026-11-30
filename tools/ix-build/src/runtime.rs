@@ -5129,7 +5129,6 @@ pub(crate) fn prune_exported(store: &Store, exported_only: bool) -> Result<usize
             "stderr",
             "notice.json",
             "launch.json",
-            "launch-v2.json",
             "spawn.lock",
             "scope-oom.json",
             "cache-plan.json",

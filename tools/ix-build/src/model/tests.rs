@@ -3,35 +3,6 @@
 
 use super::*;
 
-/// Trace: FR-005-AC-4. Provenance: SWM-622.
-#[test]
-fn swm622_birth_identity_roundtrip_keeps_legacy_strict_and_ticks_exact() -> Result<()> {
-    let legacy: ProcessIdentity =
-        serde_json::from_str(r#"{"pid":16,"started_seconds":1796001224}"#)?;
-    assert_eq!(legacy.started_ticks, None);
-    assert_eq!(
-        legacy.birth_matches(1_796_001_225, Some(123_456)),
-        Some(false)
-    );
-    let stable = ProcessIdentity {
-        started_ticks: Some(123_456),
-        ..legacy.clone()
-    };
-    let restored: ProcessIdentity = serde_json::from_slice(&serde_json::to_vec(&stable)?)?;
-    assert_eq!(restored.started_ticks, Some(123_456));
-    assert_eq!(
-        restored.birth_matches(1_796_001_225, Some(123_456)),
-        Some(true)
-    );
-    assert_eq!(
-        restored.birth_matches(1_796_001_224, Some(123_457)),
-        Some(false)
-    );
-    assert_eq!(restored.birth_matches(1_796_001_224, None), None);
-    assert_ne!(stable, legacy);
-    Ok(())
-}
-
 /// Trace: FR-005-AC-4. Provenance: SWM-580.
 #[test]
 fn aged_owner_share_blocked_head_does_not_reserve_against_other_owners() -> Result<()> {
@@ -752,7 +723,6 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
         running.watchdog = Some(ProcessIdentity {
             pid: 42,
             started_seconds: 7,
-            started_ticks: None,
         });
         running.lease_record = Some(LeaseRecord {
             memory_enforcement: if expected == Code::OomKilled {
