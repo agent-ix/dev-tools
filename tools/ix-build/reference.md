@@ -266,7 +266,7 @@ directory before `~/.local/bin` in `.profile`, `.bashrc`, and `.zshrc`.
 `check-install` reads the live store header with its own reader and fails when the store requires a newer reader.
 It lists differing running executable images by PID, version, and hash.
 On macOS, pre-install processes have unverifiable images and explicitly unavailable versions.
-State selection honors `--state` and the current and legacy environment overrides.
+State selection honors `--state` and `IX_BUILD_STATE`.
 
 `ix-build check-install` compares the checked-in
 [`tool-versions.json`](tool-versions.json) pins with each executable. Entries

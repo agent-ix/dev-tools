@@ -5,7 +5,8 @@ description: Run or inspect shared-host build leases with ix-build. Use when coo
 
 # ix-build
 
-The temporary `locked-build` symlink remains during the transition. See the
+Environment settings use `IX_BUILD_*`; `LOCKED_BUILD_*` variables are ignored.
+Existing `locked-build` state and policy paths remain supported. See the
 [namespace and error-code migration](../../tools/ix-build/README.md#transition-from-locked-build).
 
 Use the installed `ix-build` command to submit and inspect builds. Do not write a private wrapper around it.
@@ -258,7 +259,7 @@ An explicit `CARGO_TARGET_DIR` is preserved by `ix-build run` and the Cargo shim
 `check-install` reads the live store header with its own reader and fails on an incompatible minimum reader version.
 It also lists differing running executable images with PID, version, and hash.
 On macOS, a process predating installation has an unverifiable pre-swap image; its version is explicitly unavailable.
-The command honors `--state`, `IX_BUILD_STATE`, and the legacy state override.
+The command honors `--state` and `IX_BUILD_STATE`.
 
 Before touching any host, run the candidate installer's hold compatibility test
 against that host's installed previous-release binary. Verify the binary's

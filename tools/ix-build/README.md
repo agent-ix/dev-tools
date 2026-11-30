@@ -56,9 +56,9 @@ by a legacy writer before new telemetry observes them produce an explicit
 rewinding completed work or its telemetry. Compatible upgrades retain the
 running scheduler and leases.
 
-Environment variables use `IX_BUILD_*`; every legacy `LOCKED_BUILD_*` runtime
-setting remains a fallback during transition. The new spelling wins, and each
-legacy spelling used emits one warning line on stderr (without its value). New diagnostics emit `IB_*`;
+Environment variables use `IX_BUILD_*`; `LOCKED_BUILD_*` variables are ignored.
+Existing state and policy paths containing `locked-build` remain supported,
+including requests persisted by earlier binaries. New diagnostics emit `IB_*`;
 legacy `LB_*` codes remain readable in existing status and ledger data.
 Prometheus metric families keep the `ix_build_*` prefix. Installation retires
 the previous monitoring units and renames their collector file, preventing
