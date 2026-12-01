@@ -31,6 +31,10 @@ round/variant identity.
 - The batch runner SHALL start each declared probe as a distinct process.
 - The batch runner SHALL wait for that process to exit before starting the
   next probe.
+- If a probe's process group still contains processes after its direct command
+  exits, the batch runner SHALL terminate that group within the configured
+  termination grace and SHALL mark the probe failed; it SHALL NOT start the
+  next probe while group members remain.
 - The batch runner SHALL record each probe's ordinal, round/variant identity,
   start and end timestamps, exit code or terminating signal, and system load
   average immediately before and after the probe.
@@ -53,11 +57,11 @@ round/variant identity.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-016-AC-1 | A valid batch starts each probe in manifest order as a distinct process, waiting for each to finish before starting the next, and records the outer request ID and round/variant for every row | Test |
+| FR-016-AC-1 | A valid batch starts each probe in manifest order as a distinct process, waiting for each to finish and leaving no process in its dedicated process group before starting the next, and records the outer request ID and round/variant for every row | Test |
 | FR-016-AC-2 | Each started probe has separate stdout/stderr artifacts and a row with timestamps, exit code or signal, and load averages sampled before and after execution | Test |
 | FR-016-AC-3 | Invalid batch sizes are rejected before a probe starts, and an existing output destination is not overwritten | Test |
 | FR-016-AC-4 | A failing or interrupted batch preserves explicit rows for completed, failed, interrupted, and not-started probes; none is silently retried or reported as a successful measurement | Test |
-| FR-016-AC-5 | The batch command remains inside the outer admitted process tree and does not submit child requests of its own | Inspection |
+| FR-016-AC-5 | The batch command remains inside a verified live outer admitted process tree and does not start children when request environment variables are forged | Test |
 
 ## Dependencies
 

@@ -1,9 +1,10 @@
 # Sequential probe batches
 
 `probe-batch` runs a manifest of one to 30 precompiled commands sequentially
-inside one normal ix-build admission. Each entry launches a new process. The
-runner preserves the manifest's argv, working directory, environment overrides,
-and order; it does not submit nested requests or compile the probe commands.
+inside one verified, live ix-build admission. Each entry launches a new process
+in a dedicated process group. The runner preserves the manifest's argv, working
+directory, environment overrides, and order; it does not submit nested requests
+or compile the probe commands.
 
 Use the command as the admitted command under one `run` request:
 
@@ -111,6 +112,10 @@ The command exits 0 only when all rows succeed; otherwise it exits 1, while
 keeping the record and streams for inspection. Validation errors exit nonzero
 before creating the output directory.
 
-The outer ix-build request owns the complete process tree and its existing
-units, memory cap, and hold deadline. An allowed 30-probe batch is not promised
-to fit every deadline.
+If a probe's direct process exits while members remain in its process group, the
+runner sends that group SIGTERM, waits the configured `termination_grace_ms`,
+then sends SIGKILL if needed. The probe is recorded as `failed`, the batch stops,
+and the next row stays `not_started`. This prevents background work from
+overlapping a later measurement. The outer ix-build request retains the full
+process tree and its existing units, memory cap, and hold deadline. An allowed
+30-probe batch is not promised to fit every deadline.

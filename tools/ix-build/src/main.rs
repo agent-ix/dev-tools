@@ -49,6 +49,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
+use ix_trace_rs::implements;
 use nix::fcntl::{Flock, FlockArg};
 
 use crate::error::Result;
@@ -367,7 +368,7 @@ impl Action {
     }
 }
 
-/// Implements: FR-016-AC-5.
+#[implements("FR-016-AC-5")]
 fn execute(cli: Cli) -> Result<i32> {
     if let Action::ProbeBatch { manifest, output } = &cli.command {
         return probe_batch::run(manifest, output);

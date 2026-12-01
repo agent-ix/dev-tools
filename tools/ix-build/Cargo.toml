@@ -20,6 +20,7 @@ sha2 = "0.10"
 signal-hook = "0.3"
 sysinfo = "0.37"
 thiserror = "2"
+ix-trace-rs = { version = "=0.1.0", git = "https://github.com/agent-ix/ix-trace-rs", rev = "2ce4ebf47f726b9d76388220545cd0abda8a5cfb" }
 tempfile = "3"
 toml_edit = "0.25"
 plist = "1"
