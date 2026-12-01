@@ -12,6 +12,7 @@ use std::sync::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ix_trace_rs::implements;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -1284,6 +1285,7 @@ fn open_request_output(store: &Store, id: &RequestId, suffix: &str) -> Result<st
 }
 
 /// Total captured command output used as durable evidence of forward progress.
+#[implements("FR-005-AC-4")]
 pub(crate) fn output_bytes(store: &Store, id: &RequestId) -> u64 {
     ["stdout", "stderr"]
         .into_iter()

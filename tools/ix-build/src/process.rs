@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use ix_trace_rs::implements;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgid};
 use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind, System};
@@ -584,6 +585,7 @@ impl Processes {
     }
 
     /// Total accumulated CPU time for the command process group excluding its watchdog.
+    #[implements("FR-005-AC-4")]
     pub(crate) fn command_group_cpu_time_ms(
         &self,
         root: &ProcessIdentity,
