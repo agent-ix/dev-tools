@@ -4,6 +4,51 @@
 use super::*;
 use crate::model::ProcessIdentity;
 
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn watchdog_startup_timeout_commits_before_waiting_for_ready() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let policy = root.path().join("policy.json");
+    std::fs::write(&policy, include_bytes!("../../policy.example.json"))?;
+    let store = Store::open(&root.path().join("state"), &policy)?;
+    let id = crate::runtime::enqueue(&store, "owner", "SWM-650", 1, 0, None, &["true".into()])?;
+    let worker = ProcessIdentity {
+        pid: 10_000,
+        started_seconds: 1,
+    };
+    let watchdog = ProcessIdentity {
+        pid: 20_000,
+        started_seconds: 1,
+    };
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        request.phase = Phase::Running;
+        request.worker = Some(worker);
+        request.watchdog = Some(watchdog);
+        request.worker_generation = 1;
+        request.started_at_ms = Some(100);
+        request.started_clock_ms = Some(100);
+        request.command_started_clock_ms = Some(100);
+        request.hold_deadline_clock_ms = Some(200);
+        Ok(())
+    })?;
+
+    store.transaction(|state, _| {
+        let request = state.find_mut(&id)?;
+        assert_eq!(
+            observe_hold_state(request, 200, 100, 0, None),
+            HoldDecision::Expired
+        );
+        Ok(())
+    })?;
+
+    assert_eq!(
+        store.snapshot()?.0.find(&id)?.stop,
+        Some(StopReason::TimedOut)
+    );
+    Ok(())
+}
+
 /// Provenance: SWM-400. Trace: FR-005-AC-2, FR-005-AC-4
 #[test]
 fn orphan_without_client_or_command_releases_lease_in_one_poll() -> Result<()> {

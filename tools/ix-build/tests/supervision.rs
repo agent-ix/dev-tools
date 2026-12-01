@@ -155,7 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let id = row["id"].as_str().ok_or("missing request id")?;
             eprintln!(
                 "{row}\nWORKER: {}",
-                fs::read_to_string(harness.state.join(format!("{id}.stderr")))?
+                fs::read_to_string(harness.state.join(format!("{id}.worker.stderr")))?
             );
         }
     }
@@ -767,7 +767,7 @@ fn deliberate_scope_oom_reports_limit_and_measured_memory() -> TestResult {
     policy["on_missing_cgroup"] = json!("refuse");
     fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
     let stderr = harness.root.path().join("caller.stderr");
-    let mut child = harness.command_with_stderr(
+    let child = harness.command_with_stderr(
         "oom",
         &harness.root.path().join("oom"),
         &harness.root.path().join("unused"),
@@ -1427,7 +1427,11 @@ impl Harness {
             .arg("--exact")
             .arg("subprocess_fixture")
             .arg("--ignored")
-            .arg("--nocapture")
+            .arg(if mode == "ignore-term" {
+                "--quiet"
+            } else {
+                "--nocapture"
+            })
             .arg("--skip")
             .arg(marker)
             .env("IX_BUILD_FIXTURE_MODE", mode)
@@ -1569,10 +1573,12 @@ fn complete_before(
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        assert!(
-            Instant::now() < deadline,
-            "command survived the cancellation/hold cleanup deadline"
-        );
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::other(
+                "command survived the cancellation/hold cleanup deadline",
+            )
+            .into());
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1974,7 +1980,7 @@ fn hold_timeout_kills_the_group_before_releasing_capacity() -> TestResult {
     let run_output = String::from_utf8(output.stderr)?;
     let diagnostics = run_output
         .lines()
-        .filter(|line| line.starts_with("ix-build: "))
+        .filter(|line| line.starts_with("ix-build: IB_HOLD_TIMEOUT "))
         .collect::<Vec<_>>();
     assert_eq!(diagnostics.len(), 1, "{run_output}");
     assert!(
@@ -1986,11 +1992,13 @@ fn hold_timeout_kills_the_group_before_releasing_capacity() -> TestResult {
         "{run_output}"
     );
     assert!(
-        diagnostics[0].contains(" (elapsed_ms) killed=pgid:"),
+        diagnostics[0].contains(" (output_or_cpu_inactivity_ms) killed=pgid:"),
         "{run_output}"
     );
     assert_eq!(harness.request(0)?["state"], "timed_out");
     let request = harness.request(0)?;
+    // The Rust test harness emits a startup line; it earns one interval, then stalls.
+    assert_eq!(request["hold_extensions"], 1, "{request}");
     assert_eq!(request["code"], "IB_HOLD_TIMEOUT");
     assert_eq!(request["message"], diagnostics[0]);
     let reason = request["reason"]
@@ -1999,12 +2007,135 @@ fn hold_timeout_kills_the_group_before_releasing_capacity() -> TestResult {
         .to_owned();
     assert!(reason.contains("hold_ms=3000 ms"), "{reason}");
     assert!(
-        reason.contains("change the limit in policy hold_ms"),
+        reason.contains("change the inactivity limit in policy hold_ms"),
         "{reason}"
     );
     assert_eq!(harness.report()?["used_units"], 0);
     assert!(!fixture_alive(&marker)?);
     assert!(!fixture_alive(&descendant)?);
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn hold_deadline_extends_on_output_progress_and_retains_partial_results() -> TestResult {
+    let harness = Harness::new(1, 1000)?;
+    let marker = harness.root.path().join("progress-started");
+    let child = harness.command_with_stderr(
+        "progress",
+        &marker,
+        &harness.root.path().join("unused-release"),
+        1,
+        Stdio::piped(),
+    )?;
+    observed(|| marker.exists());
+    let output = child.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}\nrequest={}",
+        String::from_utf8_lossy(&output.stderr),
+        harness.request(0)?
+    );
+    let warning = String::from_utf8(output.stderr)?;
+    assert!(
+        warning.contains("inactivity interval extended"),
+        "{warning}"
+    );
+
+    let request = harness.request(0)?;
+    assert_eq!(request["state"], "succeeded", "{request}");
+    let id = request["request_id"].as_str().ok_or("request ID missing")?;
+    let stdout = fs::read_to_string(harness.state.join(format!("{id}.stdout")))?;
+    assert!(stdout.contains("partial-progress-"), "{stdout}");
+    assert!(
+        request["hold_extensions"]
+            .as_u64()
+            .ok_or("hold extension count missing")?
+            >= 1,
+        "{request}"
+    );
+    assert!(
+        request["hold_output_bytes"]
+            .as_u64()
+            .ok_or("hold output byte count missing")?
+            > 0,
+        "{request}"
+    );
+    let persisted = harness.persisted()?;
+    assert_eq!(
+        persisted["requests"][0]["hold_extensions"], request["hold_extensions"],
+        "{persisted}"
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn hold_deadline_extends_on_silent_cpu_progress() -> TestResult {
+    let harness = Harness::new(1, 300)?;
+    let marker = harness.root.path().join("cpu-progress-started");
+    let child = harness.command_with_stderr(
+        "cpu-progress",
+        &marker,
+        &harness.root.path().join("unused-release"),
+        1,
+        Stdio::piped(),
+    )?;
+    observed(|| marker.exists());
+    let output = child.wait_with_output()?;
+    let request = harness.request(0)?;
+    let id = request["request_id"].as_str().ok_or("request ID missing")?;
+    let worker = fs::read_to_string(harness.state.join(format!("{id}.worker.stderr")))?;
+    assert!(
+        output.status.success(),
+        "{}\nrequest={}\nworker={}",
+        String::from_utf8_lossy(&output.stderr),
+        request,
+        worker
+    );
+    let warning = String::from_utf8(output.stderr)?;
+    assert!(warning.contains("process CPU progressed"), "{warning}");
+
+    assert_eq!(request["state"], "succeeded", "{request}");
+    assert!(
+        request["hold_extensions"].as_u64().unwrap_or(0) >= 2,
+        "{request}"
+    );
+    assert!(
+        request["hold_cpu_time_ms"].as_u64().unwrap_or(0) > 0,
+        "{request}"
+    );
+    Ok(())
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn inactivity_timeout_keeps_output_written_before_termination() -> TestResult {
+    let harness = Harness::new(1, 1000)?;
+    let marker = harness.root.path().join("partial-started");
+    let child = harness.command_with_stderr(
+        "progress-then-hang",
+        &marker,
+        &harness.root.path().join("unused-release"),
+        1,
+        Stdio::piped(),
+    )?;
+    observed(|| marker.exists());
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(124));
+    let warning = String::from_utf8(output.stderr)?;
+    assert!(
+        warning.contains("inactivity interval extended"),
+        "{warning}"
+    );
+
+    let request = harness.request(0)?;
+    assert_eq!(request["state"], "timed_out", "{request}");
+    assert_eq!(request["hold_extensions"], 1, "{request}");
+    let id = request["request_id"].as_str().ok_or("request ID missing")?;
+    let stdout = fs::read_to_string(harness.state.join(format!("{id}.stdout")))?;
+    assert!(stdout.contains("partial-result-before-timeout"), "{stdout}");
+    assert_eq!(harness.report()?["used_units"], 0);
     Ok(())
 }
 
@@ -2176,9 +2307,12 @@ fn relative_host_sample_paths_work_from_another_directory_and_prune_removes_logs
     let request = harness.request(0)?;
     let id = request["request_id"].as_str().ok_or("ID missing")?;
     let log = harness.state.join(format!("{id}.stdout"));
+    let worker_log = harness.state.join(format!("{id}.worker.stderr"));
     assert!(log.exists());
+    assert!(worker_log.exists());
     assert!(harness.output("prune")?.status.success());
     assert!(!log.exists());
+    assert!(!worker_log.exists());
     assert_eq!(harness.report()?["requests"], json!([]));
     assert_eq!(harness.report()?["pruned_events"], 4);
     Ok(())
@@ -2526,7 +2660,7 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
         !caller.contains("watchdog supervision unavailable"),
         "{caller}"
     );
-    let worker_output = fs::read_to_string(harness.state.join(format!("{id}.stderr")))?;
+    let worker_output = fs::read_to_string(harness.state.join(format!("{id}.worker.stderr")))?;
     assert!(
         !worker_output.contains("watchdog supervision unavailable"),
         "{worker_output}"
@@ -2644,7 +2778,7 @@ fn cancellation_after_supervisor_loss_stops_owned_descendants_and_preserves_unre
 /// Trace: FR-005-AC-4
 #[test]
 fn hold_deadline_survives_supervisor_loss_and_stops_term_resistant_descendants() -> TestResult {
-    let harness = Harness::new(1, 15000)?;
+    let harness = Harness::new(1, 4000)?;
     let marker = harness.root.path().join("owned");
     let descendant = marker.with_extension("descendant");
     let mut child = harness.command(
@@ -2658,10 +2792,13 @@ fn hold_deadline_survives_supervisor_loss_and_stops_term_resistant_descendants()
         .as_u64()
         .ok_or("PID missing")?;
     kill(Pid::from_raw(i32::try_from(pid)?), Signal::SIGKILL)?;
-    assert_eq!(
-        complete_before(&mut child, Duration::from_secs(30))?.code(),
-        Some(124)
-    );
+    let status = complete_before(&mut child, Duration::from_secs(10)).map_err(|error| {
+        std::io::Error::other(format!(
+            "{error}; request={}",
+            harness.request(0).unwrap_or_default()
+        ))
+    })?;
+    assert_eq!(status.code(), Some(124));
     assert_eq!(harness.request(0)?["state"], "timed_out");
     let request = harness.request(0)?;
     let reason = request["reason"]
@@ -2669,9 +2806,9 @@ fn hold_deadline_survives_supervisor_loss_and_stops_term_resistant_descendants()
         .ok_or("reason missing")?
         .to_owned();
     assert!(reason.contains("hold_timeout"), "{reason}");
-    assert!(reason.contains("hold_ms=15000 ms"), "{reason}");
+    assert!(reason.contains("hold_ms=4000 ms"), "{reason}");
     assert!(
-        reason.contains("change the limit in policy hold_ms"),
+        reason.contains("change the inactivity limit in policy hold_ms"),
         "{reason}"
     );
     assert!(!fixture_alive(&marker)?);
@@ -2747,7 +2884,11 @@ fn subprocess_fixture() -> TestResult {
             .arg("--exact")
             .arg("subprocess_fixture")
             .arg("--ignored")
-            .arg("--nocapture")
+            .arg(if mode == "ignore-term" {
+                "--quiet"
+            } else {
+                "--nocapture"
+            })
             .arg("--skip")
             .arg(&descendant)
             .env(
@@ -2855,6 +2996,28 @@ fn subprocess_fixture() -> TestResult {
         "exit75" | "exit75-descendant" => std::process::exit(75),
         "signal" => {
             kill(Pid::this(), Signal::SIGTERM)?;
+        }
+        "progress" => {
+            for index in 0..14 {
+                println!("partial-progress-{index}");
+                std::io::stdout().flush()?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        "progress-then-hang" => {
+            println!("partial-result-before-timeout");
+            std::io::stdout().flush()?;
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        "cpu-progress" => {
+            let deadline = std::time::Instant::now() + Duration::from_millis(1_200);
+            let mut value = 1_u64;
+            while std::time::Instant::now() < deadline {
+                value = std::hint::black_box(value.wrapping_mul(31).wrapping_add(7));
+            }
+            std::hint::black_box(value);
         }
         "block"
         | "ignore-term"

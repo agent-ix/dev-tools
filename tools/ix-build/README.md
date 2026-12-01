@@ -180,8 +180,13 @@ RAM detection uses the operating system through `sysinfo` (Linux memory informat
 Edit `policy.json` or use `policy set` to override generated values.
 Installation preserves an existing policy.
 
-The generated `hold_ms` policy default is 5,400,000 ms (90 minutes), the
-ceiling for any command. Tune `hold_ms` in the host policy for each host.
+The generated `hold_ms` policy default is 5,400,000 ms (90 minutes). It is an
+output or CPU inactivity interval, not a ceiling on total command duration.
+When the deadline arrives, new captured stdout or stderr, or at least 1% of the
+interval in accumulated CPU time (10 ms minimum) in the command process group,
+causes ix-build to warn and extend the interval by `hold_ms`; no output or CPU
+progress during an interval ends the command. Memory caps, admitted units and
+supervision remain enforced.
 
 ## Run a command
 
@@ -298,8 +303,12 @@ sample logs each contributing PID and bytes; cap diagnostics name the metric,
 measured bytes, and cap.
 A required systemd scope that cannot start with
 `on_missing_cgroup=refuse` reports `memory_cap_unavailable` and does not launch
-the command. When `hold_ms` ends a command, status and `run` output report the
-configured limit and identify policy `hold_ms` as the setting to change.
+the command. When `hold_ms` ends a command for lack of captured output,
+status and `run` output report the inactivity limit. `run` forwards output
+written before termination, and the request's `.stdout` and `.stderr` files in
+the state directory remain available until normal pruning. Supervisor messages
+are kept separately in `.worker.stdout` and `.worker.stderr` so they do not
+count as command progress.
 See [reference.md](reference.md) for policy fields, telemetry, recovery, and
 host setup.
 
@@ -349,7 +358,8 @@ Linux holder PID/command. Plain file edits with a backup remain supported.
 
 Launch the entire gate inside one admission, for example
 `ix-build run --class point --memory 24GB -- cargo xtask gate`.
-The outer lease's `hold_ms` bounds the whole gate. Cargo queries (`metadata`,
+The outer lease's `hold_ms` is an output or CPU inactivity interval for the whole gate.
+Cargo queries (`metadata`,
 `--version`, `locate-project`, `pkgid`, `tree`, `help`) pass through the PATH
 shim with the caller's streams. Builds stream stdout and stderr while retaining
 request logs. Inner `ix-build run` calls and shim builds inherit the outer

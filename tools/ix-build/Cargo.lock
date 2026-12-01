@@ -264,6 +264,7 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
+ "ix-trace-rs",
  "nix",
  "plist",
  "rustix",
@@ -278,6 +279,11 @@ dependencies = [
  "thiserror",
  "toml_edit",
 ]
+
+[[package]]
+name = "ix-trace-rs"
+version = "0.1.2"
+source = "git+https://github.com/agent-ix/ix-trace-rs?tag=v0.1.2#e29cc07f70394ff018884d12406c1e150bded5f4"
 
 [[package]]
 name = "libc"
