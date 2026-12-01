@@ -24,6 +24,7 @@ mod metrics;
 mod model;
 mod nested_scope;
 mod policy;
+mod probe_batch;
 mod process;
 mod provenance;
 mod queue;
@@ -48,6 +49,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use clap::{Parser, Subcommand};
+use ix_trace_rs::implements;
 use nix::fcntl::{Flock, FlockArg};
 
 use crate::error::Result;
@@ -123,6 +125,15 @@ enum Action {
         memory: Option<u64>,
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
+    },
+    /// Run a bounded ordered manifest of fresh-process probes under this admission.
+    ProbeBatch {
+        /// JSON manifest with one to 30 probe commands.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// New directory for the batch record and per-probe output artifacts.
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Enqueue and return a request id while its detached supervisor runs.
     Submit {
@@ -357,7 +368,11 @@ impl Action {
     }
 }
 
+#[implements("FR-016-AC-5")]
 fn execute(cli: Cli) -> Result<i32> {
+    if let Action::ProbeBatch { manifest, output } = &cli.command {
+        return probe_batch::run(manifest, output);
+    }
     let read_existing = cli.command.reads_existing_state();
     if read_existing || matches!(&cli.command, Action::ErrorCodes { .. }) {
         let explicit = cli
@@ -600,7 +615,10 @@ fn execute(cli: Cli) -> Result<i32> {
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
         Action::Parking | Action::BlockingLock => Ok(0),
-        Action::ScopeCommand { .. } | Action::CacheRun { .. } | Action::CacheProbe { .. } => Ok(0),
+        Action::ScopeCommand { .. }
+        | Action::CacheRun { .. }
+        | Action::CacheProbe { .. }
+        | Action::ProbeBatch { .. } => Ok(0),
         Action::Run {
             owner,
             ticket,
@@ -1644,6 +1662,30 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Trace: FR-016-AC-1, FR-016-AC-5.
+    #[test]
+    fn probe_batch_cli_requires_manifest_and_new_output_path() {
+        assert!(matches!(
+            Cli::try_parse_from([
+                "ix-build",
+                "probe-batch",
+                "--manifest",
+                "probes.json",
+                "--output",
+                "results",
+            ]),
+            Ok(Cli {
+                command: Action::ProbeBatch { manifest, output },
+                ..
+            }) if manifest.as_path() == std::path::Path::new("probes.json")
+                && output.as_path() == std::path::Path::new("results")
+        ));
+        assert!(
+            Cli::try_parse_from(["ix-build", "probe-batch", "--manifest", "probes.json"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["ix-build", "probe-batch", "--output", "results"]).is_err());
     }
 
     #[test]

@@ -456,6 +456,22 @@ impl Processes {
         })
     }
 
+    #[implements("FR-016-AC-1")]
+    pub(crate) fn group_member_pids(&self, group: u32) -> Option<Vec<u32>> {
+        if !self.complete {
+            return None;
+        }
+        Some(
+            self.rows
+                .iter()
+                .filter_map(|(pid, row)| {
+                    ((row.group == Some(group) || row.group.is_none()) && !row.zombie)
+                        .then_some(*pid)
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn member_identity(&self, pid: u32) -> Option<ProcessIdentity> {
         let row = self.rows.get(&pid).filter(|row| !row.zombie)?;
         Some(ProcessIdentity {
