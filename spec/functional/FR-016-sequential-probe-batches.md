@@ -31,13 +31,13 @@ round/variant identity.
 - The batch runner SHALL start each declared probe as a distinct process.
 - The batch runner SHALL wait for that process to exit before starting the
   next probe.
-- If a probe's process group still contains processes after its direct command
-  exits, then the batch runner SHALL terminate that group within the configured
-  termination grace.
-- When a probe's process group still contains processes after its direct
-  command exits, the batch runner SHALL mark that probe failed.
-- While a probe's process group contains processes, the batch runner SHALL NOT
-  start the next probe.
+- Each probe SHALL inherit the verified outer command's process group so the
+  outer lease retains responsibility for cleanup, including hard-stop cleanup.
+- If a probe leaves new live processes in that group after its direct command
+  exits, the batch runner SHALL wait until those processes exit and mark that
+  probe failed.
+- While processes left by a probe remain in the admitted command group, the
+  batch runner SHALL NOT start the next probe.
 - The batch runner SHALL record each probe's ordinal, round/variant identity,
   start and end timestamps, exit code or terminating signal, and system load
   average immediately before and after the probe.
@@ -60,7 +60,7 @@ round/variant identity.
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-016-AC-1 | A valid batch starts each probe in manifest order as a distinct process, waiting for each to finish and leaving no process in its dedicated process group before starting the next, and records the outer request ID and round/variant for every row | Test |
+| FR-016-AC-1 | A valid batch starts each probe in manifest order as a distinct process, waits for each to finish and for any remaining work in the admitted command group to exit before starting the next, and records the outer request ID and round/variant for every row | Test |
 | FR-016-AC-2 | Each started probe has separate stdout/stderr artifacts and a row with timestamps, exit code or signal, and load averages sampled before and after execution | Test |
 | FR-016-AC-3 | Invalid batch sizes are rejected before a probe starts, and an existing output destination is not overwritten | Test |
 | FR-016-AC-4 | A failing or interrupted batch preserves explicit rows for completed, failed, interrupted, and not-started probes; none is silently retried or reported as a successful measurement | Test |

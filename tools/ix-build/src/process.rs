@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use ix_trace_rs::implements;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgid};
 use sysinfo::{ProcessRefreshKind, ProcessStatus, RefreshKind, System};
@@ -450,6 +451,22 @@ impl Processes {
                 && !row.zombie
                 && !excluding.contains(pid)
         })
+    }
+
+    #[implements("FR-016-AC-1")]
+    pub(crate) fn group_member_pids(&self, group: u32) -> Option<Vec<u32>> {
+        if !self.complete {
+            return None;
+        }
+        Some(
+            self.rows
+                .iter()
+                .filter_map(|(pid, row)| {
+                    ((row.group == Some(group) || row.group.is_none()) && !row.zombie)
+                        .then_some(*pid)
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn member_identity(&self, pid: u32) -> Option<ProcessIdentity> {

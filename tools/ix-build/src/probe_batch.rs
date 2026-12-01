@@ -4,24 +4,28 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use sysinfo::System;
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::model::RequestId;
 use crate::store::Store;
-use crate::{config, process, runtime};
+use crate::{process, runtime};
 
 const MAX_PROBES: usize = 30;
 const MAX_MANIFEST_BYTES: u64 = 1_048_576;
 const BATCH_RECORD: &str = "batch.json";
+
+#[cfg(test)]
+static PROBE_GROUP_WAIT_OBSERVED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -173,12 +177,18 @@ impl Drop for SignalTracker {
     "FR-016-AC-5"
 )]
 pub(crate) fn run(manifest_path: &Path, output_dir: &Path) -> Result<i32> {
-    let (request_id, grace) = verify_live_admission()?;
-    run_batch(manifest_path, output_dir, request_id, grace)
+    let (request_id, command_group) = verify_live_admission()?;
+    run_batch(
+        manifest_path,
+        output_dir,
+        request_id,
+        command_group,
+        std::process::id(),
+    )
 }
 
 #[implements("FR-016-AC-5")]
-fn verify_live_admission() -> Result<(String, Duration)> {
+fn verify_live_admission() -> Result<(String, u32)> {
     let request_id = std::env::var("IX_BUILD_REQUEST_ID").map_err(|_| {
         Error::new(
             ErrorCode::Request,
@@ -216,11 +226,23 @@ fn verify_live_admission() -> Result<(String, Duration)> {
             "probe-batch is outside a live admitted ix-build command tree",
         ));
     }
-    let config = config::Config::read(&store.config_path)?;
-    Ok((
-        request_id,
-        Duration::from_millis(config.termination_grace_ms),
-    ))
+    let (state, _) = store.snapshot()?;
+    let request = state.find(&RequestId(request_id.clone()))?;
+    let command_group = request
+        .lease_record
+        .as_ref()
+        .and_then(|record| record.command.as_ref())
+        .map(|identity| identity.pid)
+        .ok_or_else(|| Error::new(ErrorCode::Request, "outer command identity is unavailable"))?;
+    if command_group != std::process::id()
+        || u32::try_from(nix::unistd::getpgrp().as_raw()).ok() != Some(command_group)
+    {
+        return Err(Error::new(
+            ErrorCode::Request,
+            "probe-batch must be the direct command in the live ix-build request",
+        ));
+    }
+    Ok((request_id, command_group))
 }
 
 #[implements("FR-016-AC-1", "FR-016-AC-2", "FR-016-AC-4")]
@@ -228,7 +250,8 @@ fn run_batch(
     manifest_path: &Path,
     output_dir: &Path,
     request_id: String,
-    termination_grace: Duration,
+    command_group: u32,
+    runner_pid: u32,
 ) -> Result<i32> {
     let manifest = read_manifest(manifest_path)?;
     validate_manifest(&manifest)?;
@@ -259,7 +282,8 @@ fn run_batch(
             &mut record,
             index,
             &signals,
-            termination_grace,
+            command_group,
+            runner_pid,
         );
         write_record(output_dir, &record)?;
         match result {
@@ -381,7 +405,8 @@ fn run_one_probe(
     batch: &mut BatchRecord,
     index: usize,
     signals: &SignalTracker,
-    termination_grace: Duration,
+    command_group: u32,
+    runner_pid: u32,
 ) -> ProbeStatus {
     let mut record = batch.probes[index].clone();
     let stdout_path = output_dir.join(&record.stdout);
@@ -432,9 +457,11 @@ fn run_one_probe(
         .current_dir(&probe.cwd)
         .envs(&probe.env)
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .process_group(0);
+        .stderr(Stdio::from(stderr));
 
+    let group_baseline = process::Processes::read()
+        .group_member_pids(command_group)
+        .unwrap_or_default();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -458,16 +485,19 @@ fn run_one_probe(
         return record.status;
     }
 
-    let child_group = child.id();
     let exit_status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if signals.signal().is_some() {
-                    let _ = nix::sys::signal::killpg(
-                        nix::unistd::Pid::from_raw(child_group as i32),
-                        nix::sys::signal::Signal::SIGTERM,
-                    );
+                if let Some(signal) = signals.signal() {
+                    let signal = if signal == signal_hook::consts::SIGTERM {
+                        nix::sys::signal::Signal::SIGTERM
+                    } else {
+                        nix::sys::signal::Signal::SIGINT
+                    };
+                    if let Ok(pid) = i32::try_from(child.id()) {
+                        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -480,8 +510,6 @@ fn run_one_probe(
         }
     };
 
-    record.ended_at = Some(timestamp());
-    record.load_after = Some(LoadAverage::current());
     record.interruption_signal = signals.signal();
     let mut status = match exit_status {
         Some(status) => record_status(status, &mut record),
@@ -493,39 +521,36 @@ fn run_one_probe(
             record.status
         }
     };
-    if cleanup_probe_group(child_group, termination_grace, signals) {
+    if wait_for_probe_group(command_group, runner_pid, &group_baseline) {
         record.status = ProbeStatus::Failed;
         record.error = Some(
-            "probe left background processes after exit; its process group was terminated"
+            "probe left background processes after exit; stopped the batch until the admitted command group was clear"
                 .to_owned(),
         );
         status = record.status;
     }
+    record.ended_at = Some(timestamp());
+    record.load_after = Some(LoadAverage::current());
     batch.probes[index] = record.clone();
     status
 }
 
 #[implements("FR-016-AC-1", "FR-016-AC-4")]
-fn cleanup_probe_group(group: u32, termination_grace: Duration, signals: &SignalTracker) -> bool {
-    if process::group_absent(group) {
-        return false;
+fn wait_for_probe_group(group: u32, runner_pid: u32, baseline: &[u32]) -> bool {
+    let mut excluding = baseline.to_vec();
+    if !excluding.contains(&runner_pid) {
+        excluding.push(runner_pid);
     }
-    let process_group = nix::unistd::Pid::from_raw(group as i32);
-    let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGTERM);
-    let deadline = Instant::now() + termination_grace;
-    while !process::group_absent(group) && Instant::now() < deadline {
-        if signals.signal().is_some() {
-            let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGTERM);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    if !process::group_absent(group) {
-        let _ = nix::sys::signal::killpg(process_group, nix::sys::signal::Signal::SIGKILL);
-        while !process::group_absent(group) {
+    let processes = process::Processes::read();
+    let had_remaining_processes = processes.group_has_live_members_excluding(group, &excluding);
+    #[cfg(test)]
+    PROBE_GROUP_WAIT_OBSERVED.store(had_remaining_processes, Ordering::Release);
+    if had_remaining_processes {
+        while process::Processes::read().group_has_live_members_excluding(group, &excluding) {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
-    true
+    had_remaining_processes
 }
 
 fn record_status(status: ExitStatus, record: &mut ProbeRecord) -> ProbeStatus {
@@ -573,12 +598,32 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
 
     use serde_json::json;
 
     use super::{Duration, MAX_PROBES, Manifest, ProbeStatus, run_batch, validate_manifest};
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn run_batch_for_test(
+        manifest_path: &Path,
+        output_dir: &Path,
+        request_id: &str,
+    ) -> super::Result<i32> {
+        static BATCH_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = BATCH_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        run_batch(
+            manifest_path,
+            output_dir,
+            request_id.to_owned(),
+            u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap_or_default(),
+            std::process::id(),
+        )
+    }
 
     fn probe(round: &str, variant: &str, argv: Vec<String>, cwd: &Path) -> serde_json::Value {
         json!({
@@ -657,12 +702,7 @@ mod tests {
         let runner_manifest = manifest_path.clone();
         let runner_output = output.clone();
         let runner = std::thread::spawn(move || {
-            run_batch(
-                &runner_manifest,
-                &runner_output,
-                "test-request".to_owned(),
-                Duration::from_secs(1),
-            )
+            run_batch_for_test(&runner_manifest, &runner_output, "test-request")
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !started.exists() && std::time::Instant::now() < deadline {
@@ -717,12 +757,7 @@ mod tests {
                 "probes": [probe("r1", "A", vec!["/bin/true".into()], temp.path())]
             }))?,
         )?;
-        let result = run_batch(
-            &manifest_path,
-            &output,
-            "test-request".to_owned(),
-            Duration::from_secs(1),
-        );
+        let result = run_batch_for_test(&manifest_path, &output, "test-request");
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(output.join("keep"))?, "unchanged");
         Ok(())
@@ -766,12 +801,7 @@ mod tests {
             &manifest_path,
             serde_json::to_vec(&json!({"schema_version": 1, "probes": probes}))?,
         )?;
-        let result = run_batch(
-            &manifest_path,
-            &output,
-            "test-request".to_owned(),
-            Duration::from_secs(1),
-        );
+        let result = run_batch_for_test(&manifest_path, &output, "test-request");
         assert_eq!(result?, 1);
         assert!(!marker.exists());
         let record: serde_json::Value =
@@ -816,12 +846,7 @@ mod tests {
             &manifest_path,
             serde_json::to_vec(&json!({"schema_version": 1, "probes": probes}))?,
         )?;
-        let result = run_batch(
-            &manifest_path,
-            &output,
-            "test-request".to_owned(),
-            Duration::from_secs(1),
-        );
+        let result = run_batch_for_test(&manifest_path, &output, "test-request");
         assert_eq!(result?, 1);
         assert!(!marker.exists());
         let record: serde_json::Value =
@@ -834,10 +859,13 @@ mod tests {
 
     /// Trace: FR-016-AC-1, FR-016-AC-4.
     #[test]
-    fn terminates_background_processes_before_stopping_the_batch() -> TestResult {
+    fn waits_for_background_processes_before_stopping_the_batch() -> TestResult {
         let temp = tempfile::tempdir()?;
         let output = temp.path().join("out");
-        let marker = temp.path().join("background-survived");
+        let direct_pid_path = temp.path().join("direct-pid");
+        let started = temp.path().join("background-started");
+        let release = temp.path().join("background-release");
+        let marker = temp.path().join("background-finished");
         let later_probe_marker = temp.path().join("later-probe-ran");
         let manifest_path = temp.path().join("manifest.json");
         let probes = vec![
@@ -848,7 +876,10 @@ mod tests {
                     "/bin/sh".into(),
                     "-c".into(),
                     format!(
-                        "(/bin/sh -c 'sleep 0.2; touch {}' &) ; exit 0",
+                        "echo $$ > '{}'; (/bin/sh -c 'touch \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.01; done; touch \"$3\"' sh '{}' '{}' '{}') >/dev/null 2>&1 </dev/null & exit 0",
+                        direct_pid_path.display(),
+                        started.display(),
+                        release.display(),
                         marker.display()
                     ),
                 ],
@@ -868,14 +899,57 @@ mod tests {
             &manifest_path,
             serde_json::to_vec(&json!({"schema_version": 1, "probes": probes}))?,
         )?;
-        let result = run_batch(
-            &manifest_path,
-            &output,
-            "test-request".to_owned(),
-            Duration::from_secs(1),
+        let runner_manifest = manifest_path.clone();
+        let runner_output = output.clone();
+        super::PROBE_GROUP_WAIT_OBSERVED.store(false, std::sync::atomic::Ordering::Release);
+        let runner = std::thread::spawn(move || {
+            run_batch_for_test(&runner_manifest, &runner_output, "test-request")
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let started_in_time = started.exists();
+        let direct_pid = fs::read_to_string(&direct_pid_path)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok());
+        while direct_pid.is_some_and(|pid| {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+        }) && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let direct_exited = direct_pid.is_some_and(|pid| {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                == Err(nix::errno::Errno::ESRCH)
+        });
+        while !super::PROBE_GROUP_WAIT_OBSERVED.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        let wait_observed =
+            super::PROBE_GROUP_WAIT_OBSERVED.load(std::sync::atomic::Ordering::Acquire);
+        let later_probe_started_early = later_probe_marker.exists();
+        fs::write(&release, "go")?;
+        let result = runner
+            .join()
+            .map_err(|_| std::io::Error::other("batch runner thread panicked"))?;
+        assert!(
+            started_in_time,
+            "background process did not start before deadline"
+        );
+        assert!(
+            direct_exited,
+            "direct probe process did not exit before release"
+        );
+        assert!(wait_observed, "batch did not wait for background work");
+        assert!(
+            !later_probe_started_early,
+            "next probe overlapped background work"
         );
         assert_eq!(result?, 1);
-        assert!(!marker.exists());
+        assert!(marker.exists());
         assert!(!later_probe_marker.exists());
         let record: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("batch.json"))?)?;
@@ -911,12 +985,7 @@ mod tests {
             &manifest_path,
             serde_json::to_vec(&json!({"schema_version": 1, "probes": [child]}))?,
         )?;
-        let result = run_batch(
-            &manifest_path,
-            &output,
-            "test-request".to_owned(),
-            Duration::from_secs(1),
-        );
+        let result = run_batch_for_test(&manifest_path, &output, "test-request");
         assert_eq!(result?, 0);
         assert_eq!(
             fs::read_to_string(output.join("probe-001.stdout"))?,
