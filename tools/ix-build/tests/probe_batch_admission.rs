@@ -6,7 +6,7 @@ use std::process::Command;
 
 /// Trace: FR-016-AC-5.
 #[test]
-fn forged_request_id_without_lease_state_does_not_start_probe()
+fn probe_batch_rejects_forged_request_id_without_lease_state()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let state = root.path().join("state");
