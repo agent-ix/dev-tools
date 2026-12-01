@@ -260,14 +260,18 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
             );
         }
         Some(StopReason::TimedOut) => {
+            let interval_started = request
+                .hold_deadline_clock_ms
+                .map(|deadline| deadline.saturating_sub(config.hold_ms))
+                .or(request.command_started_clock_ms)
+                .or(request.started_clock_ms)
+                .unwrap_or(clock);
             return finish(
                 Code::HoldTimeout,
                 "policy.hold_ms",
                 config.hold_ms.into(),
-                clock
-                    .saturating_sub(request.started_clock_ms.unwrap_or(clock))
-                    .into(),
-                "elapsed_ms",
+                clock.saturating_sub(interval_started).into(),
+                "output_or_cpu_inactivity_ms",
             );
         }
         Some(StopReason::Cancelled) => {

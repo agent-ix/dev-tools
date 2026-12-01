@@ -90,9 +90,16 @@ pub(crate) enum StopReason {
     MemoryCap,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HoldDecision {
+    Waiting,
+    Extended,
+    Expired,
+}
+
 pub(crate) fn hold_timeout_reason(hold_ms: u64) -> String {
     format!(
-        "hold_timeout: command exceeded policy hold_ms={hold_ms} ms; change the limit in policy hold_ms"
+        "hold_timeout: command produced no captured output or process CPU progress for policy hold_ms={hold_ms} ms; change the inactivity limit in policy hold_ms"
     )
 }
 
@@ -340,6 +347,18 @@ pub(crate) struct Request {
     pub enqueued_clock_ms: u64,
     pub started_at_ms: Option<u64>,
     pub started_clock_ms: Option<u64>,
+    /// Next inactivity deadline, extended only when captured command output grows.
+    #[serde(default)]
+    pub hold_deadline_clock_ms: Option<u64>,
+    /// Output byte count at the last hold deadline or extension.
+    #[serde(default)]
+    pub hold_output_bytes: u64,
+    /// Number of deadline extensions backed by new output or process CPU time.
+    #[serde(default)]
+    pub hold_extensions: u32,
+    /// Command process-group CPU milliseconds at the latest deadline extension.
+    #[serde(default)]
+    pub hold_cpu_time_ms: u64,
     pub ended_at_ms: Option<u64>,
     pub ended_clock_ms: Option<u64>,
     pub heartbeat_at_ms: Option<u64>,
@@ -455,6 +474,42 @@ fn transition_kind() -> String {
 }
 
 impl Request {
+    /// Advance a running command's inactivity deadline using durable output evidence.
+    /// Implements: FR-005-AC-4.
+    pub(crate) fn observe_hold_deadline(
+        &mut self,
+        now_clock_ms: u64,
+        hold_ms: u64,
+        output_bytes: u64,
+        cpu_time_ms: Option<u64>,
+    ) -> HoldDecision {
+        let deadline = self.hold_deadline_clock_ms.or_else(|| {
+            self.command_started_clock_ms
+                .map(|started| started.saturating_add(hold_ms))
+        });
+        let Some(deadline) = deadline else {
+            return HoldDecision::Waiting;
+        };
+        if now_clock_ms < deadline {
+            return HoldDecision::Waiting;
+        }
+        let output_progress = output_bytes > self.hold_output_bytes;
+        let minimum_cpu_progress_ms = hold_ms.div_ceil(100).max(10);
+        let cpu_progress = cpu_time_ms.is_some_and(|cpu| {
+            cpu.saturating_sub(self.hold_cpu_time_ms) >= minimum_cpu_progress_ms
+        });
+        if !output_progress && !cpu_progress {
+            return HoldDecision::Expired;
+        }
+        self.hold_output_bytes = output_bytes;
+        if let Some(cpu_time_ms) = cpu_time_ms {
+            self.hold_cpu_time_ms = self.hold_cpu_time_ms.max(cpu_time_ms);
+        }
+        self.hold_deadline_clock_ms = Some(now_clock_ms.saturating_add(hold_ms));
+        self.hold_extensions = self.hold_extensions.saturating_add(1);
+        HoldDecision::Extended
+    }
+
     pub(crate) fn notice(&self, store_id: &str) -> RequestNotice {
         RequestNotice {
             store_id: store_id.to_owned(),

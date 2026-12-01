@@ -164,11 +164,14 @@ fn decide(
         }
     }
     let owner_worker_dead = namespace_alive == Some(false) || (!worker_live && !owner_unknown);
-    let hold_expired = clock.saturating_sub(
-        request
-            .started_clock_ms
-            .unwrap_or(request.enqueued_clock_ms),
-    ) >= hold_ms;
+    let hold_expired = request
+        .hold_deadline_clock_ms
+        .or_else(|| {
+            request
+                .command_started_clock_ms
+                .map(|started| started.saturating_add(hold_ms))
+        })
+        .is_some_and(|deadline| clock >= deadline);
     let (action, detail) = if request.phase.terminal() {
         (Action::Refused, "request is already terminal")
     } else if operator {

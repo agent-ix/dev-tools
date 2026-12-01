@@ -203,6 +203,7 @@ struct Row {
     group: Option<u32>,
     parent: Option<u32>,
     memory_bytes: u64,
+    cpu_time_ms: u64,
     arguments: Vec<String>,
     zombie: bool,
 }
@@ -269,6 +270,7 @@ impl Processes {
                             group: Some(group),
                             parent: None,
                             memory_bytes: 0,
+                            cpu_time_ms: 0,
                             arguments,
                             zombie: false,
                         },
@@ -320,6 +322,7 @@ impl Processes {
                         group,
                         parent: process.parent().map(|parent| parent.as_u32()),
                         memory_bytes: process.memory(),
+                        cpu_time_ms: process.accumulated_cpu_time(),
                         arguments: process
                             .cmd()
                             .iter()
@@ -595,6 +598,25 @@ impl Processes {
             Some(row.memory_bytes)
         })
         .map(|sample| sample.bytes)
+    }
+
+    /// Total accumulated CPU time for the command process group excluding its watchdog.
+    #[implements("FR-005-AC-4")]
+    pub(crate) fn command_group_cpu_time_ms(
+        &self,
+        root: &ProcessIdentity,
+        excluded_pid: u32,
+    ) -> Option<u64> {
+        if !self.complete
+            || !same_birth_second(root.started_seconds, self.rows.get(&root.pid)?.start)
+        {
+            return None;
+        }
+        let group = self.rows.get(&root.pid)?.group?;
+        self.rows
+            .iter()
+            .filter(|(pid, row)| **pid != excluded_pid && row.group == Some(group) && !row.zombie)
+            .try_fold(0_u64, |total, (_, row)| total.checked_add(row.cpu_time_ms))
     }
 
     /// Implements: FR-005-AC-4. Provenance: SWM-380B.
@@ -1101,6 +1123,7 @@ mod tests {
                     parent: None,
                     group: Some(77),
                     memory_bytes: 4_096,
+                    cpu_time_ms: 0,
                     arguments: vec!["unrelated".into()],
                     zombie: false,
                 },
@@ -1132,6 +1155,7 @@ mod tests {
                         start: 1,
                         group: Some(77),
                         memory_bytes: 100,
+                        cpu_time_ms: 0,
                         parent: None,
                         arguments: vec!["watchdog".into()],
                         zombie: false,
@@ -1143,6 +1167,7 @@ mod tests {
                         start: 1,
                         group: Some(77),
                         memory_bytes: 600,
+                        cpu_time_ms: 0,
                         parent: None,
                         arguments: vec!["cargo".into()],
                         zombie: false,
@@ -1154,6 +1179,7 @@ mod tests {
                         start: 1,
                         group: Some(77),
                         memory_bytes: 900,
+                        cpu_time_ms: 0,
                         parent: None,
                         arguments: vec!["unrelated".into()],
                         zombie: false,
