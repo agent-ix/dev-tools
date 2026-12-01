@@ -485,7 +485,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{MAX_PROBES, Manifest, ProbeStatus, run_with_request, validate_manifest};
+    use super::{Duration, MAX_PROBES, Manifest, ProbeStatus, run_with_request, validate_manifest};
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -528,6 +528,8 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let output = temp.path().join("out");
         let marker = temp.path().join("first-finished");
+        let started = temp.path().join("first-started");
+        let release = temp.path().join("release-first");
         let first = probe(
             "round-1",
             "A",
@@ -535,7 +537,9 @@ mod tests {
                 "/bin/sh".into(),
                 "-c".into(),
                 format!(
-                    "sleep 0.1; echo $$; echo first >&2; touch '{}'",
+                    "touch '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; echo $$; echo first >&2; touch '{}'",
+                    started.display(),
+                    release.display(),
                     marker.display()
                 ),
             ],
@@ -559,7 +563,23 @@ mod tests {
             &manifest_path,
             serde_json::to_vec(&json!({"schema_version": 1, "probes": [first, second]}))?,
         )?;
-        let result = run_with_request(&manifest_path, &output, "test-request".to_owned());
+        let runner_manifest = manifest_path.clone();
+        let runner_output = output.clone();
+        let runner = std::thread::spawn(move || {
+            run_with_request(&runner_manifest, &runner_output, "test-request".to_owned())
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(
+            started.exists(),
+            "first child did not start before deadline"
+        );
+        fs::write(&release, "go")?;
+        let result = runner
+            .join()
+            .map_err(|_| std::io::Error::other("batch runner thread panicked"))?;
         assert_eq!(result?, 0);
         assert!(output.join("probe-001.stdout").is_file());
         assert_eq!(
