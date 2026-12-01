@@ -293,7 +293,7 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `max_queued_per_owner` | Positive queue cap override; absent/null uses ceil(maximum_units/4), minimum one. Running and terminal records are excluded. |
 | `owner_running_share` | Positive concurrent-unit share while another owner waits; absent/null uses ceil(capacity_units/active_owners). |
 | `tmpdir` | Temporary directory override; relative paths resolve from command cwd. Absent/null uses a short per-owner directory outside Git. |
-| `max_request_memory` | Maximum automatic or explicit hard cap; absent/null uses half the effective build budget. Explicit `--memory` requires lease accounting. |
+| `max_request_memory` | Upper bound for automatic and explicit hard caps. |
 | `memory_expected_peak_percent` | Expected peak percentage of each hard cap in live admission; 1–100, default 50. |
 | `memory_cap_overcommit_percent` | Maximum summed caps relative to the effective build budget in live admission; 100–200, default 100. |
 | `memory_per_unit_bytes` | RAM budget charged per requested unit in `live_available` mode; optional in `lease_accounted` mode. |
@@ -857,7 +857,10 @@ worker environment, including nextest and test-thread limits. The caller sees
 `jobs requested=N granted=M` with the effective ceiling when jobs are reduced.
 Only a ceiling smaller than one automatic job causes a hard-cap refusal.
 An explicit `--memory` remains a total reservation and cap independent of
-per-job estimates; its existing validation and worker policy still apply.
+per-job estimates. It is accepted in both admission modes. In
+`live_available`, it is bounded by `max_request_memory`, class caps, aggregate
+cap-sum, and measured available-memory growth headroom. In
+`lease_accounted`, it is checked against the configured reservation budget.
 
 Status includes `memory_admission`, `memory_budget_enforced`, and
 `memory_budget_status`. In `live_available`, `memory_budget_bytes` and each

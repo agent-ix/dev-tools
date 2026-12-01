@@ -108,11 +108,16 @@ per-request reservation and hard cap. `max_request_memory` defaults to half the
 smaller of the configured budget and measured RAM minus `memory_reserve_bytes`.
 The ceiling also applies to automatic hard caps; a positive policy override changes it.
 Requests above that ceiling receive `IB_REFUSED_CLASS_CAP`. Absolute class
-caps and the total admission budget still apply. This option requires
-`lease_accounted` mode and leaves class defaults and job counts unchanged.
+caps apply in both modes. `lease_accounted` requests also count against the
+total reservation budget. `--memory` works with both
+`lease_accounted` and `live_available` admission. In `lease_accounted`, it
+counts against the reservation budget. In `live_available`, the hard cap is
+bounded by the request and class ceilings, aggregate cap-sum limit, and
+measured available-memory growth headroom. Explicit memory leaves class
+defaults and job counts unchanged.
 For a larger default per-job hard limit, configure `memory_per_job_by_class.<class>`.
 The absolute `memory_cap_by_class.<class>` must also fit the requested limit.
-In `live_available` mode, explicit memory reports the required mode and current value.
+In `live_available`, `memory_budget_bytes` is not a reservation-sum gate.
 Status/events retain requested and granted memory and reservations. Status and
 Prometheus expose `ix_build_active_memory_reserved_bytes` and `ix_build_active_memory_limit_bytes`,
 summed by `{host,class,state}` (`queued` or `running`).
