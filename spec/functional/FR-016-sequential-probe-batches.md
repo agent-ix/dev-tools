@@ -32,9 +32,12 @@ round/variant identity.
 - The batch runner SHALL wait for that process to exit before starting the
   next probe.
 - If a probe's process group still contains processes after its direct command
-  exits, the batch runner SHALL terminate that group within the configured
-  termination grace and SHALL mark the probe failed; it SHALL NOT start the
-  next probe while group members remain.
+  exits, then the batch runner SHALL terminate that group within the configured
+  termination grace.
+- When a probe's process group still contains processes after its direct
+  command exits, the batch runner SHALL mark that probe failed.
+- While a probe's process group contains processes, the batch runner SHALL NOT
+  start the next probe.
 - The batch runner SHALL record each probe's ordinal, round/variant identity,
   start and end timestamps, exit code or terminating signal, and system load
   average immediately before and after the probe.
