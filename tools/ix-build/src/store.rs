@@ -274,7 +274,7 @@ impl Store {
                     return Ok((state, config));
                 }
             }
-            if self.has_persisted_state_evidence(true)? {
+            if self.has_persisted_state_evidence()? {
                 return Err(self.missing_state_error());
             }
         }
@@ -375,13 +375,15 @@ impl Store {
         Ok(Some(state))
     }
 
-    fn has_persisted_state_evidence(&self, lock_preexisted: bool) -> Result<bool> {
+    #[implements("FR-005-AC-4")]
+    fn has_persisted_state_evidence(&self) -> Result<bool> {
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let name = entry.file_name();
-            if matches!(name.to_str(), Some("policy.json" | "host-namespace.json"))
-                || (name == "lock" && !lock_preexisted)
-            {
+            if matches!(
+                name.to_str(),
+                Some("lock" | "policy.json" | "host-namespace.json")
+            ) {
                 continue;
             }
             return Ok(true);
@@ -389,6 +391,21 @@ impl Store {
         Ok(false)
     }
 
+    #[implements("FR-005-AC-4")]
+    fn ensure_initialized_marker(&self, store_id: &str) -> Result<()> {
+        if let Some(existing) = self.read_member::<String>("initialized.json", 4096)? {
+            if existing != store_id {
+                return Err(Error::new(
+                    ErrorCode::State,
+                    "store initialization marker belongs to a different queue",
+                ));
+            }
+            return Ok(());
+        }
+        self.write_atomic("initialized.json", &serde_json::to_vec(store_id)?)
+    }
+
+    #[implements("FR-005-AC-4")]
     fn missing_state_error(&self) -> Error {
         Error::new(
             ErrorCode::State,
@@ -501,7 +518,6 @@ impl Store {
         operation: impl FnOnce(&mut State, &Config, u64, u64) -> Result<T>,
     ) -> Result<T> {
         self.reject_link("lock")?;
-        let lock_preexisted = self.path.join("lock").try_exists()?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -512,7 +528,7 @@ impl Store {
         lock.lock()?;
         let config = Config::read(&self.config_path)?;
         self.reject_link("state.json")?;
-        let mut state = match File::open(self.path.join("state.json")) {
+        let (mut state, state_was_initialized) = match File::open(self.path.join("state.json")) {
             Ok(file) => {
                 if file.metadata()?.len() > STATE_LIMIT {
                     return Err(Error::new(ErrorCode::State, "state exceeds size limit"));
@@ -520,7 +536,7 @@ impl Store {
                 let mut bytes = Vec::new();
                 file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
                 check_state_header(&bytes, READER_VERSION)?;
-                crate::record::from_slice(&bytes)?
+                (crate::record::from_slice(&bytes)?, true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(state) = self.recover_missing_state_snapshot(&config)? {
@@ -528,26 +544,29 @@ impl Store {
                         "ix-build: state.json is missing; restoring last cached snapshot store_id={}",
                         state.store_id
                     );
-                    state
-                } else if self.has_persisted_state_evidence(lock_preexisted)? {
+                    (state, true)
+                } else if self.has_persisted_state_evidence()? {
                     return Err(self.missing_state_error());
                 } else {
-                    State {
-                        schema_version: 2,
-                        min_reader_version: 2,
-                        store_id: random_id()?,
-                        config_path: self.config_path.clone(),
-                        host: config.host.clone(),
-                        boot_time: sysinfo::System::boot_time(),
-                        boot_id: crate::process::boot_id(),
-                        next_sequence: 1,
-                        next_event: 1,
-                        pruned_events: 0,
-                        memory_history: Default::default(),
-                        metrics: crate::metrics::MetricsState::default(),
-                        requests: Vec::new(),
-                        events: Vec::new(),
-                    }
+                    (
+                        State {
+                            schema_version: 2,
+                            min_reader_version: 2,
+                            store_id: random_id()?,
+                            config_path: self.config_path.clone(),
+                            host: config.host.clone(),
+                            boot_time: sysinfo::System::boot_time(),
+                            boot_id: crate::process::boot_id(),
+                            next_sequence: 1,
+                            next_event: 1,
+                            pruned_events: 0,
+                            memory_history: Default::default(),
+                            metrics: crate::metrics::MetricsState::default(),
+                            requests: Vec::new(),
+                            events: Vec::new(),
+                        },
+                        false,
+                    )
                 }
             }
             Err(error) => return Err(error.into()),
@@ -558,6 +577,9 @@ impl Store {
                 ErrorCode::State,
                 "unsupported schema or different host/configuration",
             ));
+        }
+        if state_was_initialized {
+            self.ensure_initialized_marker(&state.store_id)?;
         }
         state.schema_version = 2;
         state.min_reader_version = 3;
@@ -742,6 +764,9 @@ impl Store {
             {
                 eprintln!("ix-build: metrics sidecar update failed: {error}");
             }
+        }
+        if !state_was_initialized {
+            self.ensure_initialized_marker(&state.store_id)?;
         }
         if let Err(error) = self.publish_snapshot(&state) {
             eprintln!("ix-build: status snapshot unavailable: {error}");
@@ -989,7 +1014,7 @@ mod version_tests {
         )?;
         for entry in std::fs::read_dir(&store.path)? {
             let entry = entry?;
-            if entry.file_name() != "lock" {
+            if entry.file_name() != "initialized.json" {
                 std::fs::remove_file(entry.path())?;
             }
         }
@@ -1006,6 +1031,29 @@ mod version_tests {
             Some(ErrorCode::State)
         );
         assert!(!store.path.join("state.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-005-AC-4")]
+    fn failed_first_transaction_does_not_mark_an_empty_store_initialized() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let policy = root.path().join("policy.json");
+        std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
+        let store = Store::open(&root.path().join("state"), &policy)?;
+
+        assert_eq!(
+            store
+                .transaction(|_, _| {
+                    Err::<(), _>(Error::new(ErrorCode::Request, "expected failure"))
+                })
+                .err()
+                .map(|error| error.code),
+            Some(ErrorCode::Request)
+        );
+        assert!(!store.path.join("initialized.json").exists());
+        store.transaction(|_, _| Ok(()))?;
+        assert!(store.path.join("initialized.json").is_file());
         Ok(())
     }
 }
