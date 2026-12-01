@@ -117,10 +117,7 @@ measured available-memory growth headroom. Explicit memory leaves class
 defaults and job counts unchanged.
 For a larger default per-job hard limit, configure `memory_per_job_by_class.<class>`.
 The absolute `memory_cap_by_class.<class>` must also fit the requested limit.
-`--memory` is accepted in both admission modes. In `live_available`, the
-request remains bounded by `max_request_memory`, class caps, aggregate
-cap-sum, and available-memory growth checks. `memory_budget_bytes` is not a
-reservation-sum gate in that mode.
+In `live_available`, `memory_budget_bytes` is not a reservation-sum gate.
 Status/events retain requested and granted memory and reservations. Status and
 Prometheus expose `ix_build_active_memory_reserved_bytes` and `ix_build_active_memory_limit_bytes`,
 summed by `{host,class,state}` (`queued` or `running`).
