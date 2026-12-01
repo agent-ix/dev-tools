@@ -1,6 +1,13 @@
 {
   "skills": [
     {
+      "name": "audit-comments",
+      "version": "0.1.0",
+      "files": [
+        "SKILL.md"
+      ]
+    },
+    {
       "name": "backport-code",
       "version": "0.1.0",
       "files": [
