@@ -487,6 +487,8 @@ mod tests {
 
     use super::{MAX_PROBES, Manifest, ProbeStatus, run_with_request, validate_manifest};
 
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
     fn probe(round: &str, variant: &str, argv: Vec<String>, cwd: &Path) -> serde_json::Value {
         json!({
             "round": round,
@@ -499,10 +501,10 @@ mod tests {
 
     /// Trace: FR-016-AC-3.
     #[test]
-    fn validates_batch_bounds_before_launch() {
-        let temp = tempfile::tempdir().unwrap();
+    fn validates_batch_bounds_before_launch() -> TestResult {
+        let temp = tempfile::tempdir()?;
         let mut value = json!({"schema_version": 1, "probes": []});
-        let empty: Manifest = serde_json::from_value(value.clone()).unwrap();
+        let empty: Manifest = serde_json::from_value(value.clone())?;
         assert!(validate_manifest(&empty).is_err());
 
         value["probes"] = json!(
@@ -515,14 +517,15 @@ mod tests {
                 ))
                 .collect::<Vec<_>>()
         );
-        let oversized: Manifest = serde_json::from_value(value).unwrap();
+        let oversized: Manifest = serde_json::from_value(value)?;
         assert!(validate_manifest(&oversized).is_err());
+        Ok(())
     }
 
     /// Trace: FR-016-AC-1, FR-016-AC-2, FR-016-AC-5.
     #[test]
-    fn launches_fresh_children_sequentially_and_records_each_stream() {
-        let temp = tempfile::tempdir().unwrap();
+    fn launches_fresh_children_sequentially_and_records_each_stream() -> TestResult {
+        let temp = tempfile::tempdir()?;
         let output = temp.path().join("out");
         let marker = temp.path().join("first-finished");
         let first = probe(
@@ -554,64 +557,60 @@ mod tests {
         let manifest_path = temp.path().join("manifest.json");
         fs::write(
             &manifest_path,
-            serde_json::to_vec(&json!({"schema_version": 1, "probes": [first, second]})).unwrap(),
-        )
-        .unwrap();
+            serde_json::to_vec(&json!({"schema_version": 1, "probes": [first, second]}))?,
+        )?;
         let result = run_with_request(&manifest_path, &output, "test-request".to_owned());
-        assert_eq!(result.unwrap(), 0);
+        assert_eq!(result?, 0);
         assert!(output.join("probe-001.stdout").is_file());
         assert_eq!(
-            fs::read_to_string(output.join("probe-001.stderr")).unwrap(),
+            fs::read_to_string(output.join("probe-001.stderr"))?,
             "first\n"
         );
         assert_eq!(
-            fs::read_to_string(output.join("probe-002.stderr")).unwrap(),
+            fs::read_to_string(output.join("probe-002.stderr"))?,
             "second\n"
         );
         let record: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("batch.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(output.join("batch.json"))?)?;
         assert_eq!(record["request_id"], "test-request");
         assert_eq!(record["probes"][0]["variant"], "A");
         assert_eq!(record["probes"][1]["variant"], "B");
         assert_eq!(record["probes"][0]["status"], "succeeded");
-        let first_pid = fs::read_to_string(output.join("probe-001.stdout")).unwrap();
-        let second_pid = fs::read_to_string(output.join("probe-002.stdout")).unwrap();
+        let first_pid = fs::read_to_string(output.join("probe-001.stdout"))?;
+        let second_pid = fs::read_to_string(output.join("probe-002.stdout"))?;
         assert_ne!(first_pid.trim(), second_pid.trim());
         assert!(record["probes"][0]["load_before"]["one"].is_number());
         assert!(record["probes"][0]["load_after"]["one"].is_number());
-        let permissions = fs::metadata(&output).unwrap().permissions().mode() & 0o777;
+        let permissions = fs::metadata(&output)?.permissions().mode() & 0o777;
         assert_eq!(permissions, 0o700);
+        Ok(())
     }
 
     /// Trace: FR-016-AC-3.
     #[test]
-    fn refuses_to_overwrite_existing_output_directory() {
-        let temp = tempfile::tempdir().unwrap();
+    fn refuses_to_overwrite_existing_output_directory() -> TestResult {
+        let temp = tempfile::tempdir()?;
         let output = temp.path().join("existing");
-        fs::create_dir(&output).unwrap();
-        fs::write(output.join("keep"), "unchanged").unwrap();
+        fs::create_dir(&output)?;
+        fs::write(output.join("keep"), "unchanged")?;
         let manifest_path = temp.path().join("manifest.json");
         fs::write(
             &manifest_path,
             serde_json::to_vec(&json!({
                 "schema_version": 1,
                 "probes": [probe("r1", "A", vec!["/bin/true".into()], temp.path())]
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+            }))?,
+        )?;
         let result = run_with_request(&manifest_path, &output, "test-request".to_owned());
         assert!(result.is_err());
-        assert_eq!(
-            fs::read_to_string(output.join("keep")).unwrap(),
-            "unchanged"
-        );
+        assert_eq!(fs::read_to_string(output.join("keep"))?, "unchanged");
+        Ok(())
     }
 
     /// Trace: FR-016-AC-4.
     #[test]
-    fn preserves_failed_row_and_explicit_not_started_rows_without_retry() {
-        let temp = tempfile::tempdir().unwrap();
+    fn preserves_failed_row_and_explicit_not_started_rows_without_retry() -> TestResult {
+        let temp = tempfile::tempdir()?;
         let output = temp.path().join("out");
         let marker = temp.path().join("must-not-run");
         let manifest_path = temp.path().join("manifest.json");
@@ -644,29 +643,29 @@ mod tests {
         ];
         fs::write(
             &manifest_path,
-            serde_json::to_vec(&json!({"schema_version": 1, "probes": probes})).unwrap(),
-        )
-        .unwrap();
+            serde_json::to_vec(&json!({"schema_version": 1, "probes": probes}))?,
+        )?;
         let result = run_with_request(&manifest_path, &output, "test-request".to_owned());
-        assert_eq!(result.unwrap(), 1);
+        assert_eq!(result?, 1);
         assert!(!marker.exists());
         let record: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("batch.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(output.join("batch.json"))?)?;
         assert_eq!(record["status"], "failed");
         assert_eq!(record["probes"][0]["status"], "succeeded");
         assert_eq!(record["probes"][1]["status"], "failed");
         assert_eq!(record["probes"][1]["exit_code"], 9);
         assert_eq!(record["probes"][2]["status"], "not_started");
         assert_eq!(
-            fs::read_to_string(output.join("probe-002.stderr")).unwrap(),
+            fs::read_to_string(output.join("probe-002.stderr"))?,
             "failed\n"
         );
+        Ok(())
     }
 
     /// Trace: FR-016-AC-4.
     #[test]
-    fn records_child_signal_and_stops_following_probes() {
-        let temp = tempfile::tempdir().unwrap();
+    fn records_child_signal_and_stops_following_probes() -> TestResult {
+        let temp = tempfile::tempdir()?;
         let output = temp.path().join("out");
         let marker = temp.path().join("must-not-run");
         let manifest_path = temp.path().join("manifest.json");
@@ -689,23 +688,23 @@ mod tests {
         ];
         fs::write(
             &manifest_path,
-            serde_json::to_vec(&json!({"schema_version": 1, "probes": probes})).unwrap(),
-        )
-        .unwrap();
+            serde_json::to_vec(&json!({"schema_version": 1, "probes": probes}))?,
+        )?;
         let result = run_with_request(&manifest_path, &output, "test-request".to_owned());
-        assert_eq!(result.unwrap(), 1);
+        assert_eq!(result?, 1);
         assert!(!marker.exists());
         let record: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("batch.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(output.join("batch.json"))?)?;
         assert_eq!(record["probes"][0]["status"], "interrupted");
         assert_eq!(record["probes"][0]["signal"], signal_hook::consts::SIGTERM);
         assert_eq!(record["probes"][1]["status"], "not_started");
+        Ok(())
     }
 
     /// Trace: FR-016-AC-2.
     #[test]
-    fn writes_requested_environment_and_working_directory() {
-        let temp = tempfile::tempdir().unwrap();
+    fn writes_requested_environment_and_working_directory() -> TestResult {
+        let temp = tempfile::tempdir()?;
         let output = temp.path().join("out");
         let manifest_path = temp.path().join("manifest.json");
         let mut child = probe(
@@ -721,17 +720,16 @@ mod tests {
         child["env"] = json!({"PROBE_VALUE": "kept"});
         fs::write(
             &manifest_path,
-            serde_json::to_vec(&json!({"schema_version": 1, "probes": [child]})).unwrap(),
-        )
-        .unwrap();
+            serde_json::to_vec(&json!({"schema_version": 1, "probes": [child]}))?,
+        )?;
         let result = run_with_request(&manifest_path, &output, "test-request".to_owned());
-        assert_eq!(result.unwrap(), 0);
+        assert_eq!(result?, 0);
         assert_eq!(
-            fs::read_to_string(output.join("probe-001.stdout")).unwrap(),
+            fs::read_to_string(output.join("probe-001.stdout"))?,
             format!("{}:kept", temp.path().display())
         );
         let record: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("batch.json")).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(output.join("batch.json"))?)?;
         assert_eq!(record["probes"][0]["env_keys"], json!(["PROBE_VALUE"]));
         assert!(matches!(
             record["probes"][0]["status"].as_str(),
@@ -739,7 +737,8 @@ mod tests {
         ));
         assert_eq!(
             record["probes"][0]["status"],
-            serde_json::to_value(ProbeStatus::Succeeded).unwrap()
+            serde_json::to_value(ProbeStatus::Succeeded)?
         );
+        Ok(())
     }
 }

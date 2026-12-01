@@ -1678,7 +1678,8 @@ mod tests {
             Ok(Cli {
                 command: Action::ProbeBatch { manifest, output },
                 ..
-            }) if manifest == PathBuf::from("probes.json") && output == PathBuf::from("results")
+            }) if manifest.as_path() == std::path::Path::new("probes.json")
+                && output.as_path() == std::path::Path::new("results")
         ));
         assert!(
             Cli::try_parse_from(["ix-build", "probe-batch", "--manifest", "probes.json"]).is_err()
