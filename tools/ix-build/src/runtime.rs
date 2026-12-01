@@ -162,6 +162,7 @@ pub(crate) fn enqueue_with_memory(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[implements("FR-005-AC-4")]
 pub(crate) fn enqueue_with_memory_and_notification(
     store: &Store,
     owner: &str,
@@ -228,25 +229,61 @@ pub(crate) fn enqueue_with_memory_and_notification(
         }
         let result = (|| {
             if let Some(bytes) = memory {
-                let cap = config.request_memory_cap().unwrap_or(0);
-                if config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted {
-                    return Err(Error::new(ErrorCode::Request, "explicit --memory needs policy.memory_admission=lease_accounted")
-                        .with_failure(crate::diagnostics::Failure::refused(ix_build::wire::Code::InvalidRequest, class_name, "policy.memory_admission", "lease_accounted".into(), "live_available".into(), "explicit --memory needs policy.memory_admission=lease_accounted (host has live_available)")));
-                }
                 if bytes == 0 {
-                    return Err(Error::new(ErrorCode::Request, "explicit --memory must be positive"));
+                    return Err(Error::new(
+                        ErrorCode::Request,
+                        "explicit --memory must be positive",
+                    ));
                 }
+                let cap = config.request_memory_cap().unwrap_or(0);
                 if bytes > cap {
-                    return Err(Error::new(ErrorCode::Request, "explicit memory exceeds policy.max_request_memory")
-                        .with_failure(crate::diagnostics::Failure::refused(ix_build::wire::Code::RefusedClassCap, class_name, "policy.max_request_memory", cap.into(), bytes.into(), "requested memory bytes")));
+                    return Err(Error::new(
+                        ErrorCode::Request,
+                        "explicit memory exceeds policy.max_request_memory",
+                    )
+                    .with_failure(crate::diagnostics::Failure::refused(
+                        ix_build::wire::Code::RefusedClassCap,
+                        class_name,
+                        "policy.max_request_memory",
+                        cap.into(),
+                        bytes.into(),
+                        "requested memory bytes",
+                    )));
                 }
-                if let Some(cap) = config.memory_cap_by_class.get(class_name).filter(|cap| bytes > **cap) {
-                    return Err(Error::new(ErrorCode::Request, "explicit memory exceeds class cap")
-                        .with_failure(crate::diagnostics::Failure::refused(ix_build::wire::Code::RefusedClassCap, class_name, &format!("policy.memory_cap_by_class.{class_name}"), (*cap).into(), bytes.into(), "requested memory bytes")));
+                if let Some(cap) = config
+                    .memory_cap_by_class
+                    .get(class_name)
+                    .filter(|cap| bytes > **cap)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Request,
+                        "explicit memory exceeds class cap",
+                    )
+                    .with_failure(crate::diagnostics::Failure::refused(
+                        ix_build::wire::Code::RefusedClassCap,
+                        class_name,
+                        &format!("policy.memory_cap_by_class.{class_name}"),
+                        (*cap).into(),
+                        bytes.into(),
+                        "requested memory bytes",
+                    )));
                 }
-                if let Some(budget) = config.memory_budget_bytes.filter(|budget| bytes > *budget) {
-                    return Err(Error::new(ErrorCode::Request, "explicit memory exceeds admission budget")
-                        .with_failure(crate::diagnostics::Failure::refused(ix_build::wire::Code::RefusedMemoryBudget, class_name, "policy.memory_budget_bytes", budget.into(), bytes.into(), "requested memory reservation bytes")));
+                if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted
+                    && let Some(budget) =
+                        config.memory_budget_bytes.filter(|budget| bytes > *budget)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Request,
+                        "explicit memory exceeds admission budget",
+                    )
+                    .with_failure(crate::diagnostics::Failure::refused(
+                        ix_build::wire::Code::RefusedMemoryBudget,
+                        class_name,
+                        "policy.memory_budget_bytes",
+                        budget.into(),
+                        bytes.into(),
+                        "requested memory reservation bytes",
+                    )));
                 }
             }
             let owner_queued = state
@@ -326,7 +363,9 @@ pub(crate) fn enqueue_with_memory_and_notification(
                     units,
                     state.used().saturating_add(units),
                 );
-            let memory_cap_bytes = if memory.is_some() { memory } else {
+            let memory_cap_bytes = if memory.is_some() {
+                memory
+            } else {
                 if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted {
                     Some(estimate_memory_lease(
                         config,
@@ -335,17 +374,25 @@ pub(crate) fn enqueue_with_memory_and_notification(
                     )?)
                 } else {
                     None
-                }};
-            let memory_reservation_bytes = if memory.is_some() { memory } else { memory_cap_bytes
-                .map(|_| estimate_memory_reservation(config, class_name, memory_parallelism))
-                .transpose()? };
-            if memory.is_none() && let Some(reservation) = memory_reservation_bytes {
+                }
+            };
+            let memory_reservation_bytes = if memory.is_some() {
+                memory
+            } else {
+                memory_cap_bytes
+                    .map(|_| estimate_memory_reservation(config, class_name, memory_parallelism))
+                    .transpose()?
+            };
+            if memory.is_none()
+                && let Some(reservation) = memory_reservation_bytes
+            {
                 validate_memory_reservation(config, class_name, memory_parallelism, reservation)?;
             }
             state.requests.push(Request {
                 parent_request: std::env::var_os("IX_BUILD_LEASE_STATE")
                     .filter(|path| Path::new(path) == store.path)
-                    .and_then(|_| std::env::var("IX_BUILD_REQUEST_ID").ok()).map(RequestId),
+                    .and_then(|_| std::env::var("IX_BUILD_REQUEST_ID").ok())
+                    .map(RequestId),
                 cache_intent,
                 telemetry: telemetry.clone(),
                 client: Some(Processes::self_identity()?),
@@ -383,7 +430,9 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 memory_cap_bytes,
                 memory_reservation_bytes,
                 memory_limit_key: memory_cap_bytes.map(|_| {
-                    if memory.is_some() { "request.memory_bytes".to_owned() } else if config.memory_per_job_by_class.contains_key(class_name) {
+                    if memory.is_some() {
+                        "request.memory_bytes".to_owned()
+                    } else if config.memory_per_job_by_class.contains_key(class_name) {
                         format!("policy.memory_per_job_by_class.{class_name}*parallelism")
                     } else {
                         "policy.memory_limit_per_job_bytes*parallelism".to_owned()
@@ -418,8 +467,7 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 signal: None,
                 reason: None,
                 command: command.to_vec(),
-                completion_notification_command: completion_notification_command
-                    .map(str::to_owned),
+                completion_notification_command: completion_notification_command.map(str::to_owned),
                 completion_notification_claimed: false,
                 cwd,
             });

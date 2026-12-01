@@ -4,6 +4,8 @@
 use std::fs::{File, TryLockError};
 use std::sync::mpsc;
 
+use ix_trace_rs::trace;
+
 use super::*;
 
 /// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-621.
@@ -6359,16 +6361,21 @@ fn supervision_names_missing_bus_and_cgroup_resources() -> Result<()> {
 }
 
 /// Provenance: SWM-506. Trace: FR-005-AC-4, FR-015-AC-8
+#[trace("FR-005-AC-4")]
 #[test]
-fn explicit_memory_refusals_name_only_the_failed_condition() -> Result<()> {
+fn explicit_memory_is_bounded_in_both_admission_modes() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = lease_accounted_store(root.path(), 4, 100_000_000_000, 0)?;
     let mut config = Config::read(&store.config_path)?;
-    config.max_request_memory = Some(26_000_000_000);
+    config.max_request_memory = Some(2_000_000_000);
     config.memory_admission = crate::config::MemoryAdmissionMode::LiveAvailable;
+    config.memory_budget_bytes = Some(500_000_000);
+    config.memory_cap_overcommit_percent = 200;
+    config.memory_reserve_bytes = 0;
+    config.memory_available_floor_bytes = 0;
     std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
     let command = vec!["/usr/bin/true".to_owned()];
-    let error = enqueue_with_memory(
+    let live_id = enqueue_with_memory(
         &store,
         "owner",
         "TEST",
@@ -6376,47 +6383,23 @@ fn explicit_memory_refusals_name_only_the_failed_condition() -> Result<()> {
         0,
         Some("point"),
         &command,
-        Some(17_179_869_184),
-    )
-    .err()
-    .ok_or_else(|| Error::new(ErrorCode::State, "mode refusal absent"))?;
-    let failure = error
-        .failure
-        .ok_or_else(|| Error::new(ErrorCode::State, "missing diagnostic"))?;
-    assert_eq!(
-        failure.diagnostic.limit_key.as_deref(),
-        Some("policy.memory_admission")
-    );
-    assert!(
-        failure
-            .diagnostic
-            .message
-            .as_deref()
-            .is_some_and(|m| m.contains("live_available") && !m.contains("max_request_memory"))
-    );
-    config.memory_admission = crate::config::MemoryAdmissionMode::LeaseAccounted;
-    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
-    let id = enqueue_with_memory(
-        &store,
-        "owner",
-        "TEST",
-        1,
-        0,
-        Some("point"),
-        &command,
-        Some(18_253_611_008),
+        Some(1_000_000_000),
     )?;
+    let live_request = store.snapshot()?.0.find(&live_id)?.clone();
+    assert_eq!(live_request.memory_cap_bytes, Some(1_000_000_000));
+    assert_eq!(live_request.memory_reservation_bytes, Some(1_000_000_000));
     assert_eq!(
-        store.snapshot()?.0.find(&id)?.memory_cap_bytes,
-        Some(18_253_611_008)
+        live_request.trace.requested_memory_bytes,
+        Some(1_000_000_000)
     );
-    let fence = claim_worker(&store, &id, &Processes::self_identity()?)?
-        .ok_or_else(|| Error::new(ErrorCode::State, "worker claim missing"))?;
+    let fence = claim_worker(&store, &live_id, &Processes::self_identity()?)?
+        .ok_or_else(|| Error::new(ErrorCode::State, "live worker claim missing"))?;
     assert!(matches!(
-        admit_at(&store, &id, &fence, TestClock::new()?)?,
+        admit_at(&store, &live_id, &fence, TestClock::new()?)?,
         Admission::Granted
     ));
-    assert_eq!(store.snapshot()?.0.find(&id)?.phase, Phase::Running);
+    assert_eq!(store.snapshot()?.0.find(&live_id)?.phase, Phase::Running);
+
     let error = enqueue_with_memory(
         &store,
         "owner",
@@ -6425,10 +6408,10 @@ fn explicit_memory_refusals_name_only_the_failed_condition() -> Result<()> {
         0,
         Some("point"),
         &command,
-        Some(27_000_000_000),
+        Some(1_000_000_001),
     )
     .err()
-    .ok_or_else(|| Error::new(ErrorCode::State, "cap refusal absent"))?;
+    .ok_or_else(|| Error::new(ErrorCode::State, "live ceiling refusal absent"))?;
     let failure = error
         .failure
         .ok_or_else(|| Error::new(ErrorCode::State, "missing diagnostic"))?;
@@ -6438,8 +6421,49 @@ fn explicit_memory_refusals_name_only_the_failed_condition() -> Result<()> {
     );
     assert_eq!(
         failure.diagnostic.limit_value,
-        Some(26_000_000_000_u64.into())
+        Some(1_000_000_000_u64.into())
     );
+    assert_eq!(
+        failure.diagnostic.measured_value,
+        Some(1_000_000_001_u64.into())
+    );
+
+    config.memory_admission = crate::config::MemoryAdmissionMode::LeaseAccounted;
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
+    let accounted_id = enqueue_with_memory(
+        &store,
+        "owner",
+        "TEST",
+        1,
+        0,
+        Some("point"),
+        &command,
+        Some(400_000_000),
+    )?;
+    assert_eq!(
+        store.snapshot()?.0.find(&accounted_id)?.memory_cap_bytes,
+        Some(400_000_000)
+    );
+    let error = enqueue_with_memory(
+        &store,
+        "owner",
+        "TEST",
+        1,
+        0,
+        Some("point"),
+        &command,
+        Some(600_000_000),
+    )
+    .err()
+    .ok_or_else(|| Error::new(ErrorCode::State, "accounted budget refusal absent"))?;
+    let failure = error
+        .failure
+        .ok_or_else(|| Error::new(ErrorCode::State, "missing diagnostic"))?;
+    assert_eq!(
+        failure.diagnostic.limit_key.as_deref(),
+        Some("policy.memory_budget_bytes")
+    );
+    assert_eq!(failure.diagnostic.limit_value, Some(500_000_000_u64.into()));
     Ok(())
 }
 

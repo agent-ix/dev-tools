@@ -3,6 +3,8 @@
 
 use super::*;
 
+use ix_trace_rs::trace;
+
 /// Trace: FR-005-AC-4. Provenance: SWM-580.
 #[test]
 fn aged_owner_share_blocked_head_does_not_reserve_against_other_owners() -> Result<()> {
@@ -1278,6 +1280,7 @@ fn owner_turn_uses_ledger_order_across_reboot_and_wall_clock_step() -> Result<()
 }
 
 /// Trace: FR-005-AC-4. Provenance: SWM-559.
+#[trace("FR-005-AC-4")]
 #[test]
 fn live_growth_headroom_uses_current_usage_and_preserves_the_reserve() -> Result<()> {
     let mut config = policy();
@@ -1299,6 +1302,7 @@ fn live_growth_headroom_uses_current_usage_and_preserves_the_reserve() -> Result
     });
     let mut queued = request(2, 0, 1, 0);
     queued.memory_cap_bytes = Some(200);
+    queued.memory_limit_key = Some("request.memory_bytes".into());
     let mut state = state(vec![running, queued]);
     let mut host = sample();
     host.memory_available_bytes = Some(600);
