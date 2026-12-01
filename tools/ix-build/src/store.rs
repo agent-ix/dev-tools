@@ -274,7 +274,7 @@ impl Store {
                     return Ok((state, config));
                 }
             }
-            if self.has_persisted_state_evidence()? {
+            if self.has_persisted_state_evidence(true, false)? {
                 return Err(self.missing_state_error());
             }
         }
@@ -376,14 +376,18 @@ impl Store {
     }
 
     #[implements("FR-005-AC-4")]
-    fn has_persisted_state_evidence(&self) -> Result<bool> {
+    fn has_persisted_state_evidence(
+        &self,
+        include_lock: bool,
+        ignore_pending: bool,
+    ) -> Result<bool> {
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let name = entry.file_name();
-            if matches!(
-                name.to_str(),
-                Some("lock" | "policy.json" | "host-namespace.json")
-            ) {
+            if matches!(name.to_str(), Some("policy.json" | "host-namespace.json"))
+                || (!include_lock && name == "lock")
+                || (ignore_pending && name == "initialized.pending")
+            {
                 continue;
             }
             return Ok(true);
@@ -403,6 +407,17 @@ impl Store {
             return Ok(());
         }
         self.write_atomic("initialized.json", &serde_json::to_vec(store_id)?)
+    }
+
+    #[implements("FR-005-AC-4")]
+    fn clear_initialization_pending(&self) -> Result<()> {
+        self.reject_link("initialized.pending")?;
+        match fs::remove_file(self.path.join("initialized.pending")) {
+            Ok(()) => File::open(&self.path)?.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
     }
 
     #[implements("FR-005-AC-4")]
@@ -517,6 +532,24 @@ impl Store {
         mut read_clock: impl FnMut() -> Result<(u64, u64)>,
         operation: impl FnOnce(&mut State, &Config, u64, u64) -> Result<T>,
     ) -> Result<T> {
+        self.reject_link("initialized.pending")?;
+        let pending_marker = self.read_member::<String>("initialized.pending", 4096)?;
+        let mut fresh_initialization = match pending_marker.as_deref() {
+            None => false,
+            Some("fresh") => true,
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::State,
+                    "invalid store initialization marker",
+                ));
+            }
+        };
+        if !self.path.join("state.json").try_exists()? && !fresh_initialization {
+            if !self.has_persisted_state_evidence(true, false)? {
+                self.write_atomic("initialized.pending", &serde_json::to_vec("fresh")?)?;
+                fresh_initialization = true;
+            }
+        }
         self.reject_link("lock")?;
         let lock = OpenOptions::new()
             .create(true)
@@ -545,7 +578,9 @@ impl Store {
                         state.store_id
                     );
                     (state, true)
-                } else if self.has_persisted_state_evidence()? {
+                } else if self
+                    .has_persisted_state_evidence(!fresh_initialization, fresh_initialization)?
+                {
                     return Err(self.missing_state_error());
                 } else {
                     (
@@ -580,6 +615,7 @@ impl Store {
         }
         if state_was_initialized {
             self.ensure_initialized_marker(&state.store_id)?;
+            self.clear_initialization_pending()?;
         }
         state.schema_version = 2;
         state.min_reader_version = 3;
@@ -767,6 +803,7 @@ impl Store {
         }
         if !state_was_initialized {
             self.ensure_initialized_marker(&state.store_id)?;
+            self.clear_initialization_pending()?;
         }
         if let Err(error) = self.publish_snapshot(&state) {
             eprintln!("ix-build: status snapshot unavailable: {error}");
@@ -1014,7 +1051,7 @@ mod version_tests {
         )?;
         for entry in std::fs::read_dir(&store.path)? {
             let entry = entry?;
-            if entry.file_name() != "initialized.json" {
+            if entry.file_name() != "lock" {
                 std::fs::remove_file(entry.path())?;
             }
         }
@@ -1052,8 +1089,10 @@ mod version_tests {
             Some(ErrorCode::Request)
         );
         assert!(!store.path.join("initialized.json").exists());
+        assert!(store.path.join("initialized.pending").is_file());
         store.transaction(|_, _| Ok(()))?;
         assert!(store.path.join("initialized.json").is_file());
+        assert!(!store.path.join("initialized.pending").exists());
         Ok(())
     }
 }
