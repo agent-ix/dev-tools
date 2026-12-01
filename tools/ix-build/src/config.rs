@@ -306,6 +306,7 @@ pub struct Config {
     /// Wait before the oldest eligible request reserves capacity across all classes.
     pub max_wait_ms: u64,
     /// Maximum wall duration of any running command.
+    /// Maximum interval without new captured command output before cancellation.
     pub hold_ms: u64,
     /// Maximum installer drain wait; callers may choose a shorter timeout.
     pub install_drain_timeout_ms: u64,

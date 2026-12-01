@@ -386,10 +386,12 @@ pub(crate) fn launch(
         timeout_secs: policy.push_timeout_secs,
         work: directory.join("cache-publish").join(id),
         report: directory.join(format!("{id}.cache-publication.json")),
-        lease_deadline_ms: request
-            .started_clock_ms
-            .unwrap_or(0)
-            .saturating_add(config.hold_ms),
+        lease_deadline_ms: request.hold_deadline_clock_ms.unwrap_or_else(|| {
+            request
+                .command_started_clock_ms
+                .unwrap_or(0)
+                .saturating_add(config.hold_ms)
+        }),
         socket: endpoint(&directory.join("cache-publish").join(id))?,
     };
     let encoded = match serde_json::to_vec(&plan) {

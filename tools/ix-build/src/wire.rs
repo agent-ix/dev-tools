@@ -484,8 +484,8 @@ mod tests {
                 "hold_ms",
                 "5400000",
                 "5400100",
-                "elapsed_ms",
-                "ix-build: IB_HOLD_TIMEOUT request=host:r7 limit=hold_ms=5400000 measured=5400100 (elapsed_ms) killed=pgid:42/cargo",
+                "output_or_cpu_inactivity_ms",
+                "ix-build: IB_HOLD_TIMEOUT request=host:r7 limit=hold_ms=5400000 measured=5400100 (output_or_cpu_inactivity_ms) killed=pgid:42/cargo",
             ),
             (
                 Code::SupervisionLost,

@@ -311,7 +311,7 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `maximum_load` | New admission requires load strictly below this value. |
 | `aging_ms` | Positive priority aging interval. |
 | `max_wait_ms` | Positive cross-class reservation threshold; default 1,200,000 milliseconds. |
-| `hold_ms` | Positive running command deadline. |
+| `hold_ms` | Positive output or CPU inactivity interval. At its deadline, new captured stdout or stderr, or CPU time of at least 1% of the interval (10 ms minimum) in the command process group, warns and extends the interval by this value; without either kind of progress the command is terminated. It does not cap total duration. |
 | `termination_grace_ms` | SIGTERM grace before forced cleanup. |
 | `sample_file` | Host-agent sample path, or null for local measurements. |
 | `cargo_build_jobs` | Optional maximum Cargo jobs at one active leased unit. At spawn, divide by the total active leased units and clamp to at least one. |

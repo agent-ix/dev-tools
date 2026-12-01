@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use crate::config::{Config, HostSample};
 use crate::error::{Error, ErrorCode, Result};
 use crate::model::{
-    CommandOutcome, Completion, Event, LeaseRecord, MemoryEnforcement, Phase, Request, RequestId,
-    StopReason,
+    CommandOutcome, Completion, Event, HoldDecision, LeaseRecord, MemoryEnforcement, Phase,
+    Request, RequestId, StopReason,
 };
 use crate::process::{IdentityState, Processes, group_absent};
 use crate::scope_properties::ScopeProperties;
@@ -400,6 +400,10 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 enqueued_clock_ms: clock,
                 started_at_ms: None,
                 started_clock_ms: None,
+                hold_deadline_clock_ms: None,
+                hold_output_bytes: 0,
+                hold_extensions: 0,
+                hold_cpu_time_ms: 0,
                 ended_at_ms: None,
                 ended_clock_ms: None,
                 heartbeat_at_ms: None,
@@ -1253,16 +1257,8 @@ fn launch_worker(
     lease: std::fs::File,
 ) -> Result<Child> {
     let id = &claim.request_id;
-    let stdout = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(store.path.join(format!("{}.stdout", id.0)))?;
-    let stderr = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(store.path.join(format!("{}.stderr", id.0)))?;
+    let stdout = open_request_output(store, id, "worker.stdout")?;
+    let stderr = open_request_output(store, id, "worker.stderr")?;
     let child = Command::new(store.service_binary()?)
         .arg("--state")
         .arg(&store.path)
@@ -1277,6 +1273,26 @@ fn launch_worker(
         .process_group(0)
         .spawn()?;
     Ok(child)
+}
+
+fn open_request_output(store: &Store, id: &RequestId, suffix: &str) -> Result<std::fs::File> {
+    Ok(OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(store.path.join(format!("{}.{suffix}", id.0)))?)
+}
+
+/// Total captured command output used as durable evidence of forward progress.
+pub(crate) fn output_bytes(store: &Store, id: &RequestId) -> u64 {
+    ["stdout", "stderr"]
+        .into_iter()
+        .map(|suffix| {
+            std::fs::metadata(store.path.join(format!("{}.{suffix}", id.0)))
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        })
+        .fold(0_u64, u64::saturating_add)
 }
 
 /// Redacted snapshot suitable for deterministic monitoring consumers.
@@ -1423,6 +1439,14 @@ pub struct RequestReport {
     pub wait_ms: u64,
     /// Current or final hold duration.
     pub hold_ms: Option<u64>,
+    /// Remaining output inactivity interval for a running command.
+    pub hold_remaining_ms: Option<u64>,
+    /// Number of output or CPU progress extensions granted to this command.
+    pub hold_extensions: u32,
+    /// Captured command output bytes at the most recent extension.
+    pub hold_output_bytes: u64,
+    /// Command process-group CPU milliseconds at the most recent extension.
+    pub hold_cpu_time_ms: u64,
     /// True when ownership/heartbeat evidence is incomplete.
     pub suspect: bool,
     /// Reason for admission wait or final outcome.
@@ -1797,6 +1821,21 @@ fn status_with_clock(
                 hold_ms: request
                     .started_clock_ms
                     .map(|start| ended_clock.saturating_sub(start)),
+                hold_remaining_ms: (request.phase == Phase::Running)
+                    .then(|| {
+                        request
+                            .hold_deadline_clock_ms
+                            .or_else(|| {
+                                request
+                                    .command_started_clock_ms
+                                    .map(|start| start.saturating_add(config.hold_ms))
+                            })
+                            .map(|deadline| deadline.saturating_sub(clock))
+                    })
+                    .flatten(),
+                hold_extensions: request.hold_extensions,
+                hold_output_bytes: request.hold_output_bytes,
+                hold_cpu_time_ms: request.hold_cpu_time_ms,
                 suspect: request.phase == Phase::Running
                     && (identity != Some(IdentityState::Matching)
                         || request.heartbeat_at_ms.is_none_or(|heartbeat| {
@@ -2247,6 +2286,8 @@ fn wait_inner(
     let mut reported_jobs = false;
     let mut stdout_offset = 0;
     let mut stderr_offset = 0;
+    let mut worker_stdout_offset = 0;
+    let mut worker_stderr_offset = 0;
     loop {
         if output {
             forward_output(
@@ -2259,8 +2300,22 @@ fn wait_inner(
             forward_output(
                 store,
                 id,
+                "worker.stdout",
+                &mut worker_stdout_offset,
+                &mut std::io::stdout(),
+            )?;
+            forward_output(
+                store,
+                id,
                 "stderr",
                 &mut stderr_offset,
+                &mut std::io::stderr(),
+            )?;
+            forward_output(
+                store,
+                id,
+                "worker.stderr",
+                &mut worker_stderr_offset,
                 &mut std::io::stderr(),
             )?;
         }
@@ -2283,6 +2338,22 @@ fn wait_inner(
         if refresh {
             let (state, config) = store.snapshot()?;
             let request = state.find(id)?;
+            let previous_extensions = observed
+                .as_ref()
+                .map_or(0, |previous: &Request| previous.hold_extensions);
+            if request.hold_extensions > previous_extensions {
+                let clock = clock_ms()?;
+                eprintln!(
+                    "ix-build: warning request={} captured command output or process CPU progressed at hold deadline; inactivity interval extended by policy hold_ms={} ms (extension={}, remaining_ms={})",
+                    id.0,
+                    config.hold_ms,
+                    request.hold_extensions,
+                    request
+                        .hold_deadline_clock_ms
+                        .unwrap_or(clock)
+                        .saturating_sub(clock)
+                );
+            }
             if !reported_jobs
                 && let Some(granted) = request
                     .lease_record
@@ -2329,7 +2400,12 @@ fn wait_inner(
                     // The command's last write precedes its terminal record.
                     // Drain regular files completely, including output larger than a poll.
                     loop {
-                        let before = (stdout_offset, stderr_offset);
+                        let before = (
+                            stdout_offset,
+                            stderr_offset,
+                            worker_stdout_offset,
+                            worker_stderr_offset,
+                        );
                         forward_output(
                             store,
                             id,
@@ -2340,11 +2416,32 @@ fn wait_inner(
                         forward_output(
                             store,
                             id,
+                            "worker.stdout",
+                            &mut worker_stdout_offset,
+                            &mut std::io::stdout(),
+                        )?;
+                        forward_output(
+                            store,
+                            id,
                             "stderr",
                             &mut stderr_offset,
                             &mut std::io::stderr(),
                         )?;
-                        if before == (stdout_offset, stderr_offset) {
+                        forward_output(
+                            store,
+                            id,
+                            "worker.stderr",
+                            &mut worker_stderr_offset,
+                            &mut std::io::stderr(),
+                        )?;
+                        if before
+                            == (
+                                stdout_offset,
+                                stderr_offset,
+                                worker_stdout_offset,
+                                worker_stderr_offset,
+                            )
+                        {
                             break;
                         }
                     }
@@ -2803,6 +2900,9 @@ fn grant_request(
     request.phase = Phase::Running;
     request.started_at_ms = Some(now);
     request.started_clock_ms = Some(clock);
+    request.hold_deadline_clock_ms = None;
+    request.hold_output_bytes = 0;
+    request.hold_extensions = 0;
     request.heartbeat_at_ms = Some(now);
     request.reason = None;
     state.event(id, config, now, clock)
@@ -3407,9 +3507,12 @@ fn supervise_command_loop(
     loop {
         let watchdog_exited =
             watchdog_reaped || crate::process::owned_child_exited(watchdog_child)?;
+        let processes = Processes::read();
+        let command_cpu_time_ms = command_root
+            .as_ref()
+            .and_then(|root| processes.command_group_cpu_time_ms(root, watchdog.pid));
         let mut scope_rss = None;
         if cfg!(target_os = "linux") {
-            let processes = Processes::read();
             scope_rss = command_root
                 .as_ref()
                 .and_then(|root| processes.command_rss_bytes(root));
@@ -3461,6 +3564,7 @@ fn supervise_command_loop(
             terminate_supervision_group(watchdog_child, Some(child), watchdog.pid, grace)?;
             watchdog_reaped = true;
         }
+        let command_output_bytes = output_bytes(store, &request.id);
         let policy = store.transaction(|state, config| {
             if state.find(&request.id)?.phase.terminal() {
                 if let Some(outcome) = status {
@@ -3512,10 +3616,17 @@ fn supervise_command_loop(
             if current.stop.is_none() {
                 if interrupted.load(Ordering::Relaxed) {
                     current.stop = Some(StopReason::Cancelled);
-                } else if current.started_clock_ms.is_some_and(|start| {
-                    clock_ms().is_ok_and(|now| now.saturating_sub(start) >= config.hold_ms)
-                }) {
-                    current.stop = Some(StopReason::TimedOut);
+                } else {
+                    match current.observe_hold_deadline(
+                        clock_ms()?,
+                        config.hold_ms,
+                        command_output_bytes,
+                        command_cpu_time_ms,
+                    ) {
+                        HoldDecision::Waiting => {}
+                        HoldDecision::Extended => {}
+                        HoldDecision::Expired => current.stop = Some(StopReason::TimedOut),
+                    }
                 }
             }
             stop_degraded_group = degraded && current.stop.is_some();
@@ -3907,6 +4018,9 @@ fn start_command(
             launch_spec.program
         };
         let mut command = Command::new(launch_program);
+        command
+            .stdout(open_request_output(store, &request.id, "stdout")?)
+            .stderr(open_request_output(store, &request.id, "stderr")?);
         if enforcement == MemoryEnforcement::SystemdScope {
             let scope = format!("ix-build-{}.scope", crate::store::random_id()?);
             command.arg(format!("--unit={scope}"));
@@ -3986,9 +4100,21 @@ fn start_command(
         // This owned child was just born and may already have moved groups.
         // Read its known PID directly instead of relying on a host-wide census.
         lease_record.command = Processes::read_workers(&[child.id()]).member_identity(child.id());
+        let command_identity = lease_record.command.clone();
         state.find_mut(&request.id)?.lease_record = Some(lease_record);
+        let command_output_bytes = output_bytes(store, &request.id);
+        let command_started_clock_ms = clock_ms()?;
         let running = state.find_mut(&request.id)?;
-        running.command_started_clock_ms = Some(clock_ms()?);
+        running.command_started_clock_ms = Some(command_started_clock_ms);
+        running.hold_deadline_clock_ms =
+            Some(command_started_clock_ms.saturating_add(config.hold_ms));
+        running.hold_output_bytes = command_output_bytes;
+        running.hold_cpu_time_ms = command_identity
+            .as_ref()
+            .and_then(|identity| {
+                Processes::read().command_group_cpu_time_ms(identity, watchdog.pid)
+            })
+            .unwrap_or(0);
         running.trace.running_at_ms = Some(now_ms()?);
         state.event(&request.id, config, now_ms()?, clock_ms()?)?;
         if let Some(event) = state.events.last_mut() {
@@ -5259,6 +5385,8 @@ pub(crate) fn prune_exported(store: &Store, exported_only: bool) -> Result<usize
         for extension in [
             "stdout",
             "stderr",
+            "worker.stdout",
+            "worker.stderr",
             "notice.json",
             "launch.json",
             "spawn.lock",

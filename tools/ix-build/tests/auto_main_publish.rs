@@ -209,7 +209,9 @@ impl Case {
         self.request()
             .ok()
             .and_then(|r| r["request_id"].as_str().map(str::to_owned))
-            .and_then(|id| std::fs::read_to_string(self.state.join(format!("{id}.stderr"))).ok())
+            .and_then(|id| {
+                std::fs::read_to_string(self.state.join(format!("{id}.worker.stderr"))).ok()
+            })
             .unwrap_or_default()
     }
 }

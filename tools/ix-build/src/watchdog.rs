@@ -11,7 +11,10 @@ use nix::unistd::{Pid, setpgid};
 
 use crate::config::Config;
 use crate::error::{Error, ErrorCode, Result};
-use crate::model::{Completion, MemoryEnforcement, Phase, ProcessIdentity, RequestId, StopReason};
+use crate::model::{
+    Completion, HoldDecision, MemoryEnforcement, Phase, ProcessIdentity, Request, RequestId,
+    StopReason,
+};
 use crate::process::{IdentityState, Processes, group_absent};
 use crate::runtime::{clock_ms, now_ms};
 use crate::store::Store;
@@ -25,7 +28,19 @@ pub(crate) fn launch(
 ) -> Result<(ProcessIdentity, Child)> {
     let mut command = startup_command(store, id, generation)?;
     let mut child = command.spawn()?;
+    let command_root = store
+        .snapshot()?
+        .0
+        .find(id)?
+        .lease_record
+        .as_ref()
+        .and_then(|record| record.command.clone());
     loop {
+        let output_bytes = crate::runtime::output_bytes(store, id);
+        let processes = Processes::read();
+        let cpu_time_ms = command_root
+            .as_ref()
+            .and_then(|root| processes.command_group_cpu_time_ms(root, child.id()));
         let ready = match store.transaction(|state, config| {
             let request = state.find_mut(id)?;
             if request.phase != Phase::Running
@@ -41,17 +56,15 @@ pub(crate) fn launch(
                 && watchdog.pid == child.id()
                 && !crate::process::owned_child_exited(&child)?
             {
-                return Ok((Some(watchdog.clone()), crate::config::POLL_INTERVAL_MS));
-            }
-            if request.started_clock_ms.is_some_and(|started| {
-                clock_ms().is_ok_and(|now| now.saturating_sub(started) >= config.hold_ms)
-            }) {
-                request.stop = Some(StopReason::TimedOut);
-                return Err(Error::new(
-                    ErrorCode::State,
-                    "watchdog startup exceeded hold deadline",
+                return Ok((
+                    Some(watchdog.clone()),
+                    crate::config::POLL_INTERVAL_MS,
                 ));
             }
+            if request.stop.is_some() {
+                return Ok((None, crate::config::POLL_INTERVAL_MS));
+            }
+            observe_hold_state(request, clock_ms()?, config.hold_ms, output_bytes, cpu_time_ms);
             Ok((None, crate::config::POLL_INTERVAL_MS))
         }) {
             Ok(ready) => ready,
@@ -74,6 +87,20 @@ pub(crate) fn launch(
         }
         std::thread::sleep(Duration::from_millis(ready.1));
     }
+}
+
+fn observe_hold_state(
+    request: &mut Request,
+    now_clock_ms: u64,
+    hold_ms: u64,
+    output_bytes: u64,
+    cpu_time_ms: Option<u64>,
+) -> HoldDecision {
+    let decision = request.observe_hold_deadline(now_clock_ms, hold_ms, output_bytes, cpu_time_ms);
+    if decision == HoldDecision::Expired {
+        request.stop = Some(StopReason::TimedOut);
+    }
+    decision
 }
 
 /// Keep using the running image after an installer unlinks its original path.
@@ -229,8 +256,22 @@ fn observe_with_clock(
     mut read_processes: impl FnMut() -> Processes,
     probe_exit: impl FnOnce(u32) -> Result<bool>,
 ) -> Result<Decision> {
-    store.transaction_with_clock(read_clock, |state, config, now, clock| {
+    let output_bytes = crate::runtime::output_bytes(store, id);
+    let decision = store.transaction_with_clock(read_clock, |state, config, now, clock| {
         let processes = read_processes();
+        let command_root = state
+            .find(id)?
+            .lease_record
+            .as_ref()
+            .and_then(|record| record.command.as_ref());
+        let watchdog_pid = state
+            .find(id)?
+            .watchdog
+            .as_ref()
+            .map(|watchdog| watchdog.pid);
+        let cpu_time_ms = command_root
+            .zip(watchdog_pid)
+            .and_then(|(root, pid)| processes.command_group_cpu_time_ms(root, pid));
         let request = state.find_mut(id)?;
         if request.phase.terminal()
             || !crate::process::same_process(request.worker.as_ref(), Some(worker))
@@ -239,12 +280,8 @@ fn observe_with_clock(
         {
             return Ok(Decision::Done);
         }
-        if request.stop.is_none()
-            && request
-                .started_clock_ms
-                .is_some_and(|started| clock.saturating_sub(started) >= config.hold_ms)
-        {
-            request.stop = Some(StopReason::TimedOut);
+        if request.stop.is_none() {
+            observe_hold_state(request, clock, config.hold_ms, output_bytes, cpu_time_ms);
         }
         if let Some(bytes) = request
             .lease_record
@@ -338,7 +375,8 @@ fn observe_with_clock(
             grace_ms: config.termination_grace_ms,
             poll_ms: crate::config::POLL_INTERVAL_MS,
         })
-    })
+    })?;
+    Ok(decision)
 }
 
 /// A fresh procfs census can transiently omit a live command or its memory

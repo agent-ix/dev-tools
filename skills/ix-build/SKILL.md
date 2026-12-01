@@ -141,10 +141,14 @@ unreadable live processes fall back to status anonymous RSS, then total RSS.
 Only consecutive wholly unavailable tree samples exhaust `memory_sample_failure_limit`
 (default 8); readable samples reset it.
 
-The generated `hold_ms` default is 5,400,000 ms (90 minutes), the ceiling for
-any command; tune it in each host's policy. If the limit ends a command,
-`ix-build status` and the `run` output name the limit and direct you to
-change policy `hold_ms`.
+The generated `hold_ms` default is 5,400,000 ms (90 minutes) without captured
+stdout or stderr progress. At the deadline, new output warns and extends the
+inactivity interval by `hold_ms`; without new output the command is terminated.
+This is not a ceiling on total duration. `run` forwards output captured before
+termination, and the request's `.stdout` and `.stderr` state files remain until
+normal pruning. Supervisor messages use `.worker.stdout` and `.worker.stderr`
+and do not count as command progress. Memory caps, admitted units and
+supervision remain enforced.
 
 Generated policies reserve `memory_reserve_per_job_bytes=3000000000` (3 GB)
 per effective worker for admission, and enforce
@@ -178,7 +182,7 @@ ix-build: <CODE> request=<id> limit=<policy key>=<value> measured=<value> (<what
 |---|---|
 | `IB_RSS_CAP` | `policy.memory_limit_per_job_bytes*parallelism` (or the class override); measured command-tree proportional anonymous memory or conservative RSS fallback on Linux, RSS on macOS |
 | `IB_OOM_KILLED` | The same memory cap; the owned scope's `memory.events` counter or retained systemd `Result=oom-kill`. Reports sampled RSS and the actual counter, or counter unavailable with the Result source. `killed` names the owned scope when recorded. |
-| `IB_HOLD_TIMEOUT` | `policy.hold_ms`; elapsed lease milliseconds |
+| `IB_HOLD_TIMEOUT` | `policy.hold_ms`; output or process CPU inactivity milliseconds |
 | `IB_SUPERVISION_LOST` | Built-in `policy.supervision_required=true`; worker/watchdog evidence, or degraded supervision with observed exit 0 |
 | `IB_REFUSED_MEMORY_BUDGET` | `policy.memory_budget_bytes`; requested admission reservation bytes |
 | `IB_REFUSED_CLASS_CAP` | `policy.memory_cap_by_class.<class>`; requested lease bytes |

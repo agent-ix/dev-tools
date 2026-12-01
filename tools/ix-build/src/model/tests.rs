@@ -175,6 +175,10 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         enqueued_clock_ms: time,
         started_at_ms: None,
         started_clock_ms: None,
+        hold_deadline_clock_ms: None,
+        hold_output_bytes: 0,
+        hold_extensions: 0,
+        hold_cpu_time_ms: 0,
         ended_at_ms: None,
         ended_clock_ms: None,
         heartbeat_at_ms: None,
@@ -762,7 +766,7 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
                 "ix-build: IB_OOM_KILLED request=r1 limit=policy.memory_limit_per_job_bytes*parallelism=24000000000 measured=>=1 (cgroup oom_kill counter) killed=pgid:42/true"
             }
             Code::HoldTimeout => {
-                "ix-build: IB_HOLD_TIMEOUT request=r1 limit=policy.hold_ms=1000 measured=480 (elapsed_ms) killed=pgid:42/true"
+                "ix-build: IB_HOLD_TIMEOUT request=r1 limit=policy.hold_ms=1000 measured=480 (output_or_cpu_inactivity_ms) killed=pgid:42/true"
             }
             Code::Cancelled => {
                 "ix-build: IB_CANCELLED request=r1 limit=policy.run_permitted=true measured=false (cancelled by caller) killed=pgid:42/true"
@@ -821,7 +825,80 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
 fn hold_timeout_reason_names_limit_value_and_policy_field() {
     assert_eq!(
         hold_timeout_reason(5_400_000),
-        "hold_timeout: command exceeded policy hold_ms=5400000 ms; change the limit in policy hold_ms"
+        "hold_timeout: command produced no captured output or process CPU progress for policy hold_ms=5400000 ms; change the inactivity limit in policy hold_ms"
+    );
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn hold_deadline_extends_once_for_new_output_then_expires_when_output_stalls() {
+    let mut request = request(1, 0, 1, 100);
+    request.phase = Phase::Running;
+    request.started_clock_ms = Some(100);
+    request.hold_deadline_clock_ms = Some(1_100);
+
+    assert_eq!(
+        request.observe_hold_deadline(1_099, 1_000, 0, Some(0)),
+        HoldDecision::Waiting
+    );
+    assert_eq!(
+        request.observe_hold_deadline(1_100, 1_000, 12, Some(0)),
+        HoldDecision::Extended
+    );
+    assert_eq!(request.hold_deadline_clock_ms, Some(2_100));
+    assert_eq!(request.hold_output_bytes, 12);
+    assert_eq!(request.hold_extensions, 1);
+    assert_eq!(
+        request.observe_hold_deadline(2_100, 1_000, 12, Some(0)),
+        HoldDecision::Expired
+    );
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn hold_deadline_extends_for_silent_cpu_progress() {
+    let mut request = request(1, 0, 1, 100);
+    request.phase = Phase::Running;
+    request.started_clock_ms = Some(100);
+    request.hold_deadline_clock_ms = Some(1_100);
+
+    assert_eq!(
+        request.observe_hold_deadline(1_100, 1_000, 0, Some(9)),
+        HoldDecision::Expired
+    );
+    assert_eq!(
+        request.observe_hold_deadline(1_100, 1_000, 0, Some(10)),
+        HoldDecision::Extended
+    );
+    assert_eq!(request.hold_deadline_clock_ms, Some(2_100));
+    assert_eq!(request.hold_output_bytes, 0);
+    assert_eq!(request.hold_cpu_time_ms, 10);
+    assert_eq!(request.hold_extensions, 1);
+    assert_eq!(
+        request.observe_hold_deadline(2_100, 1_000, 0, Some(10)),
+        HoldDecision::Expired
+    );
+}
+
+/// Trace: FR-005-AC-4. Provenance: SWM-650.
+#[test]
+fn hold_deadline_starts_with_the_command_not_the_lease_grant() {
+    let mut request = request(1, 0, 1, 100);
+    request.phase = Phase::Running;
+    request.started_clock_ms = Some(100);
+
+    assert_eq!(
+        request.observe_hold_deadline(5_000, 1_000, 0, Some(0)),
+        HoldDecision::Waiting
+    );
+    request.command_started_clock_ms = Some(5_000);
+    assert_eq!(
+        request.observe_hold_deadline(5_999, 1_000, 0, Some(0)),
+        HoldDecision::Waiting
+    );
+    assert_eq!(
+        request.observe_hold_deadline(6_000, 1_000, 0, Some(0)),
+        HoldDecision::Expired
     );
 }
 
