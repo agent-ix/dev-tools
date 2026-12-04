@@ -18,7 +18,7 @@ pub(super) fn store_header(state: &Path) -> Result<()> {
             }
             let mut bytes = Vec::new();
             file.take(32 * 1024 * 1024).read_to_end(&mut bytes)?;
-            crate::store::check_state_header(&bytes, crate::store::READER_VERSION)
+            crate::store::check_state_header(&bytes, &state.join("state.json"))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -46,7 +46,7 @@ pub(super) fn process_images(installed: &Path) -> Result<Vec<String>> {
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
-        .map(|home| crate::writable::validated_host_root(Some(home)))
+        .map(|home| crate::writable::host_root(Some(home)))
         .transpose()?
         .map(|p| crate::provenance::read_record(&p.join("install.json")))
         .transpose()?
@@ -55,9 +55,7 @@ pub(super) fn process_images(installed: &Path) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     for (pid, process) in system.processes() {
         let name = process.name().to_string_lossy();
-        if !matches!(name.as_ref(), "ix-build" | "locked-build")
-            || pid.as_u32() == std::process::id()
-        {
+        if !matches!(name.as_ref(), "ix-build") || pid.as_u32() == std::process::id() {
             continue;
         }
         let image = if cfg!(target_os = "linux") {
@@ -172,13 +170,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         store_header(root.path())?;
         let path = root.path().join("state.json");
-        std::fs::write(&path, br#"{"schema_version":2,"min_reader_version":99}"#)?;
+        std::fs::write(&path, br#"{"schema_version":3,"min_reader_version":99}"#)?;
         assert_eq!(
             store_header(root.path()).err().map(|e| e.code),
             Some(ErrorCode::StoreVersion)
         );
         assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
-        std::fs::write(&path, br#"{"schema_version":2,"min_reader_version":3}"#)?;
+        std::fs::write(&path, br#"{"schema_version":3,"min_reader_version":3}"#)?;
         store_header(root.path())?;
         Ok(())
     }

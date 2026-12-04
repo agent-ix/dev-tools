@@ -3,74 +3,62 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Encoding support for a store shared with pre-rename readers.
-pub mod persistence;
-
 /// Stable abnormal-outcome codes. Spellings are part of the monitoring contract.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 pub enum Code {
     /// Illegal control-plane state transition.
-    #[serde(rename = "IB_INVALID_TRANSITION", alias = "LB_INVALID_TRANSITION")]
+    #[serde(rename = "IB_INVALID_TRANSITION")]
     InvalidTransition,
     /// Store requires a newer reader.
-    #[serde(rename = "IB_STORE_VERSION", alias = "LB_STORE_VERSION")]
+    #[serde(rename = "IB_STORE_VERSION")]
     StoreVersion,
     /// Policy was edited outside the audited command.
-    #[serde(rename = "IB_POLICY_MODIFIED", alias = "LB_POLICY_MODIFIED")]
+    #[serde(rename = "IB_POLICY_MODIFIED")]
     PolicyModified,
     /// Watchdog memory limit.
-    #[serde(rename = "IB_RSS_CAP", alias = "LB_RSS_CAP")]
+    #[serde(rename = "IB_RSS_CAP")]
     RssCap,
     /// Kernel cgroup OOM kill.
-    #[serde(rename = "IB_OOM_KILLED", alias = "LB_OOM_KILLED")]
+    #[serde(rename = "IB_OOM_KILLED")]
     OomKilled,
     /// Maximum lease duration.
-    #[serde(rename = "IB_HOLD_TIMEOUT", alias = "LB_HOLD_TIMEOUT")]
+    #[serde(rename = "IB_HOLD_TIMEOUT")]
     HoldTimeout,
     /// Supervision was lost or degraded.
-    #[serde(rename = "IB_SUPERVISION_LOST", alias = "LB_SUPERVISION_LOST")]
+    #[serde(rename = "IB_SUPERVISION_LOST")]
     SupervisionLost,
     /// Command target preparation failed before the command started.
-    #[serde(rename = "IB_TARGET_UNAVAILABLE", alias = "LB_TARGET_UNAVAILABLE")]
+    #[serde(rename = "IB_TARGET_UNAVAILABLE")]
     TargetUnavailable,
     /// Requested memory exceeds the host budget.
-    #[serde(
-        rename = "IB_REFUSED_MEMORY_BUDGET",
-        alias = "LB_REFUSED_MEMORY_BUDGET"
-    )]
+    #[serde(rename = "IB_REFUSED_MEMORY_BUDGET")]
     RefusedMemoryBudget,
     /// Requested memory exceeds the class cap.
-    #[serde(rename = "IB_REFUSED_CLASS_CAP", alias = "LB_REFUSED_CLASS_CAP")]
+    #[serde(rename = "IB_REFUSED_CLASS_CAP")]
     RefusedClassCap,
     /// Queue or unit limit.
-    #[serde(rename = "IB_REFUSED_QUEUE", alias = "LB_REFUSED_QUEUE")]
+    #[serde(rename = "IB_REFUSED_QUEUE")]
     RefusedQueue,
     /// Required memory enforcement is unavailable.
-    #[serde(
-        rename = "IB_REFUSED_CAP_UNAVAILABLE",
-        alias = "LB_REFUSED_CAP_UNAVAILABLE"
-    )]
+    #[serde(rename = "IB_REFUSED_CAP_UNAVAILABLE")]
     RefusedCapUnavailable,
     /// Caller cancellation.
-    #[serde(rename = "IB_CANCELLED", alias = "LB_CANCELLED")]
+    #[serde(rename = "IB_CANCELLED")]
     Cancelled,
     /// A signal was not initiated by ix-build.
-    #[serde(rename = "IB_EXTERNAL_SIGNAL", alias = "LB_EXTERNAL_SIGNAL")]
+    #[serde(rename = "IB_EXTERNAL_SIGNAL")]
     ExternalSignal,
     /// Nonzero command exit.
-    #[serde(rename = "IB_COMMAND_EXIT", alias = "LB_COMMAND_EXIT")]
+    #[serde(rename = "IB_COMMAND_EXIT")]
     CommandExit,
     /// Invalid request.
-    #[serde(rename = "IB_INVALID_REQUEST", alias = "LB_INVALID_REQUEST")]
+    #[serde(rename = "IB_INVALID_REQUEST")]
     InvalidRequest,
     /// State or configuration is unavailable.
-    #[serde(rename = "IB_STATE_UNAVAILABLE", alias = "LB_STATE_UNAVAILABLE")]
+    #[serde(rename = "IB_STATE_UNAVAILABLE")]
     StateUnavailable,
     /// Cargo cache cannot be written from the caller execution context.
-    #[serde(
-        rename = "IB_CARGO_HOME_NOT_WRITABLE",
-        alias = "LB_CARGO_HOME_NOT_WRITABLE"
-    )]
+    #[serde(rename = "IB_CARGO_HOME_NOT_WRITABLE")]
     CargoHomeUnavailable,
 }
 
@@ -117,64 +105,6 @@ impl Code {
             Self::InvalidRequest => "IB_INVALID_REQUEST",
             Self::StateUnavailable => "IB_STATE_UNAVAILABLE",
             Self::CargoHomeUnavailable => "IB_CARGO_HOME_NOT_WRITABLE",
-        }
-    }
-}
-
-impl Serialize for Code {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let spelling = if persistence::active() {
-            self.legacy_spelling()
-        } else {
-            self.as_str()
-        };
-        serializer.serialize_str(spelling)
-    }
-}
-impl Code {
-    /// Oldest deployed reader's equivalent; exact new diagnostics live in the extension ledger.
-    pub fn legacy_equivalent(self) -> Self {
-        match self {
-            Self::InvalidTransition
-            | Self::StoreVersion
-            | Self::PolicyModified
-            | Self::TargetUnavailable
-            | Self::CargoHomeUnavailable => Self::StateUnavailable,
-            Self::RssCap
-            | Self::OomKilled
-            | Self::HoldTimeout
-            | Self::SupervisionLost
-            | Self::RefusedMemoryBudget
-            | Self::RefusedClassCap
-            | Self::RefusedQueue
-            | Self::RefusedCapUnavailable
-            | Self::Cancelled
-            | Self::ExternalSignal
-            | Self::CommandExit
-            | Self::InvalidRequest
-            | Self::StateUnavailable => self,
-        }
-    }
-    fn legacy_spelling(self) -> &'static str {
-        match self {
-            Self::InvalidTransition
-            | Self::StoreVersion
-            | Self::PolicyModified
-            | Self::TargetUnavailable
-            | Self::StateUnavailable
-            | Self::CargoHomeUnavailable => "LB_STATE_UNAVAILABLE",
-            Self::RssCap => "LB_RSS_CAP",
-            Self::OomKilled => "LB_OOM_KILLED",
-            Self::HoldTimeout => "LB_HOLD_TIMEOUT",
-            Self::SupervisionLost => "LB_SUPERVISION_LOST",
-            Self::RefusedMemoryBudget => "LB_REFUSED_MEMORY_BUDGET",
-            Self::RefusedClassCap => "LB_REFUSED_CLASS_CAP",
-            Self::RefusedQueue => "LB_REFUSED_QUEUE",
-            Self::RefusedCapUnavailable => "LB_REFUSED_CAP_UNAVAILABLE",
-            Self::Cancelled => "LB_CANCELLED",
-            Self::ExternalSignal => "LB_EXTERNAL_SIGNAL",
-            Self::CommandExit => "LB_COMMAND_EXIT",
-            Self::InvalidRequest => "LB_INVALID_REQUEST",
         }
     }
 }
@@ -231,7 +161,6 @@ impl From<String> for Value {
 
 /// Structured fields and the exact caller/ledger message for an abnormal outcome.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
 pub struct Diagnostic {
     /// Stable code, absent on ordinary success or before completion.
     pub code: Option<Code>,
@@ -293,7 +222,6 @@ pub struct BlockObservation {
 
 /// The shared flat diagnostic and queue fields attached to requests and events.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 pub struct RequestTrace {
     /// Shared diagnostic fields, serialized flat.
     #[serde(flatten)]
@@ -324,13 +252,13 @@ pub struct RequestTrace {
     pub requested_jobs: Option<u32>,
     /// Actual numeric jobs at command start.
     pub granted_jobs: Option<u32>,
-    /// Requested hard memory limit; this legacy name is not a reservation.
+    /// Requested hard memory limit; not a reservation.
     pub requested_memory_bytes: Option<u64>,
-    /// Granted hard memory limit; this legacy name is not a reservation.
+    /// Granted hard memory limit; not a reservation.
     pub granted_memory_bytes: Option<u64>,
-    /// Requested admission reservation, separate from the hard-cap aliases.
+    /// Requested admission reservation, separate from the hard cap.
     pub requested_memory_reservation_bytes: Option<u64>,
-    /// Granted admission reservation, separate from the hard-cap aliases.
+    /// Granted admission reservation, separate from the hard cap.
     pub granted_memory_reservation_bytes: Option<u64>,
 }
 
@@ -350,15 +278,15 @@ pub struct RequestProjection {
     pub memory_needed_bytes: Option<u64>,
     /// Currently unreserved host memory budget, exposed by status.
     pub memory_free_budget_bytes: Option<u64>,
-    /// Legacy queue entry timestamp.
+    /// Queue entry timestamp.
     pub enqueued_at_ms: Option<u64>,
-    /// Legacy admission timestamp.
+    /// Admission timestamp.
     pub started_at_ms: Option<u64>,
-    /// Legacy terminal timestamp.
+    /// Terminal timestamp.
     pub ended_at_ms: Option<u64>,
-    /// Legacy queue duration.
+    /// Queue duration.
     pub wait_ms: Option<u64>,
-    /// Legacy reason classification.
+    /// Reason classification.
     pub reason: Option<String>,
     /// Observed direct-child exit code.
     pub exit_code: Option<i32>,
@@ -370,7 +298,7 @@ pub struct RequestProjection {
     pub class: String,
     /// Scheduling priority.
     pub priority: u32,
-    /// Legacy phase.
+    /// Lifecycle phase.
     pub state: String,
     /// Canonical trace fields, flattened on the wire.
     #[serde(flatten)]
@@ -418,21 +346,6 @@ pub struct StatusProjection {
 
 #[cfg(test)]
 mod tests {
-    /// Trace: FR-005-AC-8, FR-015-AC-3. Provenance: SWM-431.
-    #[test]
-    fn renamed_codes_emit_ib_and_read_existing_ledger_codes() {
-        for code in super::Code::ALL {
-            let name = code.as_str();
-            assert!(name.starts_with("IB_"));
-            let legacy = name.replacen("IB_", "LB_", 1);
-            let decoded = serde_json::from_value::<super::Code>(serde_json::Value::String(legacy));
-            assert_eq!(decoded.ok(), Some(code));
-            assert_eq!(
-                serde_json::to_value(code).ok(),
-                Some(serde_json::Value::String(name.into()))
-            );
-        }
-    }
     use super::*;
 
     /// Trace: FR-005-AC-8, FR-015-AC-3

@@ -7,56 +7,11 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
-/// Trace: FR-011-AC-7. Provenance: SWM-436.
-#[test]
-fn check_install_refuses_a_host_namespace_escape() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
-    let home = root.path().join("home");
-    let outside = root.path().join("outside");
-    std::fs::create_dir(&outside)?;
-    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700))?;
-    let policy = br#"{"host":"outside-fixture","disk_path":"/tmp"}"#;
-    std::fs::write(outside.join("policy.json"), policy)?;
-    std::fs::create_dir_all(home.join(".ix"))?;
-    std::os::unix::fs::symlink(&outside, home.join(".ix/ix-build"))?;
-    let state = root.path().join("state");
-    std::fs::create_dir(&state)?;
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
-    let config = root.path().join("safe-policy.json");
-    std::fs::write(&config, br#"{"host":"safe-fixture"}"#)?;
-    let manifest = root.path().join("tools.json");
-    std::fs::write(
-        &manifest,
-        br#"{"schema_version":1,"tools":[{"name":"fixture","executable":"true"}]}"#,
-    )?;
-    let output = Command::new(env!("CARGO_BIN_EXE_ix-build"))
-        .args(["check-install", "--manifest"])
-        .arg(&manifest)
-        .env_clear()
-        .env("HOME", &home)
-        .env("PATH", "/usr/bin:/bin")
-        .env("IX_BUILD_STATE", &state)
-        .env("IX_BUILD_CONFIG", &config)
-        .output()?;
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("IB_STATE_UNAVAILABLE"));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("mismatch ix-build provenance"));
-    assert_eq!(std::fs::read(outside.join("policy.json"))?, policy);
-    assert_eq!(std::fs::read_dir(&outside)?.count(), 1);
-    assert!(std::fs::symlink_metadata(home.join(".ix/ix-build"))?.is_symlink());
-    Ok(())
-}
-
 /// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-444.
 #[test]
 fn policy_show_reports_effective_values_with_default_and_configured_provenance()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     let path = home.join(".ix/ix-build/policy.json");
     std::fs::DirBuilder::new()
@@ -133,7 +88,7 @@ fn policy_show_reports_effective_values_with_default_and_configured_provenance()
 #[test]
 fn handwritten_partial_policy_reports_every_missing_key_as_default()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     let path = home.join(".ix/ix-build/policy.json");
     std::fs::DirBuilder::new()
@@ -179,7 +134,7 @@ fn handwritten_partial_policy_reports_every_missing_key_as_default()
 #[test]
 fn policy_init_writes_visible_defaults_once_and_never_overwrites_edits()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     std::fs::create_dir_all(&home)?;
     let output = invoke(&home, root.path(), &["policy", "init"])?;
@@ -243,7 +198,7 @@ fn policy_init_writes_visible_defaults_once_and_never_overwrites_edits()
 fn policy_set_memory_keys_print_before_after_and_preserve_invalid_inputs()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt;
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     let policy = home.join(".ix/ix-build/policy.json");
     std::fs::DirBuilder::new()
@@ -310,15 +265,10 @@ fn invoke(home: &Path, cwd: &Path, arguments: &[&str]) -> std::io::Result<Output
         // Existing override isolates the integration fixture from host admission.
         .env("IX_BUILD_STATE", home.join(".ix/ix-build/state"))
         .env_remove("IX_BUILD_CONFIG")
-        .env_remove("LOCKED_BUILD_CONFIG")
         .env_remove("IX_BUILD_OWNER")
-        .env_remove("LOCKED_BUILD_OWNER")
         .env_remove("IX_BUILD_TICKET")
-        .env_remove("LOCKED_BUILD_TICKET")
         .env_remove("IX_BUILD_CLASS")
-        .env_remove("LOCKED_BUILD_CLASS")
         .env_remove("IX_BUILD_LEASE")
-        .env_remove("LOCKED_BUILD_LEASE")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_CONFIG_HOME")
         .output()
@@ -328,7 +278,7 @@ fn invoke(home: &Path, cwd: &Path, arguments: &[&str]) -> std::io::Result<Output
 #[test]
 fn first_run_generates_policy_runs_command_and_reuses_it_without_flags()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     let cwd = root.path().join("workspace");
     std::fs::create_dir_all(&home)?;
@@ -351,10 +301,6 @@ fn first_run_generates_policy_runs_command_and_reuses_it_without_flags()
 
     let policy_path = home.join(".ix/ix-build/policy.json");
     let state_dir = home.join(".ix/ix-build/state");
-    assert_eq!(
-        state_dir.join("policy.json").canonicalize()?,
-        policy_path.canonicalize()?
-    );
     let policy_bytes = std::fs::read(&policy_path)?;
     let policy: Value = serde_json::from_slice(&policy_bytes)?;
     assert!(
@@ -428,7 +374,7 @@ fn first_run_generates_policy_runs_command_and_reuses_it_without_flags()
 /// Trace: FR-011-AC-7. Provenance: SWM-600.
 #[test]
 fn invalid_policy_error_names_the_field() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -449,7 +395,7 @@ fn invalid_policy_error_names_the_field() -> Result<(), Box<dyn std::error::Erro
 #[test]
 fn nested_shim_passes_through_without_state_or_policy_writes()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("readonly-home");
     let shim = root.path().join("shim");
     let real = root.path().join("real");
@@ -465,7 +411,7 @@ fn nested_shim_passes_through_without_state_or_policy_writes()
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ix-build"), shim.join("cargo"))?;
     std::os::unix::fs::symlink("/bin/echo", real.join("cargo"))?;
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500))?;
-    for legacy in [false, true] {
+    {
         let mut cmd = Command::new(shim.join("cargo"));
         cmd.arg("passthrough-argument")
             .env("HOME", &home)
@@ -477,19 +423,11 @@ fn nested_shim_passes_through_without_state_or_policy_writes()
             .env("IX_BUILD_STATE", home.join("must-not-exist"))
             .env("PATH", std::env::join_paths([&shim, &real])?)
             .env_remove("IX_BUILD_LEASE")
-            .env("LOCKED_BUILD_LEASE", "0")
             .env_remove("IX_BUILD_REAL_CARGO")
-            .env("LOCKED_BUILD_REAL_CARGO", root.path().join("missing-cargo"))
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_JOBS")
             .env_remove("RUST_TEST_THREADS");
-        if legacy {
-            cmd.env("CARGO_TARGET_DIR", "/work/target")
-                .env("CARGO_BUILD_JOBS", "4")
-                .env("RUST_TEST_THREADS", "4");
-        } else {
-            cmd.env("IX_BUILD_LEASE", "1");
-        }
+        cmd.env("IX_BUILD_LEASE", "1");
         let output = cmd.output()?;
         assert!(
             output.status.success(),
@@ -507,7 +445,7 @@ fn nested_shim_passes_through_without_state_or_policy_writes()
 /// Provenance: SWM-392. Trace: FR-011-AC-7
 #[test]
 fn nested_shim_does_not_read_an_invalid_policy() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let shim = root.path().join("shim");
     let real = root.path().join("real");
     std::fs::create_dir(&shim)?;
@@ -526,7 +464,6 @@ fn nested_shim_does_not_read_an_invalid_policy() -> Result<(), Box<dyn std::erro
         .env_remove("IX_BUILD_LEASE_STATE")
         .env("IX_BUILD_LEASE", "1")
         .env_remove("IX_BUILD_REAL_CARGO")
-        .env_remove("LOCKED_BUILD_REAL_CARGO")
         .env("IX_BUILD_CONFIG", &policy)
         .env("IX_BUILD_STATE", root.path().join("must-not-exist"))
         .env("PATH", std::env::join_paths([shim, real])?)
@@ -546,14 +483,13 @@ fn nested_shim_does_not_read_an_invalid_policy() -> Result<(), Box<dyn std::erro
 #[test]
 fn nested_missing_cargo_reports_failure_without_creating_a_store()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let shim = root.path().join("cargo");
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ix-build"), &shim)?;
     let output = Command::new(&shim)
         .arg("test")
         .env("IX_BUILD_LEASE", "1")
         .env_remove("IX_BUILD_REAL_CARGO")
-        .env_remove("LOCKED_BUILD_REAL_CARGO")
         .env("HOME", root.path().join("absent-home"))
         .env("IX_BUILD_STATE", root.path().join("absent-state"))
         .env("IX_BUILD_CONFIG", root.path().join("absent-policy"))
@@ -568,7 +504,7 @@ fn nested_missing_cargo_reports_failure_without_creating_a_store()
 /// Provenance: SWM-374. Trace: FR-011-AC-7
 #[test]
 fn unnested_shim_is_admitted_with_readonly_policy() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("home");
     let config_dir = home.join(".ix/ix-build");
     std::fs::DirBuilder::new()
@@ -586,10 +522,8 @@ fn unnested_shim_is_admitted_with_readonly_policy() -> Result<(), Box<dyn std::e
         .env("HOME", &home)
         .env_remove("IX_HOME")
         .env_remove("IX_BUILD_CONFIG")
-        .env_remove("LOCKED_BUILD_CONFIG")
         .env("IX_BUILD_STATE", config_dir.join("state"))
         .env_remove("IX_BUILD_LEASE")
-        .env_remove("LOCKED_BUILD_LEASE")
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_JOBS")
         .env_remove("RUST_TEST_THREADS")

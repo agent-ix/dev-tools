@@ -8,7 +8,7 @@ use std::time::Instant;
 #[test]
 #[ignore = "live cache acceptance and latency; requires kache and promtool"]
 fn kache_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let config = root.path().join("policy.json");
     let state = root.path().join("state");
     let output = root.path().join("metrics.prom");
@@ -20,15 +20,10 @@ fn kache_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
             .arg(&config)
             .args(args)
             .env_remove("IX_BUILD_LEASE")
-            .env_remove("LOCKED_BUILD_LEASE")
             .env_remove("IX_BUILD_STATE")
-            .env_remove("LOCKED_BUILD_STATE")
             .env_remove("IX_BUILD_CONFIG")
-            .env_remove("LOCKED_BUILD_CONFIG")
             .env_remove("IX_BUILD_OWNER")
-            .env_remove("LOCKED_BUILD_OWNER")
             .env_remove("IX_BUILD_TICKET")
-            .env_remove("LOCKED_BUILD_TICKET")
             .output()
     };
     let initialized = invoke(&[
@@ -129,7 +124,7 @@ fn kache_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
 #[ignore = "process deadline acceptance; requires IX_BUILD_KACHE_TEST_BINARY fixture example"]
 fn kache_sequential_slow_calls_fail_open_inside_publisher_deadline()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let source = std::env::var_os("IX_BUILD_KACHE_TEST_BINARY")
         .ok_or("IX_BUILD_KACHE_TEST_BINARY required")?;
     let fixture = root.path().join("kache-fixture");
@@ -147,11 +142,8 @@ fn kache_sequential_slow_calls_fail_open_inside_publisher_deadline()
             .env("IX_BUILD_KACHE", &fixture)
             .env("IX_BUILD_KACHE_EXPECT_DAEMON", "0")
             .env_remove("IX_BUILD_LEASE")
-            .env_remove("LOCKED_BUILD_LEASE")
             .env_remove("IX_BUILD_STATE")
-            .env_remove("LOCKED_BUILD_STATE")
             .env_remove("IX_BUILD_CONFIG")
-            .env_remove("LOCKED_BUILD_CONFIG")
             .output()
     };
     assert!(

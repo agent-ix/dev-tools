@@ -233,7 +233,7 @@ fn stable_boot_identity_and_timestamp_jitter_never_expire_healthy_leases() {
     state.boot_time = 0;
     assert!(!state.rebooted(None, 10_000));
     state.boot_time = 10_000;
-    // Upgrade adopts a UUID without declaring the existing host rebooted.
+    // First observation of a boot UUID without declaring the existing host rebooted.
     assert!(!state.rebooted(Some("boot-a"), 10_600));
     state.boot_id = Some("boot-a".to_owned());
     assert!(!state.rebooted(Some("boot-a"), 10_600));

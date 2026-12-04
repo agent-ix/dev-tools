@@ -6,15 +6,30 @@ use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::Path;
-
-#[path = "policy/runtime.rs"]
-pub(crate) mod runtime;
-pub(crate) use runtime::{adopt_runtime, file_report, refuse_divergence};
+use std::path::{Path, PathBuf};
 
 #[path = "policy/writer.rs"]
 mod writer;
 use writer::WriterWait;
+
+#[derive(Serialize)]
+pub(crate) struct FileReport {
+    path: PathBuf,
+    sha256: String,
+    modified_ms: u128,
+}
+
+pub(crate) fn file_report(path: &Path) -> Result<FileReport> {
+    Ok(FileReport {
+        path: path.to_owned(),
+        sha256: crate::provenance::artifact_hash(path)?,
+        modified_ms: std::fs::metadata(path)?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| Error::new(ErrorCode::Configuration, e.to_string()))?
+            .as_millis(),
+    })
+}
 
 /// Initialize policy and its ledger while holding the shared policy writer lock.
 /// Trace: FR-011-AC-7. Provenance: SWM-507.
@@ -22,7 +37,7 @@ pub(crate) fn init(store: &Store, initialize: impl FnOnce() -> Result<()>) -> Re
     let wait = WriterWait::new(store)?;
     let _lock = wait.lock(store, "lock")?;
     initialize()?;
-    baseline(&store.path, &store.config_path, "init")
+    baseline(store, "init")
 }
 
 #[derive(Serialize)]
@@ -49,7 +64,7 @@ pub(crate) struct PolicyReport {
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
 pub(crate) fn show(path: &Path) -> Result<PolicyReport> {
     let bytes = std::fs::read(path)?;
-    let raw: serde_json::Value = crate::record::from_slice(&bytes)?;
+    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
     let mut effective = Config::from_slice(path, &bytes)?;
     let mut provenance = BTreeMap::new();
     collect_provenance(
@@ -138,6 +153,7 @@ fn collect_provenance(
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Audit {
     at_ms: u64,
     key: String,
@@ -148,9 +164,9 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub(crate) fn baseline(shared: &Path, policy: &Path, reason: &str) -> Result<()> {
-    let mut entries = read(shared)?;
-    let after = hash(&std::fs::read(policy)?);
+pub(crate) fn baseline(store: &Store, reason: &str) -> Result<()> {
+    let mut entries = read(&store.path)?;
+    let after = hash(&std::fs::read(&store.config_path)?);
     if entries.last().is_some_and(|entry| entry.after == after) {
         return Ok(());
     }
@@ -163,7 +179,7 @@ pub(crate) fn baseline(shared: &Path, policy: &Path, reason: &str) -> Result<()>
         before,
         after,
     });
-    ledger(shared, &entries)
+    ledger(store, &entries)
 }
 
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
@@ -207,15 +223,7 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
     fields.insert(key.into(), value.clone());
     let next: Config = serde_json::from_value(encoded)?;
     next.validate()?;
-    let after = if store.coexisting()? {
-        // Editing a known legacy key must not inject unrelated new defaults
-        // that a surviving strict reader cannot decode.
-        let mut configured: serde_json::Value = crate::record::from_slice(&before)?;
-        configured[key] = value.clone();
-        serde_json::to_vec_pretty(&configured)?
-    } else {
-        serde_json::to_vec_pretty(&next)?
-    };
+    let after = serde_json::to_vec_pretty(&next)?;
     let backup = store.path.join(format!("policy-backup-{before_hash}.json"));
     crate::writable::publish_file(&backup, &before, false)?;
     std::fs::File::open(&backup)?.sync_all()?;
@@ -226,7 +234,7 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
         after: hash(&after),
     });
     crate::writable::publish_file(&store.config_path, &after, true)?;
-    if let Err(error) = ledger(&store.path, &entries) {
+    if let Err(error) = ledger(store, &entries) {
         crate::writable::publish_file(&store.config_path, &before, true)?;
         return Err(error);
     }
@@ -236,18 +244,15 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
 }
 
 fn read(shared: &Path) -> Result<Vec<Audit>> {
-    match std::fs::read(shared.join("policy-ledger.json")) {
-        Ok(bytes) => Ok(crate::record::from_slice(&bytes)?),
+    let path = shared.join("policy-ledger.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => crate::record::from_slice(&bytes, &path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error.into()),
     }
 }
-fn ledger(shared: &Path, entries: &[Audit]) -> Result<()> {
-    Store {
-        path: shared.to_owned(),
-        config_path: shared.join("policy.json"),
-    }
-    .write_atomic("policy-ledger.json", &serde_json::to_vec(entries)?)
+fn ledger(store: &Store, entries: &[Audit]) -> Result<()> {
+    store.write_atomic("policy-ledger.json", &serde_json::to_vec(entries)?)
 }
 
 #[cfg(test)]
@@ -313,7 +318,7 @@ mod tests {
         };
         std::fs::write(&path, serde_json::to_vec(&config)?)?;
         let store = Store::open(&root.path().join("state"), &path)?;
-        baseline(&store.path, &path, "init")?;
+        baseline(&store, "init")?;
         let before = std::fs::read(&path)?;
         for (key, value) in [
             ("unknown", "1"),

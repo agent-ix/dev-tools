@@ -18,7 +18,7 @@ struct Case {
 
 impl Case {
     fn new() -> TestResult<Self> {
-        let root = tempfile::tempdir()?;
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
         let cargo = PathBuf::from(
             std::env::var_os("IX_BUILD_REAL_CARGO").ok_or("IX_BUILD_REAL_CARGO required")?,
         );
@@ -115,11 +115,8 @@ impl Case {
         command.current_dir(&self.repo);
         for key in [
             "IX_BUILD_LEASE",
-            "LOCKED_BUILD_LEASE",
             "IX_BUILD_STATE",
-            "LOCKED_BUILD_STATE",
             "IX_BUILD_CONFIG",
-            "LOCKED_BUILD_CONFIG",
             "KACHE_LOCAL_ONLY",
             "KACHE_REMOTE_READONLY",
             "KACHE_CONFIG",

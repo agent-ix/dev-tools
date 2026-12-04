@@ -71,3 +71,11 @@ impl From<serde_json::Error> for Error {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
+
+/// The one next step for a store that cannot be read: archive it and start empty.
+pub(crate) fn reset_advice(store: &std::path::Path) -> String {
+    format!(
+        "; store {}: stop all builds, then run `ix-build reset` to archive it and start an empty queue",
+        store.display()
+    )
+}

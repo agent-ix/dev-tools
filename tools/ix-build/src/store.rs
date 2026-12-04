@@ -5,53 +5,74 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ix_trace_rs::implements;
 
 use crate::config::Config;
-use crate::error::{Error, ErrorCode, Result};
+use crate::error::{Error, ErrorCode, Result, reset_advice};
 use crate::model::{RequestId, RequestNotice, State, WorkerClaim};
 use crate::process::{IdentityState, Processes};
 
-mod birth_tokens;
-mod coexistence;
-
+/// The one store format this reader writes and accepts.
+pub(crate) const SCHEMA: u32 = 3;
+/// The one reader version this reader writes and accepts.
 pub(crate) const READER_VERSION: u32 = 3;
 
 const STATE_LIMIT: u64 = 32 * 1024 * 1024;
 const METRICS_FILE: &str = "metrics.json";
+const REFUSALS_FILE: &str = "admission-refusals.json";
 
-/// Decode compatibility before the request payload, so future fields do not
-/// turn a required upgrade into a misleading payload/serde failure.
-/// Provenance: SWM-427, SWM-428. Trace: FR-005-AC-4
-pub(crate) fn check_state_header(bytes: &[u8], reader: u32) -> Result<()> {
+/// Check the store format before decoding the request payload, so a different
+/// layout is reported as a version problem rather than as a serde failure.
+/// Provenance: SWM-427, SWM-428, SWM-717. Trace: FR-005-AC-4
+pub(crate) fn check_state_header(bytes: &[u8], path: &Path) -> Result<()> {
     #[derive(serde::Deserialize)]
     struct Header {
         schema_version: u32,
-        #[serde(default = "legacy_reader")]
         min_reader_version: u32,
     }
-    fn legacy_reader() -> u32 {
-        1
-    }
-    let header: Header = serde_json::from_slice(bytes)?;
-    check_version(header.schema_version, header.min_reader_version, reader)
-}
-
-fn check_version(schema: u32, minimum: u32, reader: u32) -> Result<()> {
-    if !(1..=2).contains(&schema) || minimum > reader || minimum == 0 {
-        return Err(Error::new(
+    let advice = path.parent().map(reset_advice).unwrap_or_default();
+    let header: Header = serde_json::from_slice(bytes).map_err(|error| {
+        Error::new(
             ErrorCode::StoreVersion,
             format!(
-                "store schema={} min_reader_version={} reader_version={reader}; upgrade ix-build before reading this store",
-                schema, minimum
+                "state file {} has no schema_version/min_reader_version header ({error}); this ix-build reads schema_version={SCHEMA} min_reader_version={READER_VERSION}{advice}",
+                path.display()
             ),
-        ));
+        )
+    })?;
+    check_version(header.schema_version, header.min_reader_version, path)
+}
+
+fn check_version(schema: u32, minimum: u32, path: &Path) -> Result<()> {
+    if schema == SCHEMA && minimum == READER_VERSION {
+        return Ok(());
     }
-    Ok(())
+    let advice = path.parent().map(reset_advice).unwrap_or_default();
+    let newer = schema > SCHEMA || minimum > READER_VERSION;
+    Err(Error::new(
+        ErrorCode::StoreVersion,
+        format!(
+            "state file {} has schema_version={schema} min_reader_version={minimum}; this ix-build reads schema_version={SCHEMA} min_reader_version={READER_VERSION}{}{advice}",
+            path.display(),
+            if newer {
+                " (the store is newer than this binary: upgrade ix-build, or reset the store)"
+            } else {
+                ""
+            }
+        ),
+    ))
+}
+
+/// Header check and strict decode of one `state.json` payload.
+pub(crate) fn decode_state(bytes: &[u8], path: &Path) -> Result<State> {
+    check_state_header(bytes, path)?;
+    crate::record::from_slice(bytes, path)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -76,6 +97,7 @@ impl FileStamp {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot<S = State, M = crate::metrics::MetricsState> {
     state: S,
     metrics: M,
@@ -88,6 +110,43 @@ pub(crate) struct Store {
     pub config_path: PathBuf,
 }
 
+/// Health of the queue store, reported by `status` and the exporter.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct StoreHealth {
+    /// Store directory.
+    pub path: PathBuf,
+    /// Whether admission can use the store right now.
+    pub available: bool,
+    /// Whether `state.json` exists.
+    pub state_file_present: bool,
+    /// Files other than `state.json` found in the store.
+    pub other_files: Vec<String>,
+    /// Why the store is unavailable, with the next step; absent when healthy.
+    pub problem: Option<String>,
+}
+
+/// Align the counter ledger with the retained events, counting what it lost.
+fn rebaseline(state: &mut State, ledger: &Path) -> Result<()> {
+    let mut metrics = std::mem::take(&mut state.metrics);
+    let dropped = metrics.rebaseline(state);
+    state.metrics = metrics;
+    if let Some(dropped) = dropped? {
+        warn_rebaselined(ledger, dropped);
+    }
+    Ok(())
+}
+
+static REBASELINE_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn warn_rebaselined(path: &Path, dropped: u64) {
+    if !REBASELINE_WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "ix-build: metrics ledger {} did not match the retained events; rebaselined at the current event ({dropped} observations counted as ix_build_telemetry_dropped_total cause=ledger_rebaselined). Builds continue.",
+            path.display()
+        );
+    }
+}
+
 impl Store {
     /// Provenance: SWM-515.
     pub(crate) fn queue_hold(&self) -> Result<Option<crate::queue::Hold>> {
@@ -97,20 +156,13 @@ impl Store {
         {
             crate::queue::Mode::Open => Ok(None),
             crate::queue::Mode::Held { mut hold } => {
-                if hold.reason == "install_drain"
-                    && crate::runtime::now_ms()? >= hold.deadline_ms
-                    && !self.path.join("install-transaction.json").try_exists()?
+                if let Some(meta) =
+                    self.read_member::<crate::queue::HoldMetadata>("queue-hold.meta.json", 4096)?
+                    && meta.id == hold.id
                 {
-                    Ok(None)
-                } else {
-                    if let Some(meta) = self
-                        .read_member::<crate::queue::HoldMetadata>("queue-hold.meta.json", 4096)?
-                        && meta.id == hold.id
-                    {
-                        hold.holder = meta.holder;
-                    }
-                    Ok(Some(hold))
+                    hold.holder = meta.holder;
                 }
+                Ok(Some(hold))
             }
         }
     }
@@ -128,7 +180,7 @@ impl Store {
         self.write_atomic("service-binary.json", &serde_json::to_vec(binary)?)
     }
 
-    /// Shared grant guard, excluded by install-tools' exclusive drain hold.
+    /// Shared grant guard, excluded by install-tools' exclusive publication lock.
     /// Provenance: SWM-429. Trace: FR-005-AC-4, FR-011-AC-7
     pub(crate) fn try_admission_lock(&self) -> Result<Option<File>> {
         self.reject_link("admission.lock")?;
@@ -209,6 +261,7 @@ impl Store {
     }
 
     /// Provenance: SWM-515.
+    /// Provenance: SWM-515.
     pub(crate) fn read_member<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
@@ -218,77 +271,116 @@ impl Store {
             return Err(Error::new(ErrorCode::State, "invalid store member"));
         }
         self.reject_link(name)?;
-        match File::open(self.path.join(name)) {
+        let path = self.path.join(name);
+        match File::open(&path) {
             Ok(file) => {
                 if file.metadata()?.len() > limit {
                     return Err(Error::new(
                         ErrorCode::State,
-                        "store member exceeds size limit",
+                        format!(
+                            "store member {} exceeds its size limit{}",
+                            path.display(),
+                            reset_advice(&self.path)
+                        ),
                     ));
                 }
                 let mut bytes = Vec::new();
                 file.take(limit).read_to_end(&mut bytes)?;
                 if name == "state.json" {
-                    check_state_header(&bytes, READER_VERSION)?;
+                    check_state_header(&bytes, &path)?;
                 }
-                Ok(Some(crate::record::from_slice(&bytes)?))
+                Ok(Some(crate::record::from_slice(&bytes, &path)?))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
 
+    /// Whether the queue store can admit work, without writing anything.
+    /// Implements: FR-005-AC-4. Provenance: SWM-717.
+    #[implements("FR-005-AC-4")]
+    pub(crate) fn health(&self) -> StoreHealth {
+        let state_path = self.path.join("state.json");
+        let state_file_present = state_path.try_exists().unwrap_or(false);
+        let other_files = self.evidence_files(true, false).unwrap_or_default();
+        let problem = match self.snapshot() {
+            Ok(_) => None,
+            Err(error) => Some(error.message.into_string()),
+        };
+        StoreHealth {
+            path: self.path.clone(),
+            available: problem.is_none(),
+            state_file_present,
+            other_files,
+            problem,
+        }
+    }
+
+    /// Admission refusals caused by the store itself, by stable code. Best effort:
+    /// a counter that cannot be written must not hide the refusal that caused it.
+    pub(crate) fn refusal_counts(&self) -> std::collections::BTreeMap<String, u64> {
+        fs::read(self.path.join(REFUSALS_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn note_refusal(&self, code: ErrorCode) {
+        let name = match code {
+            ErrorCode::StoreVersion => ix_build::wire::Code::StoreVersion,
+            _ => ix_build::wire::Code::StateUnavailable,
+        }
+        .as_str();
+        let mut counts = self.refusal_counts();
+        *counts.entry(name.to_owned()).or_default() += 1;
+        if let Ok(bytes) = serde_json::to_vec(&counts) {
+            let _ = self.write_atomic(REFUSALS_FILE, &bytes);
+        }
+    }
+
     #[implements("FR-005-AC-4")]
     pub(crate) fn snapshot(&self) -> Result<(State, Config)> {
         let config = Config::read(&self.config_path)?;
-        let coexisting = self.coexisting()?;
-        if !coexisting
-            && let Ok(Some(snapshot)) =
-                self.read_member::<Snapshot>("snapshot.json", STATE_LIMIT * 2 + 4096)
+        if let Ok(Some(snapshot)) =
+            self.read_member::<Snapshot>("snapshot.json", STATE_LIMIT * 2 + 4096)
             && FileStamp::read(&self.path.join("state.json")).ok().as_ref()
                 == Some(&snapshot.source_state)
-            && FileStamp::read(&self.path.join(self.metrics_file()?)).ok()
-                == snapshot.source_metrics
+            && FileStamp::read(&self.path.join(METRICS_FILE)).ok() == snapshot.source_metrics
         {
             let mut state = snapshot.state;
             state.metrics = snapshot.metrics;
-            check_version(state.schema_version, state.min_reader_version, 3)?;
-            if state.host != config.host {
-                return Err(Error::new(
-                    ErrorCode::State,
-                    "unsupported schema or different host/configuration",
-                ));
-            }
-            state.validate(&config)?;
+            self.check_loaded(&state, &config)?;
             return Ok((state, config));
         }
         self.reject_link("state.json")?;
         if !self.path.join("state.json").try_exists()? {
             let recovered = self.recover_missing_state_snapshot(&config)?;
-            if !self.path.join("state.json").try_exists()? {
-                if let Some(state) = recovered {
-                    eprintln!(
-                        "ix-build: state.json is missing; reading last cached snapshot store_id={}",
-                        state.store_id
-                    );
-                    return Ok((state, config));
-                }
+            if !self.path.join("state.json").try_exists()?
+                && let Some(state) = recovered
+            {
+                eprintln!(
+                    "ix-build: state.json is missing; reading last cached snapshot store_id={}",
+                    state.store_id
+                );
+                return Ok((state, config));
             }
-            if self.has_persisted_state_evidence(true, false)? {
-                return Err(self.missing_state_error());
+            let evidence = self.evidence_files(true, false)?;
+            if !evidence.is_empty() {
+                return Err(self.missing_state_error(&evidence));
             }
         }
-        // Legacy writers can still finish running commands during a handoff.
-        // Read metrics first, then the atomic state file, and reconcile only
-        // when all intervening events remain available (including pruning).
-        for _ in 0..3 {
-            let mut metrics = load_metrics(&self.path.join(self.metrics_file()?))?;
-            let history = metrics.has_history();
+        // A writer may publish state and the counter ledger between these two
+        // reads; re-read when they disagree and only then rebaseline in memory.
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let metrics_path = self.path.join(METRICS_FILE);
+            let mut metrics = load_metrics(&metrics_path);
             let mut state = match self.read_member::<State>("state.json", STATE_LIMIT)? {
                 Some(state) => state,
                 None => State {
-                    schema_version: 1,
-                    min_reader_version: 1,
+                    schema_version: SCHEMA,
+                    min_reader_version: READER_VERSION,
                     store_id: "00000000000000000000000000000000".to_owned(),
                     config_path: self.config_path.clone(),
                     host: config.host.clone(),
@@ -303,96 +395,90 @@ impl Store {
                     events: Vec::new(),
                 },
             };
-            check_version(state.schema_version, state.min_reader_version, 3)?;
-            if state.host != config.host {
-                return Err(Error::new(
-                    ErrorCode::State,
-                    "unsupported schema or different host/configuration",
-                ));
-            }
-            if !history && state.pruned_events > 0 {
-                return Err(Error::new(
-                    ErrorCode::State,
-                    "metrics ledger missing after pruning; restore metrics.json from backup",
-                ));
-            }
+            self.check_loaded(&state, &config)?;
             metrics.bind_store(&state.store_id);
-            if !coexisting && !metrics.can_reconcile(&state) {
+            if attempt < 3 && metrics.gap(&state) > 0 {
                 continue;
             }
-            if coexisting {
-                let extra = coexistence::Extensions::load(self, &state)?;
-                extra.apply(&mut state);
-                metrics.allow_legacy_gaps(&state)?;
+            if let Some(dropped) = metrics.rebaseline(&state)? {
+                warn_rebaselined(&metrics_path, dropped);
             }
             metrics.reconcile_events(&state.events, state.next_event)?;
             state.metrics = metrics;
             state.validate(&config)?;
             return Ok((state, config));
         }
-        Err(Error::new(
-            ErrorCode::State,
-            "state/metrics snapshot changed during recovery",
-        ))
+    }
+
+    /// One schema, one host: anything else is refused with the file and the next step.
+    fn check_loaded(&self, state: &State, config: &Config) -> Result<()> {
+        check_version(
+            state.schema_version,
+            state.min_reader_version,
+            &self.path.join("state.json"),
+        )?;
+        if state.host != config.host {
+            return Err(Error::new(
+                ErrorCode::State,
+                format!(
+                    "state file {} belongs to host `{}` but policy {} names host `{}`{}",
+                    self.path.join("state.json").display(),
+                    state.host,
+                    self.config_path.display(),
+                    config.host,
+                    reset_advice(&self.path)
+                ),
+            ));
+        }
+        Ok(())
     }
 
     #[implements("FR-005-AC-4")]
     fn recover_missing_state_snapshot(&self, config: &Config) -> Result<Option<State>> {
-        if self.coexisting()? {
-            return Ok(None);
-        }
         let Some(snapshot) =
             self.read_member::<Snapshot>("snapshot.json", STATE_LIMIT * 2 + 4096)?
         else {
             return Ok(None);
         };
-        let metrics_path = self.path.join(self.metrics_file()?);
+        let metrics_path = self.path.join(METRICS_FILE);
         let metrics_stamp = match FileStamp::read(&metrics_path) {
             Ok(stamp) => Some(stamp),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        if metrics_stamp != snapshot.source_metrics {
-            return Err(Error::new(
-                ErrorCode::State,
-                "state file is missing and the cached snapshot no longer matches the metrics ledger",
-            ));
-        }
         let mut state = snapshot.state;
         state.metrics = snapshot.metrics;
-        check_version(
-            state.schema_version,
-            state.min_reader_version,
-            READER_VERSION,
-        )?;
-        if state.host != config.host {
-            return Err(Error::new(
-                ErrorCode::State,
-                "cached state snapshot belongs to a different host/configuration",
-            ));
+        self.check_loaded(&state, config)?;
+        if metrics_stamp != snapshot.source_metrics {
+            // The ledger is a counter sidecar; the cached queue is still the queue.
+            rebaseline(&mut state, &metrics_path)?;
         }
         state.validate(config)?;
         Ok(Some(state))
     }
 
+    /// Names of files that show a queue existed here. Lock files and pending
+    /// markers can be excluded when a fresh store is being initialized.
     #[implements("FR-005-AC-4")]
-    fn has_persisted_state_evidence(
-        &self,
-        include_lock: bool,
-        ignore_pending: bool,
-    ) -> Result<bool> {
+    fn evidence_files(&self, include_lock: bool, ignore_pending: bool) -> Result<Vec<String>> {
+        let mut names = Vec::new();
         for entry in fs::read_dir(&self.path)? {
             let entry = entry?;
             let name = entry.file_name();
-            if matches!(name.to_str(), Some("policy.json" | "host-namespace.json"))
+            if matches!(
+                name.to_str(),
+                Some("policy.json" | "policy-ledger.json" | "host-namespace.json")
+            ) || name.to_string_lossy().starts_with("policy-backup-")
+                || name.to_string_lossy().ends_with(".next")
                 || (!include_lock && name == "lock")
                 || (ignore_pending && name == "initialized.pending")
             {
                 continue;
             }
-            return Ok(true);
+            names.push(name.to_string_lossy().into_owned());
         }
-        Ok(false)
+        names.sort();
+        Ok(names)
     }
 
     #[implements("FR-005-AC-4")]
@@ -401,7 +487,11 @@ impl Store {
             if existing != store_id {
                 return Err(Error::new(
                     ErrorCode::State,
-                    "store initialization marker belongs to a different queue",
+                    format!(
+                        "initialization marker {} belongs to a different queue{}",
+                        self.path.join("initialized.json").display(),
+                        reset_advice(&self.path)
+                    ),
                 ));
             }
             return Ok(());
@@ -420,13 +510,16 @@ impl Store {
         Ok(())
     }
 
+    /// The fresh-queue guard: list what was found instead of seeding an empty queue.
     #[implements("FR-005-AC-4")]
-    fn missing_state_error(&self) -> Error {
+    fn missing_state_error(&self, evidence: &[String]) -> Error {
         Error::new(
             ErrorCode::State,
             format!(
-                "state file {} is missing while durable store evidence remains; refusing to create a fresh queue",
-                self.path.join("state.json").display()
+                "state file {} is missing while other store files remain ({}); refusing to create a fresh queue over them{}",
+                self.path.join("state.json").display(),
+                evidence.join(", "),
+                reset_advice(&self.path)
             ),
         )
     }
@@ -454,20 +547,12 @@ impl Store {
             }
         }
     }
-
     fn publish_snapshot(&self, state: &State) -> Result<()> {
-        if self.coexisting()? {
-            return Ok(());
-        }
-        let mut snapshot_state = serde_json::to_value(state)?;
-        if let Some(previous) = self.read_member::<serde_json::Value>("state.json", STATE_LIMIT)? {
-            birth_tokens::preserve(&previous, &mut snapshot_state)?;
-        }
         let snapshot = Snapshot {
-            state: &snapshot_state,
+            state,
             metrics: &state.metrics,
             source_state: FileStamp::read(&self.path.join("state.json"))?,
-            source_metrics: FileStamp::read(&self.path.join(self.metrics_file()?)).ok(),
+            source_metrics: FileStamp::read(&self.path.join(METRICS_FILE)).ok(),
         };
         self.write_atomic("snapshot.json", &serde_json::to_vec(&snapshot)?)
     }
@@ -529,6 +614,20 @@ impl Store {
     #[implements("FR-005-AC-4")]
     pub(crate) fn transaction_with_clock<T>(
         &self,
+        read_clock: impl FnMut() -> Result<(u64, u64)>,
+        operation: impl FnOnce(&mut State, &Config, u64, u64) -> Result<T>,
+    ) -> Result<T> {
+        let result = self.commit_transaction(read_clock, operation);
+        if let Err(error) = &result
+            && matches!(error.code, ErrorCode::State | ErrorCode::StoreVersion)
+        {
+            self.note_refusal(error.code);
+        }
+        result
+    }
+
+    fn commit_transaction<T>(
+        &self,
         mut read_clock: impl FnMut() -> Result<(u64, u64)>,
         operation: impl FnOnce(&mut State, &Config, u64, u64) -> Result<T>,
     ) -> Result<T> {
@@ -540,15 +639,20 @@ impl Store {
             Some(_) => {
                 return Err(Error::new(
                     ErrorCode::State,
-                    "invalid store initialization marker",
+                    format!(
+                        "initialization marker {} is invalid{}",
+                        self.path.join("initialized.pending").display(),
+                        reset_advice(&self.path)
+                    ),
                 ));
             }
         };
-        if !self.path.join("state.json").try_exists()? && !fresh_initialization {
-            if !self.has_persisted_state_evidence(true, false)? {
-                self.write_atomic("initialized.pending", &serde_json::to_vec("fresh")?)?;
-                fresh_initialization = true;
-            }
+        if !self.path.join("state.json").try_exists()?
+            && !fresh_initialization
+            && self.evidence_files(true, false)?.is_empty()
+        {
+            self.write_atomic("initialized.pending", &serde_json::to_vec("fresh")?)?;
+            fresh_initialization = true;
         }
         self.reject_link("lock")?;
         let lock = OpenOptions::new()
@@ -561,15 +665,22 @@ impl Store {
         lock.lock()?;
         let config = Config::read(&self.config_path)?;
         self.reject_link("state.json")?;
-        let (mut state, state_was_initialized) = match File::open(self.path.join("state.json")) {
+        let state_path = self.path.join("state.json");
+        let (mut state, state_was_initialized) = match File::open(&state_path) {
             Ok(file) => {
                 if file.metadata()?.len() > STATE_LIMIT {
-                    return Err(Error::new(ErrorCode::State, "state exceeds size limit"));
+                    return Err(Error::new(
+                        ErrorCode::State,
+                        format!(
+                            "state file {} exceeds its size limit{}",
+                            state_path.display(),
+                            reset_advice(&self.path)
+                        ),
+                    ));
                 }
                 let mut bytes = Vec::new();
                 file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
-                check_state_header(&bytes, READER_VERSION)?;
-                (crate::record::from_slice(&bytes)?, true)
+                (decode_state(&bytes, &state_path)?, true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(state) = self.recover_missing_state_snapshot(&config)? {
@@ -578,15 +689,16 @@ impl Store {
                         state.store_id
                     );
                     (state, true)
-                } else if self
-                    .has_persisted_state_evidence(!fresh_initialization, fresh_initialization)?
-                {
-                    return Err(self.missing_state_error());
                 } else {
+                    let evidence =
+                        self.evidence_files(!fresh_initialization, fresh_initialization)?;
+                    if !evidence.is_empty() {
+                        return Err(self.missing_state_error(&evidence));
+                    }
                     (
                         State {
-                            schema_version: 2,
-                            min_reader_version: 2,
+                            schema_version: SCHEMA,
+                            min_reader_version: READER_VERSION,
                             store_id: random_id()?,
                             config_path: self.config_path.clone(),
                             host: config.host.clone(),
@@ -606,47 +718,22 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         };
-        check_version(state.schema_version, state.min_reader_version, 3)?;
-        if state.host != config.host {
-            return Err(Error::new(
-                ErrorCode::State,
-                "unsupported schema or different host/configuration",
-            ));
-        }
+        self.check_loaded(&state, &config)?;
         if state_was_initialized {
             self.ensure_initialized_marker(&state.store_id)?;
             self.clear_initialization_pending()?;
-        }
-        state.schema_version = 2;
-        state.min_reader_version = 3;
-        let coexisting = self.coexisting()?;
-        let mut extensions = coexisting
-            .then(|| coexistence::Extensions::load(self, &state))
-            .transpose()?;
-        if let Some(extra) = &mut extensions {
-            extra.apply(&mut state);
-            extra.retain(&state);
-            extra.capture(&state);
         }
         // The random store ID and host identify the queue, not the location
         // from which a lane happened to read identical host policy.
         let policy_path_changed = state.config_path != self.config_path;
         state.config_path = self.config_path.clone();
-        let metrics_path = self.path.join(self.metrics_file()?);
-        state.metrics = load_metrics(&metrics_path)?;
+        let metrics_path = self.path.join(METRICS_FILE);
+        state.metrics = load_metrics(&metrics_path);
         let metrics_before = serde_json::to_vec(&state.metrics)?;
         let metrics_identity_changed = state.metrics.bind_store(&state.store_id);
-        if coexisting {
-            let mut metrics = std::mem::take(&mut state.metrics);
-            metrics.allow_legacy_gaps(&state)?;
-            state.metrics = metrics;
-        }
-        if !coexisting && !state.metrics.can_reconcile(&state) {
-            return Err(Error::new(
-                ErrorCode::State,
-                "metrics ledger has a gap; restore metrics.json from backup",
-            ));
-        }
+        // Admission never depends on the counter ledger: a missing, unreadable or
+        // gapped ledger is rebaselined at the current event and the loss is counted.
+        rebaseline(&mut state, &metrics_path)?;
         if state.rebooted(
             crate::process::boot_id().as_deref(),
             sysinfo::System::boot_time(),
@@ -664,36 +751,6 @@ impl Store {
             )?;
         }
         let (now, clock) = read_clock()?;
-        // Existing terminal records also expose the new diagnostic contract.
-        // Unknown historical measurements stay explicitly unavailable.
-        let mut terminal_diagnostics = std::collections::BTreeMap::new();
-        for request in state
-            .requests
-            .iter_mut()
-            .filter(|request| request.phase.terminal())
-        {
-            if request.trace.diagnostic.code.is_none()
-                && request.phase != crate::model::Phase::Succeeded
-            {
-                request.trace.diagnostic = crate::diagnostics::for_request(
-                    request,
-                    &config,
-                    request.ended_clock_ms.unwrap_or(clock),
-                );
-            }
-            terminal_diagnostics.insert(request.id.0.clone(), request.trace.diagnostic.clone());
-        }
-        for event in state
-            .events
-            .iter_mut()
-            .filter(|event| event.state.terminal())
-        {
-            if event.trace.diagnostic.code.is_none()
-                && let Some(diagnostic) = terminal_diagnostics.get(&event.request_id.0)
-            {
-                event.trace.diagnostic = diagnostic.clone();
-            }
-        }
         let mut processes = None;
         let store_id = state.store_id.clone();
         let queued_workers: Vec<_> = state
@@ -712,7 +769,7 @@ impl Store {
                     return false;
                 };
                 if self.claim(&request.id).ok().flatten().is_some_and(|claim| {
-                    matches!(claim.protocol, 1 | 2)
+                    claim.protocol == 2
                         && claim.store_id == store_id
                         && claim.generation == request.worker_generation
                         && crate::process::same_process(claim.worker.as_ref(), Some(worker))
@@ -734,11 +791,7 @@ impl Store {
             .metrics
             .reconcile_events(&state.events, state.next_event)?;
         state.validate(&config)?;
-        let before = if coexisting {
-            ix_build::wire::persistence::to_vec(&state)?
-        } else {
-            serde_json::to_vec(&state)?
-        };
+        let before = serde_json::to_vec(&state)?;
         let before_notices: std::collections::BTreeMap<_, _> = state
             .requests
             .iter()
@@ -759,15 +812,7 @@ impl Store {
             state.metrics.close_block(clock, now)?;
         }
         state.validate(&config)?;
-        let bytes = if coexisting {
-            ix_build::wire::persistence::to_vec(&state)?
-        } else {
-            serde_json::to_vec(&state)?
-        };
-        if let Some(extra) = &mut extensions {
-            extra.capture(&state);
-            extra.save(self)?;
-        }
+        let bytes = serde_json::to_vec(&state)?;
         let metrics_bytes = serde_json::to_vec(&state.metrics)?;
         let state_changed =
             policy_path_changed || bytes != before || !self.path.join("state.json").try_exists()?;
@@ -786,7 +831,7 @@ impl Store {
         }
         if previous_pruned != state.pruned_events {
             if metrics_changed {
-                self.write_atomic(self.metrics_file()?, &metrics_bytes)?;
+                self.write_atomic(METRICS_FILE, &metrics_bytes)?;
             }
             if state_changed {
                 self.write_atomic("state.json", &bytes)?;
@@ -795,9 +840,7 @@ impl Store {
             if state_changed {
                 self.write_atomic("state.json", &bytes)?;
             }
-            if metrics_changed
-                && let Err(error) = self.write_atomic(self.metrics_file()?, &metrics_bytes)
-            {
+            if metrics_changed && let Err(error) = self.write_atomic(METRICS_FILE, &metrics_bytes) {
                 eprintln!("ix-build: metrics sidecar update failed: {error}");
             }
         }
@@ -827,26 +870,14 @@ impl Store {
 
     /// Implements: FR-005-AC-4. Provenance: SWM-622.
     pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        let preserved;
-        let bytes = if matches!(name, "state.json" | "state-v2.json")
-            && let Some(previous) = self.read_member::<serde_json::Value>(name, STATE_LIMIT * 2)?
-        {
-            let mut current: serde_json::Value = serde_json::from_slice(bytes)?;
-            birth_tokens::preserve(&previous, &mut current)?;
-            preserved = serde_json::to_vec(&current)?;
-            preserved.as_slice()
-        } else {
-            bytes
-        };
         let limit = match name {
             "state.json" => Some(STATE_LIMIT),
-            "state-v2.json" => Some(STATE_LIMIT * 2),
             _ => None,
         };
         if limit.is_some_and(|limit| u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit) {
             return Err(Error::new(
                 ErrorCode::State,
-                "preserved state exceeds size limit",
+                "state exceeds its size limit; prune terminal requests",
             ));
         }
         // Notifications can be repaired concurrently with a canonical commit.
@@ -861,14 +892,8 @@ impl Store {
         let result: std::io::Result<()> = (|| {
             file.write_all(bytes)?;
             // Reconstructible caches need atomic visibility, not disk flushes.
-            let durable = matches!(
-                name,
-                "state.json"
-                    | METRICS_FILE
-                    | "state-v2.json"
-                    | "metrics-v2.json"
-                    | "coexistence.json"
-            ) || name.ends_with(".launch.json");
+            let durable =
+                matches!(name, "state.json" | METRICS_FILE) || name.ends_with(".launch.json");
             if durable {
                 file.sync_all()?;
             }
@@ -888,7 +913,11 @@ impl Store {
         match fs::symlink_metadata(self.path.join(name)) {
             Ok(metadata) if !metadata.is_file() => Err(Error::new(
                 ErrorCode::State,
-                "state member is not a regular file",
+                format!(
+                    "store member {} is not a regular file{}",
+                    self.path.join(name).display(),
+                    reset_advice(&self.path)
+                ),
             )),
             Ok(_) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -906,7 +935,10 @@ pub(crate) fn random_id() -> Result<String> {
 fn validate_state_directory(path: &Path) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            Error::new(ErrorCode::State, "state directory does not exist")
+            Error::new(
+                ErrorCode::State,
+                format!("state directory {} does not exist", path.display()),
+            )
         } else {
             error.into()
         }
@@ -914,28 +946,48 @@ fn validate_state_directory(path: &Path) -> Result<PathBuf> {
     if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
         return Err(Error::new(
             ErrorCode::State,
-            "state directory must be private and not a symlink",
+            format!(
+                "state directory {} must be a private (mode 0700) directory and not a symlink",
+                path.display()
+            ),
         ));
     }
     path.canonicalize().map_err(Into::into)
 }
 
-fn load_metrics(path: &Path) -> Result<crate::metrics::MetricsState> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error.into()),
+/// The counter ledger is a sidecar, never a precondition of admission: a missing
+/// or unreadable file yields an empty ledger, which `rebaseline` then aligns.
+fn load_metrics(path: &Path) -> crate::metrics::MetricsState {
+    let read = || -> Result<Option<crate::metrics::MetricsState>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() || metadata.len() > STATE_LIMIT {
+            return Err(Error::new(ErrorCode::State, "not a regular bounded file"));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(STATE_LIMIT)
+            .read_to_end(&mut bytes)?;
+        crate::record::from_slice(&bytes, path).map(Some)
     };
-    if !metadata.is_file() || metadata.len() > STATE_LIMIT {
-        return Err(Error::new(
-            ErrorCode::State,
-            "invalid metrics ledger file; restore metrics.json from backup",
-        ));
+    match read() {
+        Ok(Some(metrics)) => metrics,
+        Ok(None) => Default::default(),
+        Err(error) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "ix-build: metrics ledger {} is unreadable ({}); starting a new ledger",
+                    path.display(),
+                    error.message
+                );
+            }
+            Default::default()
+        }
     }
-    let file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(STATE_LIMIT).read_to_end(&mut bytes)?;
-    crate::record::from_slice(&bytes).map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -943,33 +995,59 @@ mod version_tests {
     use super::*;
     use ix_trace_rs::trace;
 
-    #[test]
-    fn state_reader_refuses_future_schema_before_decoding_request_payload() -> Result<()> {
-        for bytes in [
-            br#"{"schema_version":2,"min_reader_version":3,"requests":"future-layout"}"#.as_slice(),
-            br#"{"schema_version":99,"min_reader_version":1}"#.as_slice(),
-        ] {
-            assert_eq!(
-                check_state_header(bytes, 2).err().map(|e| e.code),
-                Some(ErrorCode::StoreVersion)
-            );
-        }
-        assert_eq!(
-            check_state_header(br#"{"schema_version":2,"min_reader_version":2}"#, 1)
-                .err()
-                .map(|e| e.code),
-            Some(ErrorCode::StoreVersion)
+    fn fixture(root: &Path) -> Result<Store> {
+        let policy = root.join("policy.json");
+        std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
+        Store::open(&root.join("state"), &policy)
+    }
+
+    fn enqueue(store: &Store) -> Result<()> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let owner = format!(
+            "peter@draco:test{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        check_state_header(br#"{"schema_version":1}"#, 2)?;
+        crate::runtime::enqueue(
+            store,
+            &owner,
+            "SWM-611",
+            1,
+            0,
+            Some("block"),
+            &["cargo".to_owned(), "check".to_owned()],
+        )?;
         Ok(())
     }
 
     #[test]
-    fn state_cached_snapshot_refuses_a_newer_minimum_reader_with_the_same_code() -> Result<()> {
+    #[trace("FR-005-AC-4")]
+    fn state_header_refuses_any_other_schema_and_names_the_file_and_reset() {
+        let path = Path::new("/store/state.json");
+        for bytes in [
+            br#"{"schema_version":2,"min_reader_version":3,"requests":"future-layout"}"#.as_slice(),
+            br#"{"schema_version":99,"min_reader_version":1}"#.as_slice(),
+            br#"{"schema_version":3,"min_reader_version":4}"#.as_slice(),
+            br#"{"schema_version":1}"#.as_slice(),
+        ] {
+            let error = check_state_header(bytes, path).err();
+            assert_eq!(
+                error.as_ref().map(|e| e.code),
+                Some(ErrorCode::StoreVersion)
+            );
+            let message = error.map(|e| e.message).unwrap_or_default();
+            assert!(message.contains("/store/state.json"), "{message}");
+            assert!(message.contains("ix-build reset"), "{message}");
+        }
+        assert!(
+            check_state_header(br#"{"schema_version":3,"min_reader_version":3}"#, path).is_ok()
+        );
+    }
+
+    #[test]
+    #[trace("FR-005-AC-4")]
+    fn cached_snapshot_of_another_schema_is_refused_with_the_same_code() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let policy = root.path().join("policy.json");
-        std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
-        let store = Store::open(&root.path().join("state"), &policy)?;
+        let store = fixture(root.path())?;
         store.transaction(|_, _| Ok(()))?;
         let mut cache: serde_json::Value =
             serde_json::from_slice(&std::fs::read(store.path.join("snapshot.json"))?)?;
@@ -987,86 +1065,85 @@ mod version_tests {
 
     #[test]
     #[trace("FR-005-AC-4")]
+    fn unknown_field_in_state_names_the_file_and_points_to_reset() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = fixture(root.path())?;
+        enqueue(&store)?;
+        let path = store.path.join("state.json");
+        let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        state["requests"][0]["surprise"] = true.into();
+        std::fs::write(&path, serde_json::to_vec(&state)?)?;
+        let error = store
+            .transaction(|_, _| Ok(()))
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "unknown field accepted"))?;
+        assert!(
+            error.message.contains(&path.display().to_string()),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("surprise"), "{}", error.message);
+        assert!(
+            error.message.contains("ix-build reset"),
+            "{}",
+            error.message
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-005-AC-4")]
     fn missing_state_recovers_the_active_request_from_its_snapshot() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let policy = root.path().join("policy.json");
-        std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
-        let store = Store::open(&root.path().join("state"), &policy)?;
-        let request_id = crate::runtime::enqueue(
-            &store,
-            "peter@draco:test",
-            "SWM-611",
-            1,
-            0,
-            Some("block"),
-            &["cargo".to_owned(), "check".to_owned()],
-        )?;
+        let store = fixture(root.path())?;
+        enqueue(&store)?;
         let (before, _) = store.snapshot()?;
         let store_id = before.store_id.clone();
-        assert!(
-            before
-                .requests
-                .iter()
-                .any(|request| request.id == request_id)
-        );
+        let request_id = before.requests[0].id.clone();
 
         std::fs::remove_file(store.path.join("state.json"))?;
 
         let (recovered, _) = store.snapshot()?;
         assert_eq!(recovered.store_id, store_id);
-        assert!(
-            recovered
-                .requests
-                .iter()
-                .any(|request| request.id == request_id)
-        );
+        assert!(recovered.requests.iter().any(|r| r.id == request_id));
         store.transaction(|_, _| Ok(()))?;
         let (restored, _) = store.snapshot()?;
         assert_eq!(restored.store_id, store_id);
-        assert!(
-            restored
-                .requests
-                .iter()
-                .any(|request| request.id == request_id)
-        );
+        assert!(restored.requests.iter().any(|r| r.id == request_id));
         assert!(store.path.join("state.json").is_file());
         Ok(())
     }
 
     #[test]
     #[trace("FR-005-AC-4")]
-    fn missing_state_without_a_snapshot_refuses_to_seed_an_empty_queue() -> Result<()> {
+    fn missing_state_without_a_snapshot_refuses_and_lists_the_evidence_files() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let policy = root.path().join("policy.json");
-        std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
-        let store = Store::open(&root.path().join("state"), &policy)?;
-        crate::runtime::enqueue(
-            &store,
-            "peter@draco:test",
-            "SWM-611",
-            1,
-            0,
-            Some("block"),
-            &["cargo".to_owned(), "check".to_owned()],
-        )?;
+        let store = fixture(root.path())?;
+        enqueue(&store)?;
         for entry in std::fs::read_dir(&store.path)? {
             let entry = entry?;
-            if entry.file_name() != "lock" {
+            if !matches!(entry.file_name().to_str(), Some("lock" | "metrics.json")) {
                 std::fs::remove_file(entry.path())?;
             }
         }
-
-        assert_eq!(
-            store.snapshot().err().map(|error| error.code),
-            Some(ErrorCode::State)
-        );
-        assert_eq!(
-            store
-                .transaction(|_, _| Ok(()))
-                .err()
-                .map(|error| error.code),
-            Some(ErrorCode::State)
-        );
+        for error in [
+            store.snapshot().err(),
+            store.transaction(|_, _| Ok(())).err(),
+        ] {
+            let error = error.ok_or_else(|| Error::new(ErrorCode::State, "seeded a queue"))?;
+            assert_eq!(error.code, ErrorCode::State);
+            assert!(error.message.contains("metrics.json"), "{}", error.message);
+            assert!(
+                error.message.contains(&store.path.display().to_string()),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.contains("ix-build reset"),
+                "{}",
+                error.message
+            );
+        }
         assert!(!store.path.join("state.json").exists());
         Ok(())
     }
@@ -1075,9 +1152,7 @@ mod version_tests {
     #[trace("FR-005-AC-4")]
     fn failed_first_transaction_does_not_mark_an_empty_store_initialized() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let policy = root.path().join("policy.json");
-        std::fs::write(&policy, serde_json::to_vec(&Config::default())?)?;
-        let store = Store::open(&root.path().join("state"), &policy)?;
+        let store = fixture(root.path())?;
 
         assert_eq!(
             store
@@ -1093,6 +1168,89 @@ mod version_tests {
         store.transaction(|_, _| Ok(()))?;
         assert!(store.path.join("initialized.json").is_file());
         assert!(!store.path.join("initialized.pending").exists());
+        Ok(())
+    }
+
+    /// Replay of the 2026-12-04 draco store: the temp cleaner removed the counter
+    /// ledger and locks while events had already been pruned.
+    #[test]
+    #[trace("FR-005-AC-4")]
+    fn pruned_events_without_a_ledger_rebaseline_and_admission_succeeds() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = fixture(root.path())?;
+        for _ in 0..3 {
+            enqueue(&store)?;
+        }
+        // Prune every event, as a long-lived store does, then lose the ledger.
+        store.transaction(|state, _| {
+            state.pruned_events = state.events.len() as u64;
+            state.events.clear();
+            Ok(())
+        })?;
+        for member in ["metrics.json", "snapshot.json", "lock", "admission.lock"] {
+            let _ = std::fs::remove_file(store.path.join(member));
+        }
+        // Reading and admitting both work; neither refuses over the ledger.
+        let (state, _) = store.snapshot()?;
+        assert!(state.pruned_events > 0);
+        enqueue(&store)?;
+        let (state, config) = store.snapshot()?;
+        let families = state.metrics.snapshot_with_policy(&state, &config, 0, 0)?;
+        let dropped = families
+            .telemetry
+            .iter()
+            .find(|family| family.name == "ix_build_telemetry_dropped_total")
+            .map(|family| format!("{:?}", family.samples))
+            .unwrap_or_default();
+        assert!(dropped.contains("ledger_rebaselined"), "{dropped}");
+        Ok(())
+    }
+
+    #[test]
+    #[trace("FR-005-AC-4")]
+    fn deleting_any_member_but_state_does_not_stop_admission() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = fixture(root.path())?;
+        enqueue(&store)?;
+        let members: Vec<_> = std::fs::read_dir(&store.path)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<_>>()?;
+        for member in members {
+            if member == "state.json" {
+                continue;
+            }
+            let store = fixture_reopen(root.path())?;
+            let path = store.path.join(&member);
+            if path.is_file() {
+                std::fs::remove_file(&path)?;
+            }
+            enqueue(&store).map_err(|error| {
+                Error::new(
+                    ErrorCode::State,
+                    format!("admission stopped after deleting {member:?}: {error}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn fixture_reopen(root: &Path) -> Result<Store> {
+        Store::open(&root.join("state"), &root.join("policy.json"))
+    }
+
+    #[test]
+    #[trace("FR-005-AC-4")]
+    fn refusals_are_counted_by_stable_code_and_health_reports_the_problem() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = fixture(root.path())?;
+        enqueue(&store)?;
+        assert!(store.health().available);
+        std::fs::write(store.path.join("state.json"), b"{\"schema_version\":2}")?;
+        assert!(store.transaction(|_, _| Ok(())).is_err());
+        let health = store.health();
+        assert!(!health.available);
+        assert!(health.problem.is_some_and(|p| p.contains("ix-build reset")));
+        assert_eq!(store.refusal_counts().get("IB_STORE_VERSION"), Some(&1));
         Ok(())
     }
 }

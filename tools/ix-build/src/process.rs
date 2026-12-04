@@ -575,17 +575,11 @@ impl Processes {
             return Err(Error::new(ErrorCode::State, failures.join("; ")));
         }
         sample.contributors.retain_mut(|row| {
-            row.metric = measurements.get(&row.pid).copied();
-            row.metric.is_some()
+            measurements.get(&row.pid).is_some_and(|metric| {
+                row.metric = *metric;
+                true
+            })
         });
-        // Keep aggregate wire spellings readable by already-running older workers.
-        // Exact accounting for each process lives in its optional contributor metric.
-        if measurements
-            .values()
-            .any(|metric| *metric != MemoryMetric::PssAnon)
-        {
-            sample.metric = MemoryMetric::Rss;
-        }
         Ok(sample)
     }
 
@@ -653,7 +647,7 @@ impl Processes {
                 contributors.push(crate::model::ProcessMemory {
                     pid: *pid,
                     bytes,
-                    metric: Some(metric),
+                    metric,
                 });
             }
         }
@@ -1569,7 +1563,7 @@ mod memory_tree_tests {
                 .contributors
                 .iter()
                 .find(|r| r.pid == child)
-                .and_then(|r| r.metric),
+                .map(|r| r.metric),
             Some(MemoryMetric::RssAnon)
         );
         std::fs::remove_file(status)?;

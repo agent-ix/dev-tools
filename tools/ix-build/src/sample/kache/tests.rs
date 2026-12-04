@@ -612,7 +612,7 @@ fn kache_policy_defaults_local_and_does_not_enable_a_wrapper() -> Result<()> {
     )));
     assert!(!environment.iter().any(|(key, _)| *key == "RUSTC_WRAPPER"));
     let server: crate::config::CachePolicy =
-        serde_json::from_str(r#"{"mode":"both","cache_role":"server"}"#)?;
+        serde_json::from_str(r#"{"mode":"shared","cache_role":"server"}"#)?;
     assert!(server.shared_enabled());
     let mut text = String::new();
     server.append_info(&mut text, "future-server");

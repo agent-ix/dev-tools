@@ -643,7 +643,7 @@ fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Resu
     Ok(())
 }
 
-/// Hard cap that would be frozen by the next grant, including legacy fixed caps.
+/// Hard cap that would be frozen by the next grant.
 /// Implements: FR-005-AC-4. Provenance: SWM-559.
 /// Implements: FR-015-AC-8. Provenance: SWM-572.
 pub(crate) fn admission_memory_cap(
@@ -1125,9 +1125,7 @@ pub(crate) fn priority_for_class(store: &Store, class: &str) -> Result<u32> {
 }
 
 pub(crate) fn spawn_worker(store: &Store, id: &RequestId) -> Result<Option<Child>> {
-    spawn_worker_with(store, id, false, |claim, lease| {
-        launch_worker(store, claim, lease)
-    })
+    spawn_worker_with(store, id, |claim, lease| launch_worker(store, claim, lease))
 }
 
 /// Trace: FR-005-AC-7. Provenance: SWM-621.
@@ -1204,23 +1202,10 @@ pub(crate) fn start_submitted_worker(store: &Store, id: &RequestId) -> Result<()
     })
 }
 
-pub(crate) fn handoff_worker(store: &Store, id: &RequestId) -> Result<Option<Child>> {
-    if !cfg!(target_os = "linux") {
-        return Err(Error::new(
-            ErrorCode::Request,
-            "live queued-worker handoff requires Linux; drain legacy callers on other hosts",
-        ));
-    }
-    spawn_worker_with(store, id, true, |claim, lease| {
-        launch_worker(store, claim, lease)
-    })
-}
-
 /// Implements: FR-005-AC-4. Provenance: SWM-622.
 fn spawn_worker_with<T>(
     store: &Store,
     id: &RequestId,
-    handoff: bool,
     spawn: impl FnOnce(&crate::model::WorkerClaim, std::fs::File) -> Result<T>,
 ) -> Result<Option<T>> {
     let Some(_admission) = store.try_admission_lock()? else {
@@ -1254,7 +1239,7 @@ fn spawn_worker_with<T>(
             return Ok(None);
         }
         let pending = previous.as_ref().is_some_and(|claim| {
-            matches!(claim.protocol, 1 | 2)
+            claim.protocol == 2
                 && claim.store_id == store_id
                 && claim.request_id == *id
                 && claim.generation == request.worker_generation
@@ -1269,7 +1254,6 @@ fn spawn_worker_with<T>(
                 .worker
                 .as_ref()
                 .is_some_and(|worker| !group_absent(worker.pid))
-            && !handoff
         {
             return Ok(None);
         }
@@ -1390,9 +1374,7 @@ pub struct Report {
     /// Active request ids the installer is waiting to finish.
     pub queue_hold_waiting_for: Vec<String>,
     /// Effective policy path, symlink target, digest and modification time.
-    pub policy_file: crate::policy::runtime::FileReport,
-    /// Runtime policy alias details, before resolving the durable target.
-    pub runtime_policy_file: Option<crate::policy::runtime::FileReport>,
+    pub policy_file: crate::policy::FileReport,
     /// Effective policy bound for explicitly sized memory requests.
     pub max_request_memory: Option<u64>,
     /// Effective queued request limit for each owner.
@@ -1407,6 +1389,8 @@ pub struct Report {
     pub metrics: ix_build::wire::MetricsSnapshot,
     /// Effective shared admission state directory.
     pub state_path: std::path::PathBuf,
+    /// Store health: availability, files present and the problem when unavailable.
+    pub store: crate::store::StoreHealth,
     /// Report schema version.
     pub schema_version: u32,
     /// Stable store identity for event deduplication.
@@ -1568,7 +1552,7 @@ fn recover_with_boot(
             {
                 let claim = store.claim(&request.id)?;
                 let pending = claim.as_ref().is_some_and(|claim| {
-                    matches!(claim.protocol, 1 | 2) && claim.store_id == state.store_id
+                    claim.protocol == 2 && claim.store_id == state.store_id
                         && claim.generation == request.worker_generation
                         && !registered_worker(request, &state.store_id, Some(claim))
                 });
@@ -1601,7 +1585,7 @@ fn recover_with_boot(
             }
             let mut origin_namespace = request.pid_namespace.clone();
             if request.phase == Phase::Queued && let Some(claim) = store.claim(&request.id)?
-                && matches!(claim.protocol, 1 | 2) && claim.store_id == state.store_id && claim.generation == request.worker_generation
+                && claim.protocol == 2 && claim.store_id == state.store_id && claim.generation == request.worker_generation
                 && (claim.worker.is_none() || !crate::process::same_process(claim.worker.as_ref(), request.worker.as_ref())) {
                 if claim.pid_namespace == pid_namespace {
                     respawn.push(request.id.clone());
@@ -1785,7 +1769,7 @@ fn status_with_clock(
                     state.block_observations(&request.id, &config, sample.as_ref(), now, clock)?;
                 if let Some(hold) = &queue_hold {
                     blocks.push(ix_build::wire::BlockObservation {
-                        reason: "install_drain".into(),
+                        reason: "queue_hold".into(),
                         value: 1.0,
                         limit: 0.0,
                         seconds: now.saturating_sub(hold.since_ms) as f64 / 1000.0,
@@ -1893,7 +1877,7 @@ fn status_with_clock(
                         })),
                 reason: if request.phase == Phase::Queued {
                     if queue_hold.is_some() {
-                        Some("install_drain".into())
+                        Some("queue_hold".into())
                     } else if worker_unregistered {
                         Some(queued_worker_reason(request).into())
                     } else {
@@ -1999,11 +1983,6 @@ fn status_with_clock(
         },
         queue_hold,
         policy_file: crate::policy::file_report(&store.config_path)?,
-        runtime_policy_file: if store.path.join("policy.json").try_exists()? {
-            Some(crate::policy::file_report(&store.path.join("policy.json"))?)
-        } else {
-            None
-        },
         max_request_memory: config.request_memory_cap(),
         max_queued_per_owner: config.owner_queue_cap(),
         queued_by_owner: state
@@ -2032,6 +2011,7 @@ fn status_with_clock(
             .metrics
             .snapshot_with_policy(&state, &config, now, clock)?,
         state_path: store.path.clone(),
+        store: store.health(),
         schema_version: 1,
         store_id: state.store_id.clone(),
         host: state.host.clone(),
@@ -2562,7 +2542,7 @@ fn queued_worker_reason(request: &Request) -> &'static str {
     if request.detached {
         "submitted_worker_not_registered"
     } else {
-        "legacy_worker_requires_reattach"
+        "worker_not_registered"
     }
 }
 
@@ -2573,7 +2553,7 @@ fn registered_worker(
     claim: Option<&crate::model::WorkerClaim>,
 ) -> bool {
     claim.is_some_and(|claim| {
-        matches!(claim.protocol, 1 | 2)
+        claim.protocol == 2
             && claim.store_id == store_id
             && claim.request_id == request.id
             && claim.generation == request.worker_generation
@@ -2624,7 +2604,7 @@ fn claim_spawned_worker(
             return Ok(None);
         }
         let request = state.find_mut(id)?;
-        if !matches!(claim.protocol, 1 | 2)
+        if !claim.protocol == 2
             || claim.pid_namespace != namespace
             || claim.request_id != *id
             || claim.generation != generation
@@ -2719,7 +2699,7 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
                 let registered =
                     registered_worker(state.find(&id)?, &state.store_id, claims.get(&id.0));
                 let reason = if admission.is_none() {
-                    Some("install_drain")
+                    Some("queue_hold")
                 } else {
                     state.admission_reason(&id, config, sample.as_ref(), now, clock)?
                 };
@@ -2830,7 +2810,7 @@ fn refuse_impossible_request(
     Ok(true)
 }
 
-/// Freeze per-job allocations for current requests and uncapped legacy records.
+/// Freeze per-job allocations when a request is granted.
 /// Trace: FR-005-AC-4, FR-015-AC-8
 fn allocate_request_memory(
     state: &mut crate::model::State,
@@ -2882,57 +2862,6 @@ fn allocate_request_memory(
             Some(prepare_request_environment(config, request, &mut arguments, active_units).record);
     }
     Ok(())
-}
-
-/// Recover only an authorized command that has not started, without exceeding
-/// the remaining admission budget after a live policy change.
-/// Trace: FR-005-AC-4, FR-015-AC-8
-fn normalize_uncapped_launch(
-    state: &mut crate::model::State,
-    config: &Config,
-    id: &RequestId,
-) -> Result<bool> {
-    let original = state.find(id)?;
-    if original.memory_cap_bytes.is_some() {
-        return Ok(true);
-    }
-    if original.command_started_clock_ms.is_some()
-        || original
-            .lease_record
-            .as_ref()
-            .is_some_and(|record| record.command.is_some())
-    {
-        return Ok(false);
-    }
-    let original = original.clone();
-    let other_reserved = state
-        .memory_used(config)
-        .saturating_sub(original.reservation_bytes());
-    let allocation = allocate_request_memory(state, config, id, state.used()).and_then(|()| {
-        if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted
-            && other_reserved.saturating_add(state.find(id)?.reservation_bytes())
-                > config.memory_budget_bytes.unwrap_or(0)
-        {
-            return Err(Error::new(
-                ErrorCode::Request,
-                "legacy reservation exceeds remaining memory_budget_bytes",
-            ));
-        }
-        Ok(())
-    });
-    if let Err(error) = allocation {
-        *state.find_mut(id)? = original;
-        state.find_mut(id)?.lease_record = Some(LeaseRecord {
-            memory_enforcement: MemoryEnforcement::Refused,
-            memory_fallback_reason: Some(format!(
-                "memory allocation unavailable before command launch: {}",
-                error.message
-            )),
-            ..Default::default()
-        });
-        return Ok(false);
-    }
-    Ok(state.find(id)?.memory_cap_bytes.is_some())
 }
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
@@ -3867,9 +3796,6 @@ fn start_command(
     let launch = store.transaction(|state, config| {
         fence.require_running(state.find(&request.id)?)?;
         verify_launch_watchdog(state.find(&request.id)?, watchdog)?;
-        if !normalize_uncapped_launch(state, config, &request.id)? {
-            return Ok(None);
-        }
         Ok(Some((config.clone(), state.find(&request.id)?.clone())))
     })?;
     let Some((config_snapshot, request)) = launch else {
@@ -5187,21 +5113,7 @@ fn worktree_target_key(owner: &str, cwd: &Path) -> Result<String> {
 
 fn cleanup_target(store: &Store, id: &RequestId) -> Result<()> {
     crate::cache_publish::cleanup_request(&store.path, &id.0);
-    // Legacy owner-only targets remain eligible for trimming, but are never reused.
-    for legacy in [false, true] {
-        cleanup_target_kind(store, id, legacy)?;
-    }
-    Ok(())
-}
-
-fn cleanup_target_kind(store: &Store, id: &RequestId, legacy: bool) -> Result<()> {
-    let resolve = |config: &Config, request: &Request| {
-        if legacy {
-            target_directory_named(config, request, &owner_target_key(&request.owner), false)
-        } else {
-            target_directory(config, request, false)
-        }
-    };
+    let resolve = |config: &Config, request: &Request| target_directory(config, request, false);
     let plan = store.transaction(|state, config| {
         let request = state.find(id)?;
         if request.caller_cargo_target_dir.is_some() {
@@ -5210,7 +5122,7 @@ fn cleanup_target_kind(store: &Store, id: &RequestId, legacy: bool) -> Result<()
         let Some(target) = resolve(config, request)? else {
             return Ok(None);
         };
-        if target_in_use(state, config, &request.owner, &target, legacy)? {
+        if target_in_use(state, config, &request.owner, &target)? {
             return Ok(None);
         }
         if config.max_bytes.is_none() {
@@ -5235,7 +5147,7 @@ fn cleanup_target_kind(store: &Store, id: &RequestId, legacy: bool) -> Result<()
     }
 
     let tombstone = store.transaction(|state, config| {
-        if target_in_use(state, config, &plan.owner, &plan.target, legacy)? {
+        if target_in_use(state, config, &plan.owner, &plan.target)? {
             return Ok(None);
         }
         let request = state.find(id)?;
@@ -5272,17 +5184,12 @@ fn target_in_use(
     config: &Config,
     owner: &str,
     target: &Path,
-    legacy: bool,
 ) -> Result<bool> {
     for candidate in state
         .requests
         .iter()
         .filter(|candidate| candidate.owner == owner && candidate.phase == Phase::Running)
     {
-        // Pre-upgrade leases can share the owner-only directory across worktrees.
-        if legacy {
-            return Ok(true);
-        }
         let recorded = candidate
             .lease_record
             .as_ref()
@@ -5466,7 +5373,6 @@ fn phase_name(phase: Phase) -> &'static str {
 }
 
 pub(crate) fn open(state: &Path, config: &Path) -> Result<Store> {
-    crate::policy::refuse_divergence(&state.join("policy.json"), config)?;
     Store::open(state, config)
 }
 

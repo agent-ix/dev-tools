@@ -30,6 +30,7 @@ mod provenance;
 mod queue;
 mod record;
 mod recovery;
+mod reset;
 mod runtime;
 mod sample;
 mod scheduler;
@@ -165,19 +166,19 @@ enum Action {
     Cancel { request: String },
     /// Recover durable queued requests and verify orphaned running groups.
     Recover {
-        /// Fence legacy queued workers after their owners reattach with `wait`.
+        /// Preview foreign leases without writing state, policy or logs.
         #[arg(long)]
-        handoff_queued: bool,
-        /// Preview foreign leases without writing state, policy, aliases or logs.
-        #[arg(long, conflicts_with = "handoff_queued")]
         dry_run: bool,
         /// Explicitly release one uncertain lease after checking live evidence.
-        #[arg(long, requires = "reason", conflicts_with = "handoff_queued")]
+        #[arg(long, requires = "reason")]
         release: Option<String>,
         /// Auditable operator explanation for an explicit release.
         #[arg(long, requires = "release")]
         reason: Option<String>,
     },
+    /// Archive the whole store under `~/.ix/ix-build/archive/` and start an empty queue.
+    /// Refuses while any lease, worker or watchdog is alive.
+    Reset,
     /// Reattach to an accepted request without submitting its command again.
     Wait { request: String },
     #[command(hide = true)]
@@ -214,12 +215,6 @@ enum Action {
         /// Explicitly transfer from the previously recorded rollout owner.
         #[arg(long)]
         transfer_from: Option<String>,
-        /// Allow a bounded wait for publication locks while builds continue.
-        #[arg(long)]
-        drain: bool,
-        /// Maximum publication lock wait (bounded by policy install_drain_timeout_ms).
-        #[arg(long, requires = "drain", value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
-        drain_timeout_ms: Option<u64>,
     },
     /// Compare installed CLI versions against the pinned tool manifest.
     CheckInstall {
@@ -248,12 +243,7 @@ enum Action {
         generation: Option<u64>,
     },
     #[command(hide = true)]
-    Scheduler {
-        #[arg(long)]
-        wait_for_admission: bool,
-        #[arg(long)]
-        install_token: Option<String>,
-    },
+    Scheduler,
     #[command(hide = true)]
     Watchdog { request: String, generation: u64 },
     #[command(hide = true)]
@@ -274,15 +264,6 @@ enum QueueAction {
 
 #[derive(Subcommand)]
 enum PolicyAction {
-    /// Preview adoption of runtime policy into durable configuration, with backups.
-    AdoptRuntime {
-        /// Commit adoption and replace runtime file with a durable-policy symlink.
-        #[arg(long, conflicts_with = "dry_run")]
-        apply: bool,
-        /// Preview only (the default).
-        #[arg(long)]
-        dry_run: bool,
-    },
     /// Validate and atomically update one policy key, with backup and audit hash.
     Set { key: String, value: String },
     /// Print effective values and default/configured provenance as JSON.
@@ -311,47 +292,42 @@ fn require_state_directory(state: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolve status/wait inputs without initializing host state, aliases or policy.
-/// Trace: FR-011-AC-7. Provenance: SWM-600.
+/// Resolve state and policy paths without creating anything.
+/// Explicit flags win over environment variables, which win over the host defaults
+/// `~/.ix/ix-build/state` and `~/.ix/ix-build/policy.json`.
+fn resolve_paths(
+    state_flag: Option<&std::path::Path>,
+    config_flag: Option<&std::path::Path>,
+    mut env: impl FnMut(&str) -> Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf)> {
+    let home = env("HOME");
+    let state = match state_flag
+        .map(PathBuf::from)
+        .or_else(|| env("IX_BUILD_STATE"))
+    {
+        Some(state) => writable::state_path(Some(&state))?,
+        None => writable::default_state(home.as_deref())?,
+    };
+    let config = match config_flag
+        .map(PathBuf::from)
+        .or_else(|| env("IX_BUILD_CONFIG"))
+    {
+        Some(config) => config,
+        None => writable::policy_path(home.as_deref())?,
+    };
+    Ok((state, config))
+}
+
+/// Resolve status/wait inputs for an existing store.
 fn read_only_paths(
     state: Option<&std::path::Path>,
     config: Option<&std::path::Path>,
 ) -> Result<(PathBuf, PathBuf)> {
-    let state = state
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
-        .map(|state| writable::state_path(Some(&state)))
-        .unwrap_or_else(writable::shared_path)?;
+    let (state, config) = resolve_paths(state, config, |name| {
+        std::env::var_os(name).map(PathBuf::from)
+    })?;
     require_state_directory(&state)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    check_named_shared_policy(&state, home.as_deref(), writable::shared_path)?;
-    let config = config
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
-        .map(Ok)
-        .unwrap_or_else(|| {
-            writable::validated_host_root(home.as_deref()).map(|root| root.join("policy.json"))
-        })?;
     Ok((state, config))
-}
-
-/// Trace: FR-011-AC-7. Provenance: SWM-600.
-fn check_named_shared_policy(
-    state: &std::path::Path,
-    home: Option<&std::path::Path>,
-    shared: impl FnOnce() -> Result<PathBuf>,
-) -> Result<()> {
-    let names = [
-        format!("ix-build-{}", nix::unistd::geteuid()),
-        format!("locked-build-{}", nix::unistd::geteuid()),
-    ];
-    if state
-        .file_name()
-        .is_some_and(|name| names.iter().any(|expected| name == expected.as_str()))
-    {
-        check_shared_policy(state, &shared()?, home)?;
-    }
-    Ok(())
 }
 
 impl Action {
@@ -380,34 +356,8 @@ fn execute(cli: Cli) -> Result<i32> {
             .clone()
             .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from));
         if let Some(state) = explicit {
-            require_state_directory(&state)?;
+            require_state_directory(&writable::state_path(Some(&state))?)?;
         }
-    }
-    if let Action::Policy {
-        command: PolicyAction::AdoptRuntime { apply, .. },
-    } = &cli.command
-    {
-        let state = cli
-            .state
-            .clone()
-            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
-            .map(Ok)
-            .unwrap_or_else(writable::shared_path)?;
-        let config = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
-            .map(Ok)
-            .unwrap_or_else(|| {
-                writable::validated_host_root(
-                    std::env::var_os("HOME")
-                        .as_deref()
-                        .map(std::path::Path::new),
-                )
-                .map(|root| root.join("policy.json"))
-            })?;
-        policy::adopt_runtime(&state.join("policy.json"), &config, *apply)?;
-        return Ok(0);
     }
     if let Action::CacheProbe { plan } = &cli.command {
         return cache_publish::run_probe(plan);
@@ -449,8 +399,6 @@ fn execute(cli: Cli) -> Result<i32> {
     if let Action::InstallTools {
         owner,
         transfer_from,
-        drain,
-        drain_timeout_ms,
     } = &cli.command
     {
         let home = std::env::var_os("HOME")
@@ -462,7 +410,6 @@ fn execute(cli: Cli) -> Result<i32> {
             std::env::var_os("PATH").as_deref(),
             owner,
             transfer_from.as_deref(),
-            drain.then(|| std::time::Duration::from_millis(drain_timeout_ms.unwrap_or(u64::MAX))),
         )
         .map(|()| 0);
     }
@@ -515,18 +462,10 @@ fn execute(cli: Cli) -> Result<i32> {
         &cli.command,
         Action::Metrics { .. } | Action::MetricsCollect | Action::MetricsPublish { .. }
     ) {
-        // Monitoring resolves paths without creating aliases, policies or stores.
-        let state = cli
-            .state
-            .clone()
-            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
-            .map(|state| writable::state_path(Some(&state)))
-            .unwrap_or_else(writable::shared_path)?;
-        let config = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
-            .unwrap_or_else(|| state.join("policy.json"));
+        // Resolved without creating policies or stores.
+        let (state, config) = resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
+            std::env::var_os(name).map(PathBuf::from)
+        })?;
         if let Action::Metrics { output } = &cli.command {
             let text = exporter::collect(&state, &config, output.as_deref())?;
             if output.is_none() {
@@ -548,6 +487,16 @@ fn execute(cli: Cli) -> Result<i32> {
             return Ok(0);
         }
     }
+    if matches!(&cli.command, Action::Reset) {
+        let (state, _) = resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
+            std::env::var_os(name).map(PathBuf::from)
+        })?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let archive_root = writable::host_root(home.as_deref())?.join("archive");
+        let report = reset::reset(&state, &archive_root)?;
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(0);
+    }
     if let Action::Recover {
         dry_run,
         release,
@@ -556,18 +505,10 @@ fn execute(cli: Cli) -> Result<i32> {
     } = &cli.command
         && (*dry_run || release.is_some())
     {
-        // This path deliberately bypasses default-policy creation and aliases.
-        let state = cli
-            .state
-            .clone()
-            .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from))
-            .map(|state| writable::state_path(Some(&state)))
-            .unwrap_or_else(writable::shared_path)?;
-        let config = cli
-            .config
-            .clone()
-            .or_else(|| std::env::var_os("IX_BUILD_CONFIG").map(PathBuf::from))
-            .unwrap_or_else(|| state.join("policy.json"));
+        // Resolved without creating policies or stores.
+        let (state, config) = resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
+            std::env::var_os(name).map(PathBuf::from)
+        })?;
         let store = store::Store::open_existing(&state, &config)?;
         let report = recovery::run(&store, release.as_deref(), reason.as_deref(), *dry_run)?;
         println!("{}", serde_json::to_string(&report)?);
@@ -582,7 +523,6 @@ fn execute(cli: Cli) -> Result<i32> {
     };
     if let Action::Policy { command } = &cli.command {
         match command {
-            PolicyAction::AdoptRuntime { .. } => unreachable!("handled before policy resolution"),
             PolicyAction::Show => {
                 ensure_policy(&config)?;
                 eprintln!("state: {}\npolicy: {}", state.display(), config.display());
@@ -606,7 +546,6 @@ fn execute(cli: Cli) -> Result<i32> {
         }
     }
     let store = if read_existing {
-        policy::refuse_divergence(&state.join("policy.json"), &config)?;
         store::Store::inspect(&state, &config)?
     } else {
         ensure_policy(&config)?;
@@ -614,6 +553,7 @@ fn execute(cli: Cli) -> Result<i32> {
     };
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
+        Action::Reset => unreachable!("reset handled before opening the store"),
         Action::Parking | Action::BlockingLock => Ok(0),
         Action::ScopeCommand { .. }
         | Action::CacheRun { .. }
@@ -747,17 +687,7 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Action::Recover { handoff_queued, .. } => {
-            if handoff_queued {
-                let (state, _) = store.snapshot()?;
-                for request in state
-                    .requests
-                    .iter()
-                    .filter(|request| request.phase == model::Phase::Queued)
-                {
-                    runtime::handoff_worker(&store, &request.id)?;
-                }
-            }
+        Action::Recover { .. } => {
             for id in runtime::recover(&store)? {
                 runtime::spawn_worker(&store, &id)?;
             }
@@ -794,11 +724,8 @@ fn execute(cli: Cli) -> Result<i32> {
             runtime::worker(&store, &RequestId(request), generation)?;
             Ok(0)
         }
-        Action::Scheduler {
-            wait_for_admission,
-            install_token,
-        } => {
-            scheduler::run(&store, wait_for_admission, install_token.as_deref())?;
+        Action::Scheduler => {
+            scheduler::run(&store)?;
             Ok(0)
         }
         Action::Watchdog {
@@ -879,95 +806,6 @@ fn lock_worktree_slot(state: &std::path::Path, repository: &str, slot: u32) -> R
         .open(lock_path)?;
     Flock::lock(file, FlockArg::LockExclusive)
         .map_err(|(_, error)| error::Error::new(error::ErrorCode::Io, error.to_string()))
-}
-
-fn resolve_paths(
-    state_flag: Option<&std::path::Path>,
-    config_flag: Option<&std::path::Path>,
-    mut env: impl FnMut(&str) -> Option<PathBuf>,
-) -> Result<(PathBuf, PathBuf)> {
-    let state = state_flag
-        .map(PathBuf::from)
-        .or_else(|| env("IX_BUILD_STATE"))
-        .map(|state| writable::state_path(Some(&state)))
-        .transpose()?;
-    let config = config_flag
-        .map(PathBuf::from)
-        .or_else(|| env("IX_BUILD_CONFIG"));
-    if let (Some(state), Some(config)) = (&state, &config) {
-        check_named_shared_policy(state, env("HOME").as_deref(), writable::shared_path)?;
-        return Ok((state.clone(), config.clone()));
-    }
-    resolve_paths_with_shared(
-        state.as_deref(),
-        config.as_deref(),
-        env,
-        &writable::shared_root()?,
-    )
-}
-
-fn resolve_paths_with_shared(
-    state_flag: Option<&std::path::Path>,
-    config_flag: Option<&std::path::Path>,
-    mut env: impl FnMut(&str) -> Option<PathBuf>,
-    shared: &std::path::Path,
-) -> Result<(PathBuf, PathBuf)> {
-    let state = state_flag
-        .map(PathBuf::from)
-        .or_else(|| env("IX_BUILD_STATE"))
-        .map(|state| writable::state_path(Some(&state)))
-        .transpose()?;
-    let config = config_flag
-        .map(PathBuf::from)
-        .or_else(|| env("IX_BUILD_CONFIG"));
-    if let (Some(state), Some(config)) = (&state, &config) {
-        check_shared_policy(state, shared, env("HOME").as_deref())?;
-        return Ok((state.clone(), config.clone()));
-    }
-    let home = env("HOME");
-    let root = writable::validated_host_root(home.as_deref())?;
-    let state = match state {
-        Some(state) => state,
-        None => writable::shared_state(&root.join("state"), shared)?,
-    };
-    let config = config.unwrap_or_else(|| root.join("policy.json"));
-    check_shared_policy(&state, shared, home.as_deref())?;
-    let config = if config_flag.is_none() && env("IX_BUILD_CONFIG").is_none() {
-        // Writable routes prepare an automatic store's policy alias before
-        // first use, including an explicit state directory not yet created.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&state)?;
-        default_policy_path(&config, &state)?
-    } else {
-        config
-    };
-    Ok((state, config))
-}
-
-/// Explicit runtime config overrides still obey the host's durable policy authority.
-/// Trace: FR-011-AC-7. Provenance: SWM-484.
-fn check_shared_policy(
-    state: &std::path::Path,
-    shared: &std::path::Path,
-    home: Option<&std::path::Path>,
-) -> Result<()> {
-    if state
-        .canonicalize()
-        .ok()
-        .zip(shared.canonicalize().ok())
-        .is_some_and(|(a, b)| a == b)
-    {
-        let durable = writable::validated_host_root(home)?.join("policy.json");
-        policy::refuse_divergence(&state.join("policy.json"), &durable)?;
-    }
-    Ok(())
-}
-
-/// Trace: FR-011-AC-7. Provenance: SWM-444.
-fn default_policy_path(path: &std::path::Path, state: &std::path::Path) -> Result<PathBuf> {
-    writable::durable_policy(path, state)
 }
 
 fn ensure_policy(path: &std::path::Path) -> Result<()> {
@@ -1279,11 +1117,6 @@ fn cargo_read_only(arguments: &[OsString]) -> bool {
 
 fn inside_admitted_run(mut env: impl FnMut(&str) -> Option<String>) -> bool {
     env("IX_BUILD_LEASE").as_deref() == Some("1")
-        || (env("CARGO_TARGET_DIR").is_some_and(|value| !value.is_empty())
-            && env("CARGO_BUILD_JOBS").is_some_and(|value| {
-                value.parse::<u32>().is_ok_and(|jobs| jobs > 0)
-                    && env("RUST_TEST_THREADS").as_deref() == Some(value.as_str())
-            }))
 }
 
 fn nested_real_cargo() -> Result<PathBuf> {
@@ -1402,156 +1235,9 @@ fn emit_error(error: &error::Error, explicit_state: Option<&std::path::Path>) {
 mod tests {
     use super::*;
 
-    /// Trace: FR-011-AC-7
-    #[test]
-    fn legacy_build_environment_does_not_override_shim_defaults() {
-        let legacy = |name: &str| match name {
-            "LOCKED_BUILD_OWNER" => Some("legacy-owner".to_owned()),
-            "LOCKED_BUILD_CLASS" => Some("block".to_owned()),
-            "LOCKED_BUILD_LEASE" => Some("1".to_owned()),
-            _ => None,
-        };
-        assert_eq!(
-            cargo_shim_owner(legacy, || "default-owner".into()),
-            "default-owner"
-        );
-        assert_eq!(cargo_shim_class(legacy), DEFAULT_CARGO_CLASS);
-        assert!(!inside_admitted_run(legacy));
-    }
-
-    /// Provenance: SWM-429. Trace: FR-011-AC-7
-    #[test]
-    fn install_drain_cli_requires_a_positive_bounded_timeout_and_explicit_hold() {
-        for tail in [
-            vec!["--drain-timeout-ms", "100"],
-            vec!["--drain", "--drain-timeout-ms", "0"],
-            vec!["--drain", "--drain-timeout-ms", "86400001"],
-        ] {
-            assert!(
-                Cli::try_parse_from(
-                    ["ix-build", "install-tools", "--owner", "fixture"]
-                        .into_iter()
-                        .chain(tail)
-                )
-                .is_err()
-            );
-        }
-        let parsed =
-            Cli::try_parse_from(["ix-build", "install-tools", "--owner", "fixture", "--drain"]);
-        assert!(matches!(
-            parsed,
-            Ok(Cli {
-                command: Action::InstallTools {
-                    drain: true,
-                    drain_timeout_ms: None,
-                    ..
-                },
-                ..
-            })
-        ));
-        assert!(
-            Cli::try_parse_from([
-                "ix-build",
-                "install-tools",
-                "--owner",
-                "fixture",
-                "--drain",
-                "--drain-timeout-ms",
-                "86400000",
-            ])
-            .is_ok()
-        );
-    }
-
-    /// Provenance: SWM-380. Trace: FR-011-AC-7
-    #[test]
-    fn lane_ix_homes_share_one_host_policy_and_store_identity() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let shared = writable::private_directory(&root.path().join("shared"))?;
-        let home = root.path().join("host-home");
-        let policy = shared.join("policy.json");
-        let bytes = br#"{"host":"host-a","capacity_units":1,"maximum_units":1,"disk_path":"/tmp","target_root":"/host/targets","rust_test_threads":4}"#;
-        std::fs::write(&policy, bytes)?;
-        let mut identity = None;
-        for lane in ["lane-a", "lane-b"] {
-            let lane_home = root.path().join(lane);
-            std::fs::create_dir_all(lane_home.join("ix-build"))?;
-            std::fs::write(
-                lane_home.join("ix-build/policy.json"),
-                br#"{"host":"wrong-lane-host","capacity_units":1,"maximum_units":1}"#,
-            )?;
-            let (state, config) = resolve_paths_with_shared(
-                None,
-                None,
-                |key| match key {
-                    "HOME" => Some(home.clone()),
-                    "IX_HOME" => Some(lane_home.clone()),
-                    _ => None,
-                },
-                &shared,
-            )?;
-            assert_eq!(state, shared);
-            assert_eq!(config, home.join(".ix/ix-build/policy.json"));
-            let store = runtime::open(&state, &config)?;
-            let observed = store.transaction(|state, policy| {
-                assert_eq!(policy.rust_test_threads, Some(4));
-                assert_eq!(
-                    policy.target_root.as_deref(),
-                    Some(std::path::Path::new("/host/targets"))
-                );
-                Ok(state.store_id.clone())
-            })?;
-            if let Some(expected) = &identity {
-                assert_eq!(&observed, expected);
-            } else {
-                identity = Some(observed);
-            }
-        }
-        assert_eq!(config::Config::read(&policy)?.host, "host-a");
-        Ok(())
-    }
-
     /// Provenance: SWM-374. Trace: FR-011-AC-7
     #[test]
-    fn readonly_ix_home_uses_one_private_fallback_and_reads_existing_policy() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let home = root.path().join("home");
-        let ix = home.join(".ix");
-        let shared = writable::private_directory(&root.path().join("shared"))?;
-        let dir = ix.join("ix-build");
-        std::fs::create_dir_all(&dir)?;
-        let policy = dir.join("policy.json");
-        let bytes = br#"{"host":"manual","capacity_units":1,"maximum_units":1,"cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000}"#;
-        std::fs::write(&policy, bytes)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))?;
-        let resolve = || {
-            resolve_paths_with_shared(
-                None,
-                None,
-                |key| (key == "HOME").then(|| home.clone()),
-                &shared,
-            )
-        };
-        let first = resolve();
-        let second = resolve();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let (state, config) = first?;
-        assert_eq!(second?, (state.clone(), config.clone()));
-        assert_eq!(state, shared);
-        assert_eq!(config, policy);
-        assert_eq!(std::fs::read(&policy)?, bytes);
-        assert_eq!(config::Config::read(&config)?.cargo_build_jobs, Some(4));
-        std::fs::remove_file(&policy)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))?;
-        let absent = resolve();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        assert_eq!(absent?, (state, policy));
-        Ok(())
-    }
-
-    /// Provenance: SWM-374. Trace: FR-011-AC-7
-    #[test]
-    fn nested_markers_require_an_actual_marker_or_complete_legacy_environment() {
+    fn nested_markers_require_the_lease_marker() {
         assert!(inside_admitted_run(
             |key| (key == "IX_BUILD_LEASE").then(|| "1".into())
         ));
@@ -1559,85 +1245,11 @@ mod tests {
         assert!(!inside_admitted_run(
             |key| (key == "IX_BUILD_LEASE").then(|| "0".into())
         ));
-        assert!(inside_admitted_run(|key| match key {
+        assert!(!inside_admitted_run(|key| match key {
             "CARGO_TARGET_DIR" => Some("/work/target".into()),
             "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS" => Some("4".into()),
             _ => None,
         }));
-        assert!(!inside_admitted_run(|key| match key {
-            "CARGO_BUILD_JOBS" | "RUST_TEST_THREADS" => Some("4".into()),
-            _ => None,
-        }));
-    }
-
-    /// Provenance: SWM-374. Trace: FR-011-AC-7
-    #[test]
-    fn writable_and_readonly_lanes_share_queue_and_generated_policy() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let shared = writable::private_directory(&root.path().join("shared"))?;
-        let ix = root.path().join("ix/ix-build");
-        let default_state = ix.join("state");
-        let default_policy = ix.join("policy.json");
-        let writable_state = writable::shared_state(&default_state, &shared)?;
-        let writable_policy = default_policy_path(&default_policy, &writable_state)?;
-        assert_eq!(writable_policy, default_policy);
-        std::fs::write(
-            &writable_policy,
-            br#"{"host":"fixture","capacity_units":1,"maximum_units":1}"#,
-        )?;
-        let first_store = runtime::open(&writable_state, &writable_policy)?;
-        let first = runtime::enqueue(
-            &first_store,
-            "first",
-            "SWM-374",
-            1,
-            0,
-            None,
-            &["true".into()],
-        )?;
-        std::fs::set_permissions(&ix, std::fs::Permissions::from_mode(0o500))?;
-        let readonly_state = writable::shared_state(&default_state, &shared);
-        let readonly_policy = default_policy_path(&default_policy, &shared);
-        std::fs::set_permissions(&ix, std::fs::Permissions::from_mode(0o700))?;
-        let readonly_state = readonly_state?;
-        assert_eq!(readonly_state, writable_state);
-        let second_store = runtime::open(&readonly_state, &readonly_policy?)?;
-        let second = runtime::enqueue(
-            &second_store,
-            "second",
-            "SWM-374",
-            1,
-            0,
-            None,
-            &["true".into()],
-        )?;
-        assert!(first.0.ends_with(":r1"));
-        assert!(second.0.ends_with(":r2"));
-        assert_eq!(first_store.config_path, second_store.config_path);
-        let report = runtime::status(&second_store)?;
-        assert_eq!(report.requests.len(), 2);
-        Ok(())
-    }
-
-    /// Provenance: SWM-444. Trace: FR-011-AC-7
-    #[test]
-    fn reboot_with_a_dangling_legacy_policy_alias_generates_a_durable_policy() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let host = root.path().join(".ix/locked-build");
-        let shared = root.path().join("shared");
-        std::fs::create_dir_all(&host)?;
-        std::os::unix::fs::symlink(shared.join("policy.json"), host.join("policy.json"))?;
-        let path = default_policy_path(&host.join("policy.json"), &shared)?;
-        writable::publish_file(
-            &path,
-            &serde_json::to_vec(&config::Config::default())?,
-            false,
-        )?;
-        assert_eq!(path, host.join("policy.json"));
-        assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
-        assert!(config::Config::read(&path)?.memory_budget_bytes.is_some());
-        assert!(!shared.exists());
-        Ok(())
     }
 
     #[test]
@@ -1844,74 +1456,6 @@ mod tests {
 
     /// Trace: FR-011-AC-7
     #[test]
-    fn run_and_shim_paths_default_from_ix_home_and_honor_precedence() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let shared = writable::private_directory(&root.path().join("shared"))?;
-        let home = root.path().join("home");
-        std::fs::create_dir_all(&home)?;
-        let vars = [
-            ("HOME", home.clone()),
-            ("IX_HOME", root.path().join("ix-home")),
-            ("LOCKED_BUILD_STATE", root.path().join("ignored-state")),
-            ("LOCKED_BUILD_CONFIG", root.path().join("ignored-policy")),
-        ];
-        let (state, config) = resolve_paths_with_shared(
-            None,
-            None,
-            |name| {
-                vars.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| value.clone())
-            },
-            &shared,
-        )?;
-        assert_eq!(state, shared);
-        assert_eq!(config, home.join(".ix/ix-build/policy.json"));
-        assert_eq!(std::fs::read_link(home.join(".ix/ix-build/state"))?, state);
-        let (home_state, home_config) = resolve_paths_with_shared(
-            None,
-            None,
-            |name| match name {
-                "HOME" => Some(home.clone()),
-                "XDG_STATE_HOME" => Some("relative/state".into()),
-                "XDG_CONFIG_HOME" => Some("relative/config".into()),
-                _ => None,
-            },
-            &shared,
-        )?;
-        assert_eq!(home_state, state);
-        assert_eq!(home_config, config);
-
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&state)?.permissions().mode() & 0o777,
-            0o700
-        );
-
-        let state_flag = root.path().join("flag-state");
-        let config_flag = root.path().join("flag-policy");
-        let (resolved_state, resolved_config) =
-            resolve_paths(Some(&state_flag), Some(&config_flag), |name| match name {
-                "IX_BUILD_STATE" => Some(root.path().join("env-state")),
-                "IX_BUILD_CONFIG" => Some(root.path().join("env-policy")),
-                _ => None,
-            })?;
-        assert_eq!(resolved_state, state_flag);
-        assert_eq!(resolved_config, config_flag);
-
-        let (env_state, env_config) = resolve_paths(None, None, |name| match name {
-            "HOME" => Some(home.clone()),
-            "IX_BUILD_STATE" => Some(root.path().join("env-state")),
-            "IX_BUILD_CONFIG" => Some(root.path().join("env-policy")),
-            _ => None,
-        })?;
-        assert_eq!(env_state, root.path().join("env-state"));
-        assert_eq!(env_config, root.path().join("env-policy"));
-        Ok(())
-    }
-
-    /// Trace: FR-011-AC-7
-    #[test]
     fn absent_run_class_defaults_to_periodic() {
         let parsed = Cli::try_parse_from(["ix-build", "run", "--", "true"]);
         assert!(matches!(
@@ -2001,54 +1545,78 @@ mod tests {
 }
 
 #[cfg(test)]
-mod policy_override_tests {
+mod path_resolution_tests {
     use super::*;
-    /// Trace: FR-011-AC-7. Provenance: SWM-600.
+
+    fn env(
+        home: &std::path::Path,
+        extra: &[(&str, PathBuf)],
+    ) -> impl FnMut(&str) -> Option<PathBuf> {
+        let mut vars = vec![("HOME".to_owned(), home.to_owned())];
+        vars.extend(
+            extra
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone())),
+        );
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
     #[test]
-    fn isolated_state_never_consults_unrelated_shared_namespace() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        check_named_shared_policy(&root.path().join("isolated"), None, || {
-            panic!("isolated inspection must not consult shared namespace aliases")
-        })?;
+    fn defaults_are_the_one_host_store_and_policy_under_home_and_nothing_is_created() -> Result<()>
+    {
+        let home = std::path::PathBuf::from("/home/fixture");
+        let (state, config) = resolve_paths(None, None, env(&home, &[]))?;
+        assert_eq!(state, home.join(".ix/ix-build/state"));
+        assert_eq!(config, home.join(".ix/ix-build/policy.json"));
+        assert!(!state.exists());
         Ok(())
     }
-    /// Trace: FR-011-AC-7. Provenance: SWM-484.
+
     #[test]
-    fn explicit_runtime_config_cannot_bypass_shared_host_divergence() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let home = root.path().join("home");
-        let shared = root.path().join("shared");
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(home.join(".ix/ix-build"))?;
-        std::fs::create_dir_all(&shared)?;
-        let runtime = shared.join("policy.json");
-        std::fs::write(&runtime, b"{\"hold_ms\":500}")?;
-        std::fs::write(home.join(".ix/ix-build/policy.json"), b"{\"hold_ms\":900}")?;
-        let result = resolve_paths_with_shared(
-            Some(&shared),
-            Some(&runtime),
-            |name| (name == "HOME").then(|| home.clone()),
-            &shared,
-        );
+    fn the_default_store_is_never_under_the_system_temporary_directory() -> Result<()> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let (state, _) = resolve_paths(None, None, env(&home, &[]))?;
         assert!(
-            matches!(&result, Err(error) if error.message.contains("policy divergence")),
-            "{result:?}"
+            !state.starts_with(std::env::temp_dir()),
+            "{}",
+            state.display()
         );
-        let isolated = root.path().join("isolated");
-        std::fs::create_dir(&isolated)?;
-        let isolated_policy = isolated.join("policy.json");
-        std::fs::write(&isolated_policy, b"{\"hold_ms\":500}")?;
-        assert!(
-            resolve_paths_with_shared(
-                Some(&isolated),
-                Some(&isolated_policy),
-                |name| (name == "HOME").then(|| home.clone()),
-                &shared
-            )
-            .is_ok()
-        );
+        assert!(!state.starts_with("/tmp"), "{}", state.display());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_paths_win_but_a_temporary_store_is_refused() -> Result<()> {
+        let home = std::path::PathBuf::from("/home/fixture");
+        let elsewhere = std::path::PathBuf::from("/home/fixture/other");
+        let (state, config) = resolve_paths(
+            Some(&elsewhere),
+            Some(std::path::Path::new("/home/fixture/p.json")),
+            env(&home, &[("IX_BUILD_STATE", "/home/fixture/ignored".into())]),
+        )?;
+        assert_eq!(state, elsewhere);
+        assert_eq!(config, std::path::PathBuf::from("/home/fixture/p.json"));
+        let temporary = std::env::temp_dir().join("ix-build-store");
+        let error = resolve_paths(Some(&temporary), None, env(&home, &[]))
+            .err()
+            .ok_or_else(|| {
+                error::Error::new(error::ErrorCode::State, "temporary store accepted")
+            })?;
+        assert!(error.message.contains("temporary"), "{}", error.message);
+        let error = resolve_paths(
+            None,
+            None,
+            env(&home, &[("IX_BUILD_STATE", "/tmp/state".into())]),
+        )
+        .err()
+        .ok_or_else(|| error::Error::new(error::ErrorCode::State, "temporary store accepted"))?;
+        assert!(error.message.contains("temporary"), "{}", error.message);
         Ok(())
     }
 }
