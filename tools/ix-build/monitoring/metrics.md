@@ -105,7 +105,7 @@ Scrapes project an open interval without changing persisted state.
 - `ix_build_supervisor_restarts_total`: replacement workers after their first generation.
 - `ix_build_recover_events_total`: registered replacements and completed orphan finalizations.
 - `ix_build_boot_changes_total`: detected host boot changes.
-- `ix_build_telemetry_dropped_total`: durable dropped-event counter, initially zero.
+- `ix_build_telemetry_dropped_total`: durable dropped-event counter, initially zero. `cause="ledger_rebaselined"` counts events whose counters were lost with the metrics ledger.
 - `ix_build_info{version,commit,dirty,policy_hash}`: compiled provenance and effective policy fingerprint, with value one.
 - `ix_build_policy_hold_seconds`: maximum lease duration.
 - `ix_build_policy_maximum_load`: maximum admission load average.
@@ -113,6 +113,8 @@ Scrapes project an open interval without changing persisted state.
 - `ix_build_state_dir_free_bytes`: available bytes on the state directory filesystem.
 - `ix_build_snapshot_size_bytes`: atomic snapshot file size.
 - `ix_build_export_error`: one when collection failed or exceeded its six-second collection deadline; otherwise zero.
+- `ix_build_store_available`: one when admission can use the queue store, zero when `state.json` is missing, unreadable or of another schema. `IxBuildStoreUnavailable` fires after five minutes at zero; recover with `ix-build reset`.
+- `ix_build_admission_refusals_total{code}`: requests refused because the store was unavailable, for `IB_STATE_UNAVAILABLE` and `IB_STORE_VERSION`.
 
 The policy fingerprint is FNV-1a over effective serialized policy. Compare hashes with each host's intended configuration.
 Different hardware policies can produce intentional cross-host skew.
@@ -129,9 +131,7 @@ The exporter and its node scrape use the `node` job's static `host` label.
 The textfile path comes from the running node_exporter's `--collector.textfile.directory` flag.
 Installation requires one unambiguous absolute directory.
 
-Stored lifetime counters migrate to the current labels. Changed histogram boundaries start a fresh histogram epoch.
-Repository execution and lane unit-second counters begin accumulating from new transitions after upgrade.
-Upgrade all writers together before resuming the queue.
+Changed histogram boundaries start a fresh histogram epoch.
 
 ## Examples
 
@@ -217,7 +217,7 @@ Per-build cache attribution requires an identifier shared with the admission req
 
 ## Shared-cache policy and observations
 
-`cache.mode` accepts `local` or `shared`; `both` is a compatibility alias of shared. The default permits local reuse and sets `KACHE_LOCAL_ONLY=true` for each admitted command.
+`cache.mode` accepts `local` or `shared`. The default permits local reuse and sets `KACHE_LOCAL_ONLY=true` for each admitted command.
 Shared mode explicitly permits the configured remote and retains local fallback; the wrapper rollout is separate.
 `cache.cache_role` defaults to `client`; set `server` for a cache-serving host.
 `ix_build_cache_policy_info{host,cache_role,cache_mode}` supports host joins for future disk/network panels.
@@ -226,7 +226,7 @@ No host is classified by its name.
 Remote configuration fixtures cover the source-declared `cache.remote.type` values `s3`, `gcs`, `filesystem`, and `oci`.
 These fixtures validate the installed release schema; no live remote backend was provisioned or contacted.
 Local and remote hit counters are separate: `local_hits_total` includes local and prefetched restores, and `remote_hits_total` describes remote hits.
-The existing `hits_total` remains the total cache-hit count for compatibility.
+`hits_total` is the total cache-hit count.
 
 With shared policy enabled, an optional bounded full stats call supplies `remote_push_total`, `remote_pull_total`, transfer bytes, transfer errors, and download mean/p95 latency.
 Full report output is capped at eight MiB and shares the collection deadline. Failure only clears `remote_observation_available`; local observations remain valid.

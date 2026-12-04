@@ -138,7 +138,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .args(["check", "--offline", "-j", "4"])
         .current_dir(project)
         .env_remove("IX_BUILD_LEASE")
-        .env_remove("LOCKED_BUILD_LEASE")
         .env_remove("CARGO_BUILD_JOBS")
         .env_remove("RUST_TEST_THREADS")
         .env("IX_BUILD_STATE", &harness.state)
@@ -257,165 +256,6 @@ fn read_only_target_is_not_reported_as_supervision_loss() -> TestResult {
         "{detail}"
     );
     assert!(!String::from_utf8_lossy(&output.stderr).contains("IB_SUPERVISION_LOST"));
-    Ok(())
-}
-
-/// Provenance: SWM-429. Trace: FR-011-AC-7, FR-005-AC-4
-#[test]
-fn install_drain_handoff_preserves_foreground_waiters_across_binary_replacement() -> TestResult {
-    let harness = Harness::new(0, 120000)?;
-    let installed = harness.root.path().join("installed-ix-build");
-    fs::copy(env!("CARGO_BIN_EXE_ix-build"), &installed)?;
-    let mut callers = Vec::new();
-    for label in ["first", "second"] {
-        let marker = harness.root.path().join(label);
-        callers.push(
-            Command::new(&installed)
-                .arg("--state")
-                .arg(&harness.state)
-                .arg("--config")
-                .arg(&harness.config)
-                .args(["run", "--owner", label, "--ticket", "SWM-429", "--"])
-                .arg(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "subprocess_fixture",
-                    "--ignored",
-                    "--nocapture",
-                    "--skip",
-                ])
-                .arg(&marker)
-                .env("IX_BUILD_FIXTURE_MODE", "block")
-                .env("IX_DRAIN_CONTEXT", format!("caller-{label}"))
-                .env("IX_BUILD_FIXTURE_MARKER", &marker)
-                .env(
-                    "IX_BUILD_FIXTURE_RELEASE",
-                    harness.root.path().join("release"),
-                )
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
-    }
-    observed(|| {
-        harness.persisted().is_ok_and(|report| {
-            report["requests"].as_array().is_some_and(|rows| {
-                rows.len() == 2 && rows.iter().all(|row| row["worker"]["pid"].is_u64())
-            })
-        })
-    });
-    let before = harness.persisted()?;
-    let admission = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(harness.state.join("admission.lock"))?;
-    admission.lock()?;
-    let election = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(harness.state.join("scheduler.lock"))?;
-    observed(|| election.try_lock().is_ok());
-    for request in before["requests"].as_array().ok_or("requests missing")? {
-        let claim = harness.state.join(format!(
-            "{}.launch.json",
-            request["id"].as_str().ok_or("id missing")?
-        ));
-        observed(|| {
-            fs::read(&claim)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .is_some_and(|claim| claim["worker"].is_null())
-        });
-    }
-    let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
-    policy["capacity_units"] = json!(2);
-    fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
-    let next = harness.root.path().join("replacement");
-    fs::copy(env!("CARGO_BIN_EXE_ix-build"), &next)?;
-    fs::rename(next, &installed)?;
-    fs::write(
-        harness.state.join("service-binary.json"),
-        serde_json::to_vec(&installed)?,
-    )?;
-    drop(admission);
-    let mut successor = Command::new(&installed)
-        .arg("--state")
-        .arg(&harness.state)
-        .arg("--config")
-        .arg(&harness.config)
-        .arg("scheduler")
-        .stdin(Stdio::from(election))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    observed(|| {
-        harness.root.path().join("first").exists() && harness.root.path().join("second").exists()
-    });
-    assert_eq!(
-        fs::read_to_string(harness.root.path().join("first.context"))?,
-        "caller-first"
-    );
-    assert_eq!(
-        fs::read_to_string(harness.root.path().join("second.context"))?,
-        "caller-second"
-    );
-    fs::write(harness.root.path().join("release"), b"finish")?;
-    for caller in &mut callers {
-        assert!(
-            complete(caller)?.success(),
-            "foreground waiter failed after replacement"
-        );
-    }
-    assert!(complete(&mut successor)?.success());
-    let after = harness.persisted()?;
-    for (old, new) in before["requests"]
-        .as_array()
-        .ok_or("requests missing")?
-        .iter()
-        .zip(after["requests"].as_array().ok_or("requests missing")?)
-    {
-        for field in ["id", "sequence", "enqueued_at_ms", "enqueued_clock_ms"] {
-            assert_eq!(
-                old[field], new[field],
-                "queued {field} changed during upgrade"
-            );
-        }
-        assert_eq!(new["phase"], "succeeded");
-        assert!(new["stop"].is_null());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "native Linux unshare proof for queued context-preserving install handoff"]
-fn unshare_install_drain_handoff_preserves_namespace_and_environment() -> TestResult {
-    let mut child = NamespaceChild(
-        Command::new("unshare")
-            .args([
-                "--user",
-                "--map-root-user",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-                "--kill-child=KILL",
-            ])
-            .arg(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "install_drain_handoff_preserves_foreground_waiters_across_binary_replacement",
-                "--nocapture",
-                "--test-threads=4",
-            ])
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                "unix:path=/nonexistent-ix-build-test-bus",
-            )
-            .env("XDG_RUNTIME_DIR", "/nonexistent-ix-build-test-runtime")
-            .spawn()?,
-    );
-    assert!(complete_before(&mut child.0, Duration::from_secs(120))?.success());
     Ok(())
 }
 
@@ -655,7 +495,7 @@ fn namespace_recovery_fixture() -> TestResult {
 #[test]
 #[ignore = "explicit native Linux unshare --pid/no-user-bus regression"]
 fn unshare_pid_namespace_keeps_supervision_through_child_exit() -> TestResult {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let stdout = root.path().join("namespace.stdout");
     let stderr = root.path().join("namespace.stderr");
     let mut namespace = NamespaceChild(
@@ -1313,7 +1153,7 @@ struct Harness {
 
 impl Harness {
     fn new(capacity: u32, hold_ms: u64) -> Result<Self, Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
         let state = root.path().join("state");
         // Status observes an existing fixture; it no longer initializes stores.
         fs::DirBuilder::new().mode(0o700).create(&state)?;
@@ -2184,8 +2024,7 @@ fn invalid_policy_and_oversized_request_are_rejected_without_execution() -> Test
     assert_eq!(complete(&mut child)?.code(), Some(2));
     assert!(!marker.exists());
     let mut policy: Value = serde_json::from_slice(&fs::read(&harness.config)?)?;
-    // Additive policy fields are supported for rolling upgrades; an invalid
-    // known field must still be rejected before execution.
+    // An invalid known field must still be rejected before execution.
     policy["hold_ms"] = json!("not a duration");
     fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
     assert!(!harness.output("status")?.status.success());
@@ -3107,7 +2946,6 @@ fn jobsfit_usual_lane_command_reaches_real_cargo_and_test_child() -> TestResult 
                 ])
                 .current_dir(&project)
                 .env_remove("IX_BUILD_LEASE")
-                .env_remove("LOCKED_BUILD_LEASE")
                 .env("CARGO_BUILD_JOBS", "4")
                 .env("RUST_TEST_THREADS", "4")
                 .env("EXPECTED_JOBS", granted.to_string())
@@ -3148,7 +2986,7 @@ fn jobsfit_usual_lane_command_reaches_real_cargo_and_test_child() -> TestResult 
 /// Trace: FR-005-AC-4. Provenance: SWM-571.
 #[test]
 fn shim_metadata_stdout_round_trips_without_admission() -> TestResult {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let shim = root.path().join("cargo");
     std::os::unix::fs::symlink(smoke_binary(), &shim)?;
     let real = Command::new("rustup").args(["which", "cargo"]).output()?;
@@ -3228,7 +3066,6 @@ fn nested_gate_reuses_one_lease_and_streams_both_outputs() -> TestResult {
         .env_remove("IX_BUILD_REQUEST_ID")
         .env_remove("IX_BUILD_LEASE_STATE")
         .env_remove("IX_BUILD_LEASE")
-        .env_remove("LOCKED_BUILD_LEASE")
         .output()?;
     assert!(
         output.status.success(),
@@ -3295,122 +3132,5 @@ fn cancel_prints_group_gone_only_after_terminal_cancelled_state() -> TestResult 
     assert_eq!(harness.request(0)?["state"], "cancelled");
     assert!(!fixture_alive(&marker)?);
     assert_eq!(complete(&mut child)?.code(), Some(130));
-    Ok(())
-}
-
-/// Trace: FR-005-AC-4. Provenance: SWM-622.
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires IX_BUILD_COMPAT_BINARY pointing to a released ix-build binary"]
-fn mixed_version_writers_preserve_active_and_queued_commands() -> TestResult {
-    let released =
-        PathBuf::from(std::env::var_os("IX_BUILD_COMPAT_BINARY").ok_or("compat binary missing")?);
-    for coexisting in [false, true] {
-        for (first, second) in [
-            (released.clone(), smoke_binary()),
-            (smoke_binary(), released.clone()),
-        ] {
-            let harness = Harness::new(1, 120_000)?;
-            let start = |binary: &Path,
-                         marker: &Path,
-                         release: &Path|
-             -> Result<Child, Box<dyn std::error::Error>> {
-                Ok(Command::new(binary)
-                    .arg("--state")
-                    .arg(&harness.state)
-                    .arg("--config")
-                    .arg(&harness.config)
-                    .args(["run", "--owner", "fixture", "--ticket", "SWM-622", "--"])
-                    .arg(std::env::current_exe()?)
-                    .args(["--exact", "subprocess_fixture", "--ignored", "--nocapture"])
-                    .env("IX_BUILD_FIXTURE_MODE", "block")
-                    .env("IX_BUILD_FIXTURE_MARKER", marker)
-                    .env("IX_BUILD_FIXTURE_RELEASE", release)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::inherit())
-                    .spawn()?)
-            };
-            let marker1 = harness.root.path().join("first");
-            let release1 = harness.root.path().join("release-first");
-            let marker2 = harness.root.path().join("second");
-            let release2 = harness.root.path().join("release-second");
-            let mut child1 = start(&first, &marker1, &release1)?;
-            observed(|| marker1.exists());
-            if coexisting {
-                // Establish the already-deployed coexistence shape under its lock,
-                // using the real running writer's records rather than synthesized identities.
-                let lock = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(harness.state.join("lock"))?;
-                lock.lock()?;
-                let state = harness.persisted()?;
-                let requests: serde_json::Map<String, Value> = state["requests"]
-                    .as_array()
-                    .ok_or("requests absent")?
-                    .iter()
-                    .map(|r| Ok((r["id"].as_str().ok_or("id absent")?.to_owned(), json!([r]))))
-                    .collect::<Result<_, Box<dyn std::error::Error>>>()?;
-                let events: serde_json::Map<String, Value> = state["events"]
-                    .as_array()
-                    .ok_or("events absent")?
-                    .iter()
-                    .map(|e| {
-                        Ok((
-                            e["event_id"].as_str().ok_or("event id absent")?.to_owned(),
-                            json!([e]),
-                        ))
-                    })
-                    .collect::<Result<_, Box<dyn std::error::Error>>>()?;
-                fs::copy(
-                    harness.state.join("metrics.json"),
-                    harness.state.join("metrics-v2.json"),
-                )?;
-                fs::write(
-                    harness.state.join("state-v2.json"),
-                    serde_json::to_vec(&json!({
-                        "schema_version":1,"store_id":state["store_id"],"requests":requests,"events":events
-                    }))?,
-                )?;
-                fs::write(
-                    harness.state.join("coexistence.json"),
-                    serde_json::to_vec(&json!({
-                        "schema_version":1,"store_id":state["store_id"],"baseline_event_sequence":0
-                    }))?,
-                )?;
-                drop(lock);
-            }
-            let mut child2 = start(&second, &marker2, &release2)?;
-            observed(|| {
-                harness.report().is_ok_and(|report| {
-                    report["requests"].as_array().is_some_and(|rows| {
-                        rows.len() == 2
-                            && rows.iter().all(|row| {
-                                row["pid_namespace"].as_str().is_some()
-                                    && row["current_blocked_reasons"].as_array().is_some_and(
-                                        |reasons| {
-                                            reasons.iter().all(|reason| {
-                                                reason["reason"]
-                                                    != "legacy_worker_requires_reattach"
-                                            })
-                                        },
-                                    )
-                            })
-                    })
-                })
-            });
-            fs::write(&release1, "release")?;
-            assert!(complete(&mut child1)?.success());
-            observed(|| marker2.exists());
-            fs::write(&release2, "release")?;
-            assert!(complete(&mut child2)?.success());
-            let report = harness.report()?;
-            assert_eq!(report["used_units"], 0);
-            for request in report["requests"].as_array().ok_or("missing requests")? {
-                assert_eq!(request["state"], "succeeded", "{request}");
-                assert!(request["code"].is_null(), "{request}");
-            }
-        }
-    }
     Ok(())
 }

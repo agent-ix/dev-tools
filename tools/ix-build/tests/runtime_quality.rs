@@ -16,7 +16,6 @@ fn check_command(root: &Path) -> std::io::Result<Command> {
     command
         .env("HOME", root)
         .env("IX_BUILD_STATE", root.join("state"))
-        .env_remove("LOCKED_BUILD_STATE")
         .arg("check-install")
         .arg("--manifest")
         .arg(manifest);
@@ -27,11 +26,11 @@ fn check_command(root: &Path) -> std::io::Result<Command> {
 #[test]
 fn check_install_checks_environment_selected_store_and_reports_missing_binary()
 -> std::io::Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     std::fs::create_dir(root.path().join("state"))?;
     std::fs::write(
         root.path().join("state/state.json"),
-        br#"{"schema_version":2,"min_reader_version":99}"#,
+        br#"{"schema_version":4,"min_reader_version":99}"#,
     )?;
     let output = check_command(root.path())?.output()?;
     assert!(!output.status.success());
@@ -40,7 +39,8 @@ fn check_install_checks_environment_selected_store_and_reports_missing_binary()
         stdout.contains("mismatch ix-build live-store StoreVersion:"),
         "{stdout}"
     );
-    assert!(stdout.contains("min_reader_version=99 reader_version=3"));
+    assert!(stdout.contains("min_reader_version=99"), "{stdout}");
+    assert!(stdout.contains("ix-build reset"), "{stdout}");
     assert!(stdout.contains("mismatch ix-build process-images"));
     assert!(stdout.contains("ok true present"));
     Ok(())
@@ -50,15 +50,12 @@ fn check_install_checks_environment_selected_store_and_reports_missing_binary()
 #[test]
 fn cargo_cache_refusal_is_named_before_command_launch() -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let home = root.path().join("cargo-home");
     std::fs::create_dir(&home)?;
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500))?;
     let policy = root.path().join("policy.json");
-    std::fs::write(
-        &policy,
-        include_bytes!("../tests/fixtures/v0.3.9/policy.json"),
-    )?;
+    std::fs::write(&policy, include_bytes!("../policy.example.json"))?;
     let output = Command::new(env!("CARGO_BIN_EXE_ix-build"))
         .env("HOME", root.path())
         .env("CARGO_HOME", &home)
@@ -92,7 +89,7 @@ impl Drop for Parking {
 #[cfg(target_os = "linux")]
 fn check_install_reports_a_running_different_executable_image() -> std::io::Result<()> {
     use std::io::Write;
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let installed = root.path().join(".local/bin/ix-build");
     std::fs::create_dir_all(
         installed

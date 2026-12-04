@@ -22,7 +22,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: u64 = 1_048_576;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Intent {
     pub recorded: bool,
     pub captured: bool,
@@ -33,11 +33,10 @@ pub(crate) struct Intent {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Source {
     root: PathBuf,
-    #[serde(default)]
     manifest: Option<PathBuf>,
-    #[serde(default)]
     workspace_manifest: Option<PathBuf>,
     commit: String,
     main_ref: String,

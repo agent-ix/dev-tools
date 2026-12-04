@@ -318,6 +318,8 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
             "ix_build_state_dir_free_bytes",
             "ix_build_snapshot_size_bytes",
             "ix_build_export_error",
+            "ix_build_store_available",
+            "ix_build_admission_refusals_total",
             "ix_build_running_memory_headroom_ratio",
             "ix_build_queue_paused",
             "ix_build_queue_hold_age_seconds",
@@ -347,25 +349,6 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
         ),
         25.
     );
-    Ok(())
-}
-
-/// Trace: FR-015-AC-3, FR-015-AC-10
-#[test]
-fn telemetry_upgrades_stored_totals_without_reexporting_legacy_labels() -> Result<()> {
-    let previous = serde_json::json!({"telemetry":{"families":[{"name":"ix_build_identity_total","help":"old","kind":"counter","samples":[{"suffix":"","labels":{"class":"point","outcome":"cancelled","lane":"host_a:tooling:one","ticket":"PRIVATE","repo":"dev-tools","subcommand":"test"},"value":3}]}],"identities":["old tuple"],"lanes":["host_a:tooling:one"]},"store_id":"store","last_event_sequence":1});
-    let metrics: MetricsState = serde_json::from_value(previous)?;
-    let text = metrics.exposition(&state(vec![]), &policy()?, 0, 0)?;
-    assert_eq!(
-        sample(&text, "ix_build_builds_total", &[("outcome", "cancelled")]),
-        3.
-    );
-    assert_eq!(
-        sample(&text, "ix_build_identity_total", &[("outcome", "other")]),
-        3.
-    );
-    assert!(!text.contains("ticket="));
-    assert!(!text.contains("PRIVATE"));
     Ok(())
 }
 

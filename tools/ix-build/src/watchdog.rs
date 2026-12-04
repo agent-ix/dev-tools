@@ -439,14 +439,7 @@ pub(crate) fn observe_memory_sample(
             let contributions = sample
                 .contributors
                 .iter()
-                .map(|row| {
-                    format!(
-                        "{}:{}:{}",
-                        row.pid,
-                        row.bytes,
-                        row.metric.unwrap_or(sample.metric).as_str()
-                    )
-                })
+                .map(|row| format!("{}:{}:{}", row.pid, row.bytes, row.metric.as_str()))
                 .collect::<Vec<_>>()
                 .join(",");
             eprintln!(

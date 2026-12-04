@@ -505,7 +505,7 @@ fn smaller_fallback_sample_retains_its_metric_without_replacing_peak() -> Result
             contributors: vec![ProcessMemory {
                 pid: 17,
                 bytes: 1_048_576,
-                metric: Some(MemoryMetric::PssAnon),
+                metric: MemoryMetric::PssAnon,
             }],
         },
         2_097_152,
@@ -518,7 +518,7 @@ fn smaller_fallback_sample_retains_its_metric_without_replacing_peak() -> Result
             contributors: vec![ProcessMemory {
                 pid: 17,
                 bytes: 524_288,
-                metric: Some(MemoryMetric::RssAnon),
+                metric: MemoryMetric::RssAnon,
             }],
         },
         2_097_152,
@@ -536,7 +536,7 @@ fn smaller_fallback_sample_retains_its_metric_without_replacing_peak() -> Result
     assert_eq!(latest.bytes, 524_288);
     assert_eq!(latest.metric, MemoryMetric::Rss);
     assert_eq!(
-        latest.contributors.first().and_then(|row| row.metric),
+        latest.contributors.first().map(|row| row.metric),
         Some(MemoryMetric::RssAnon)
     );
     let wire = serde_json::to_value(latest)?;

@@ -15,7 +15,7 @@ fn submitted_worker_handoff_and_foreign_lifetime_lock_are_preserved() -> Result<
         let root = tempfile::tempdir()?;
         let store = store(root.path())?;
         let id = queued(&store)?;
-        let lease = spawn_worker_with(&store, &id, false, |_, lease| Ok(lease))?
+        let lease = spawn_worker_with(&store, &id, |_, lease| Ok(lease))?
             .ok_or_else(|| Error::new(ErrorCode::State, "fixture spawn refused"))?;
         let identity = ProcessIdentity {
             pid: i32::MAX as u32,
@@ -96,7 +96,7 @@ fn abandoned_submitted_worker_releases_queue_reservation() -> Result<()> {
             Ok(())
         })?;
         if layout != "no-claim" {
-            spawn_worker_with(&store, &id, false, |_, _| Ok(()))?;
+            spawn_worker_with(&store, &id, |_, _| Ok(()))?;
             if layout == "gone" {
                 let identity = ProcessIdentity {
                     pid: i32::MAX as u32,
@@ -128,7 +128,7 @@ fn abandoned_submitted_worker_releases_queue_reservation() -> Result<()> {
 
 /// Trace: FR-005-AC-4, FR-005-AC-7. Provenance: SWM-621.
 #[test]
-fn submitted_worker_startup_grace_and_live_legacy_are_preserved() -> Result<()> {
+fn submitted_worker_startup_grace_and_unclaimed_worker_are_preserved() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -136,7 +136,7 @@ fn submitted_worker_startup_grace_and_live_legacy_are_preserved() -> Result<()> 
         state.find_mut(&id)?.detached = true;
         Ok(())
     })?;
-    spawn_worker_with(&store, &id, false, |_, _| Ok(()))?;
+    spawn_worker_with(&store, &id, |_, _| Ok(()))?;
     recover(&store)?;
     assert_eq!(store.snapshot()?.0.find(&id)?.phase, Phase::Queued);
     let report = status(&store)?;
@@ -144,13 +144,7 @@ fn submitted_worker_startup_grace_and_live_legacy_are_preserved() -> Result<()> 
         report.requests[0].reason.as_deref(),
         Some("submitted_worker_not_registered")
     );
-    assert!(
-        report.requests[0]
-            .current_blocked_reasons
-            .iter()
-            .all(|reason| !reason.reason.contains("legacy"))
-    );
-    // A worker predating launch claims keeps its original recovery behavior.
+    // A worker without a launch claim keeps its recovery behavior.
     let identity = Processes::self_identity()?;
     store.transaction(|state, _| {
         let request = state.find_mut(&id)?;
@@ -215,110 +209,7 @@ fn birth_drift_preserves_registered_worker_and_fence() -> Result<()> {
     assert!(!registered_worker(&reused, &state.store_id, Some(&claim)));
     Ok(())
 }
-
-/// Trace: FR-005-AC-4. Provenance: SWM-622 revert.
-#[test]
-fn reverted_reader_admits_0328_and_0329_state_and_protocol_two_claims() -> Result<()> {
-    // Both releases use the same additive identity field and protocol-2 claim.
-    // Exercise full records, their coexistence projection, and an old writer's
-    // rewrite (ticks absent from canonical state but present in the sidecars).
-    for layout in ["full", "coexistence", "legacy-rewrite"] {
-        for class in crate::config::SUPPORTED_CLASSES {
-            let root = tempfile::tempdir()?;
-            let store = store(root.path())?;
-            let id = queued(&store)?;
-            let identity = Processes::self_identity()?;
-            store.transaction(|state, _| {
-                let request = state.find_mut(&id)?;
-                request.class = class.into();
-                request.detached = true;
-                request.completion_notification_command = Some("true".into());
-                request.worker = Some(identity.clone());
-                request.worker_generation = 1;
-                Ok(())
-            })?;
-            if layout != "full" {
-                store.begin_coexistence()?;
-            }
-            let (before, _) = store.snapshot()?;
-            let request_before = before.find(&id)?.clone();
-            let claim = crate::model::WorkerClaim {
-                protocol: 2,
-                store_id: before.store_id.clone(),
-                request_id: id.clone(),
-                generation: 1,
-                launcher: identity.clone(),
-                pid_namespace: crate::process::pid_namespace()?,
-                worker: None,
-            };
-            let mut wire = serde_json::to_value(&claim)?;
-            add_released_start_ticks(&mut wire);
-            let claim_path = store.path.join(format!("{}.launch.json", id.0));
-            std::fs::write(&claim_path, serde_json::to_vec(&wire)?)?;
-            // #112/#115 leave this sidecar in coexistence mode. Its extension
-            // must not change the legacy identity or authorize a second launch.
-            std::fs::write(
-                store.path.join(format!("{}.launch-v2.json", id.0)),
-                serde_json::to_vec(&wire)?,
-            )?;
-            for member in ["state.json", "state-v2.json"] {
-                let path = store.path.join(member);
-                if path.exists() && !(layout == "legacy-rewrite" && member == "state.json") {
-                    let mut wire: serde_json::Value =
-                        serde_json::from_slice(&std::fs::read(&path)?)?;
-                    add_released_start_ticks(&mut wire);
-                    std::fs::write(path, serde_json::to_vec(&wire)?)?;
-                }
-            }
-            let (loaded, _) = store.snapshot()?;
-            let loaded = loaded.find(&id)?;
-            assert_eq!(loaded.class, class, "{layout}");
-            assert_eq!(loaded.worker.as_ref(), Some(&identity), "{layout}");
-            assert!(loaded.detached, "{layout}");
-            assert_eq!(
-                loaded.completion_notification_command.as_deref(),
-                Some("true")
-            );
-            let fence = claim_spawned_worker(&store, &id, &identity, 1)?
-                .ok_or_else(|| Error::new(ErrorCode::State, "released claim refused"))?;
-            // A live worker holds this lock while the scheduler admits it.
-            let _lease = store
-                .try_lock_member(&format!("{}.spawn.lock", id.0))?
-                .ok_or_else(|| Error::new(ErrorCode::State, "fixture spawn lock busy"))?;
-            schedule_queue(&store)?;
-            let (admitted, _) = store.snapshot()?;
-            let admitted = admitted.find(&id)?;
-            assert_eq!(admitted.phase, Phase::Running, "{layout}/{class}");
-            assert!(fence.owns(admitted));
-            assert_eq!(admitted.enqueued_at_ms, request_before.enqueued_at_ms);
-            assert_eq!(admitted.enqueued_clock_ms, request_before.enqueued_clock_ms);
-            assert_eq!(admitted.worker_generation, 1);
-            assert!(claim_spawned_worker(&store, &id, &identity, 1)?.is_none());
-        }
-    }
-    Ok(())
-}
-
 // Construct the released wire extension without retaining the reverted type.
-fn add_released_start_ticks(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(fields) => {
-            if fields.contains_key("pid") && fields.contains_key("started_seconds") {
-                fields.insert("started_ticks".into(), 123_456.into());
-            }
-            for value in fields.values_mut() {
-                add_released_start_ticks(value);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                add_released_start_ticks(value);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Trace: FR-005-AC-1, FR-005-AC-4. Provenance: SWM-601.
 #[test]
 fn status_reports_max_wait_countdown_and_reservation_position() -> Result<()> {
@@ -411,15 +302,12 @@ fn status_reports_worker_readiness_until_matching_claim_is_registered() -> Resul
             assert_eq!(request.reason, None);
             assert!(request.current_blocked_reasons.is_empty());
         } else {
-            assert_eq!(
-                request.reason.as_deref(),
-                Some("legacy_worker_requires_reattach")
-            );
+            assert_eq!(request.reason.as_deref(), Some("worker_not_registered"));
             assert!(
                 request
                     .current_blocked_reasons
                     .iter()
-                    .any(|r| r.reason == "legacy_worker_requires_reattach")
+                    .any(|r| r.reason == "worker_not_registered")
             );
         }
     }
@@ -467,7 +355,6 @@ fn status_separates_current_policy_blocks_from_accumulated_history() -> Result<(
     );
     assert!(request.historical_blocked_reasons[0].seconds >= 70.0);
     assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
-    assert!(request.trace.blocked_reasons.is_empty());
     config.memory_reserve_bytes = 16_000_000_000;
     std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
     let report = status(&store)?;
@@ -520,7 +407,6 @@ fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<(
         .find(|r| r.request_id == running)
         .ok_or_else(|| Error::new(ErrorCode::State, "running fixture missing"))?;
     assert!(running_report.current_blocked_reasons.is_empty());
-    assert!(running_report.trace.blocked_reasons.is_empty());
     assert_eq!(running_report.reason, None);
     assert!(running_report.queue_hold.is_none());
     assert_eq!(
@@ -532,22 +418,21 @@ fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<(
         .iter()
         .find(|r| r.request_id == queued)
         .ok_or_else(|| Error::new(ErrorCode::State, "queued fixture missing"))?;
-    assert_eq!(waiter.reason.as_deref(), Some("install_drain"));
+    assert_eq!(waiter.reason.as_deref(), Some("queue_hold"));
     let json = serde_json::to_value(waiter)?;
     assert_eq!(json["queue_hold"]["holder"], hold.holder);
     assert_eq!(json["queue_hold"]["deadline_ms"], hold.deadline_ms);
     assert_eq!(json["queue_hold"]["reason"], hold.reason);
     assert!(
         waiter
-            .trace
-            .blocked_reasons
+            .current_blocked_reasons
             .iter()
-            .any(|b| b.reason == "install_drain" && b.seconds == 2.0)
+            .any(|b| b.reason == "queue_hold" && b.seconds == 2.0)
     );
-    assert_eq!(
-        serde_json::to_value(&waiter.trace.blocked_reasons)?,
-        serde_json::to_value(&waiter.current_blocked_reasons)?
-    );
+    // The row names current and historical blockers; the trace alias is not emitted.
+    assert!(json.get("blocked_reasons").is_none());
+    assert!(json.get("current_blocked_reasons").is_some());
+    assert!(json.get("historical_blocked_reasons").is_some());
     assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
     crate::queue::resume(&store)?;
     let resumed = status(&store)?;
@@ -555,7 +440,7 @@ fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<(
     assert!(resumed.requests.iter().all(|r| {
         r.current_blocked_reasons
             .iter()
-            .all(|b| b.reason != "install_drain")
+            .all(|b| b.reason != "queue_hold")
     }));
     Ok(())
 }
@@ -789,10 +674,9 @@ fn install_drain_holds_admission_without_reordering_or_cancelling_waiters() -> R
     let identity = Processes::self_identity()?;
     let mut leases = Vec::new();
     for id in [&first, &second] {
-        let (generation, lease) = spawn_worker_with(&store, id, false, |claim, lease| {
-            Ok((claim.generation, lease))
-        })?
-        .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
+        let (generation, lease) =
+            spawn_worker_with(&store, id, |claim, lease| Ok((claim.generation, lease)))?
+                .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
         claim_spawned_worker(&store, id, &identity, generation)?;
         leases.push(lease);
     }
@@ -1238,7 +1122,7 @@ fn three_hundred_launches_claim_before_spawn_and_wait_without_the_state_lock() -
     })?;
     let mut leases = Vec::new();
     for id in &ids {
-        let lease = spawn_worker_with(&store, id, false, |claim, lease| {
+        let lease = spawn_worker_with(&store, id, |claim, lease| {
             let (state, _) = store.snapshot()?;
             assert_eq!(state.find(id)?.worker_generation, claim.generation);
             assert_eq!(
@@ -1260,7 +1144,7 @@ fn three_hundred_launches_claim_before_spawn_and_wait_without_the_state_lock() -
     // A stuck state writer cannot block either a repeated launch attempt or status.
     for id in &ids {
         assert!(
-            spawn_worker_with(&store, id, false, |_, _| -> Result<()> {
+            spawn_worker_with(&store, id, |_, _| -> Result<()> {
                 panic!("duplicate worker fork")
             })?
             .is_none()
@@ -1367,17 +1251,15 @@ fn failed_fork_releases_launch_claim_and_fences_the_stale_child() -> Result<()> 
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
-    let failed = spawn_worker_with(&store, &id, false, |_, _| -> Result<()> {
+    let failed = spawn_worker_with(&store, &id, |_, _| -> Result<()> {
         Err(Error::new(ErrorCode::State, "injected fork failure"))
     });
     assert!(failed.is_err());
     let old = store
         .claim(&id)?
         .ok_or_else(|| Error::new(ErrorCode::State, "claim absent"))?;
-    let replacement = spawn_worker_with(&store, &id, false, |claim, lease| {
-        Ok((claim.generation, lease))
-    })?
-    .ok_or_else(|| Error::new(ErrorCode::State, "replacement missing"))?;
+    let replacement = spawn_worker_with(&store, &id, |claim, lease| Ok((claim.generation, lease)))?
+        .ok_or_else(|| Error::new(ErrorCode::State, "replacement missing"))?;
     assert_eq!(replacement.0, old.generation + 1);
     assert!(
         claim_spawned_worker(&store, &id, &Processes::self_identity()?, old.generation)?.is_none()
@@ -1397,7 +1279,7 @@ fn concurrent_waiters_claim_before_spawning_exactly_one_worker() -> Result<()> {
             .map(|_| {
                 scope.spawn(|| {
                     barrier.wait();
-                    spawn_worker_with(&store, &id, false, |claim, lease| {
+                    spawn_worker_with(&store, &id, |claim, lease| {
                         let state = store.snapshot()?.0;
                         assert_eq!(state.find(&id)?.worker_generation, claim.generation);
                         assert_eq!(
@@ -1428,10 +1310,9 @@ fn dead_registered_worker_cannot_be_admitted_from_its_stale_claim() -> Result<()
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
-    let (generation, lease) = spawn_worker_with(&store, &id, false, |claim, lease| {
-        Ok((claim.generation, lease))
-    })?
-    .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
+    let (generation, lease) =
+        spawn_worker_with(&store, &id, |claim, lease| Ok((claim.generation, lease)))?
+            .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
     claim_spawned_worker(&store, &id, &Processes::self_identity()?, generation)?;
     drop(lease);
     schedule_queue(&store)?;
@@ -1447,39 +1328,38 @@ fn queued_handoff_preserves_age_and_ids_and_never_replaces_running_workers() -> 
     let store = store(root.path())?;
     let running = queued(&store)?;
     let waiting = queued(&store)?;
-    let mut legacy_process = Command::new("/bin/sleep")
+    let mut unregistered_process = Command::new("/bin/sleep")
         .arg("30")
         .process_group(0)
         .spawn()?;
-    let group = legacy_process.id();
-    let legacy = ProcessIdentity {
+    let group = unregistered_process.id();
+    let unregistered = ProcessIdentity {
         pid: group,
         started_seconds: 1,
     };
-    let live_fence = claim_worker(&store, &running, &legacy)?
+    let live_fence = claim_worker(&store, &running, &unregistered)?
         .ok_or_else(|| Error::new(ErrorCode::State, "running claim missing"))?;
-    let old_fence = claim_worker(&store, &waiting, &legacy)?
+    let old_fence = claim_worker(&store, &waiting, &unregistered)?
         .ok_or_else(|| Error::new(ErrorCode::State, "queued claim missing"))?;
     store.transaction(|state, config| {
         grant_request(state, config, &running, now_ms()?, clock_ms()?)
     })?;
     let before = store.snapshot()?.0.find(&waiting)?.clone();
     assert!(
-        spawn_worker_with(&store, &waiting, false, |_, _| -> Result<()> {
-            panic!("legacy worker duplicated")
+        spawn_worker_with(&store, &waiting, |_, _| -> Result<()> {
+            panic!("unregistered worker duplicated")
         })?
         .is_none()
     );
     assert!(
-        spawn_worker_with(&store, &running, true, |_, _| -> Result<()> {
+        spawn_worker_with(&store, &running, |_, _| -> Result<()> {
             panic!("running worker replaced")
         })?
         .is_none()
     );
-    let (_claim, _lease) = spawn_worker_with(&store, &waiting, true, |claim, lease| {
-        Ok((claim.clone(), lease))
-    })?
-    .ok_or_else(|| Error::new(ErrorCode::State, "handoff missing"))?;
+    let (_claim, _lease) =
+        spawn_worker_with(&store, &waiting, |claim, lease| Ok((claim.clone(), lease)))?
+            .ok_or_else(|| Error::new(ErrorCode::State, "handoff missing"))?;
     let state = store.snapshot()?.0;
     let after = state.find(&waiting)?;
     assert_eq!(after.id, before.id);
@@ -1488,7 +1368,7 @@ fn queued_handoff_preserves_age_and_ids_and_never_replaces_running_workers() -> 
     assert!(!old_fence.owns(after));
     assert!(live_fence.owns(state.find(&running)?));
     assert_eq!(state.find(&running)?.phase, Phase::Running);
-    stop_child_group(&mut legacy_process)?;
+    stop_child_group(&mut unregistered_process)?;
     Ok(())
 }
 
@@ -1498,7 +1378,7 @@ fn foreign_pending_launch_cannot_be_spawned_or_registered_locally() -> Result<()
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
-    let generation = spawn_worker_with(&store, &id, false, |claim, _| Ok(claim.generation))?
+    let generation = spawn_worker_with(&store, &id, |claim, _| Ok(claim.generation))?
         .ok_or_else(|| Error::new(ErrorCode::State, "claim missing"))?;
     let mut claim = store
         .claim(&id)?
@@ -1506,10 +1386,7 @@ fn foreign_pending_launch_cannot_be_spawned_or_registered_locally() -> Result<()
     claim.pid_namespace = Some("pid:[hand-written-foreign]".into());
     store.write_claim(&claim)?;
     assert!(
-        spawn_worker_with(&store, &id, false, |_, _| -> Result<()> {
-            panic!("foreign fork")
-        })?
-        .is_none()
+        spawn_worker_with(&store, &id, |_, _| -> Result<()> { panic!("foreign fork") })?.is_none()
     );
     assert!(claim_spawned_worker(&store, &id, &Processes::self_identity()?, generation)?.is_none());
     assert_eq!(store.snapshot()?.0.find(&id)?.worker_generation, generation);
@@ -1757,7 +1634,7 @@ fn host_c_eight_point_three_gb_peak_survives_a_two_job_sixteen_gb_limit() -> Res
 
 /// Trace: FR-005-AC-4
 #[test]
-fn recovery_adopts_a_legacy_workerless_queued_request() -> Result<()> {
+fn recovery_adopts_a_workerless_queued_request() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -2096,6 +1973,7 @@ fn cancel_at_clock(store: &Store, id: &RequestId, clock: TestClock) -> Result<()
 }
 
 fn store(root: &Path) -> Result<Store> {
+    crate::writable::use_test_home(&root.join("home"));
     let mut policy: Config = serde_json::from_str(include_str!("../../policy.example.json"))?;
     policy.capacity_units = 1;
     policy.disk_path = root.to_owned();
@@ -2840,8 +2718,7 @@ fn lease_environment_uses_policy_values_and_scales_jobs_by_active_units() -> Res
         .env_remove("CARGO_BUILD_JOBS")
         .env_remove("RUST_TEST_THREADS")
         .env_remove("CARGO_INCREMENTAL")
-        .env_remove("IX_BUILD_LEASE")
-        .env_remove("LOCKED_BUILD_LEASE");
+        .env_remove("IX_BUILD_LEASE");
     let mut arguments = Vec::new();
     let prepared = prepare_build_environment(&policy, &mut arguments, None, None, 2);
     if let Some(value) = prepared.cargo_build_jobs_env {
@@ -3117,11 +2994,11 @@ fn memory_charge_uses_cargo_jobs_and_non_cargo_environment_is_capped_by_units() 
     request.command = make_command.to_vec();
     request.caller_cargo_build_jobs = Some("16".to_owned());
     request.caller_rust_test_threads = Some("12".to_owned());
-    request.memory_parallelism = Some(parallelism);
+    request.memory_parallelism = parallelism;
     request.memory_rust_test_threads = threads;
     request.memory_cargo_jobs = jobs;
     let mut arguments = request.command[1..].to_vec();
-    let environment = prepare_request_environment(&policy, &request, &mut arguments, 1);
+    let environment = prepare_request_environment(&policy, &request, &mut arguments);
     assert_eq!(environment.cargo_build_jobs_env.as_deref(), Some("1"));
     assert_eq!(environment.rust_test_threads_env.as_deref(), Some("1"));
     Ok(())
@@ -3314,11 +3191,10 @@ fn start_environment_uses_the_exact_job_count_reserved_by_its_memory_cap() -> Re
         &start_policy,
         &store.transaction(|state, _| Ok(state.find(&high_parallelism)?.clone()))?,
         &mut high_arguments,
-        16,
     );
     let mut low_arguments = vec!["build".to_owned()];
     let low_environment =
-        prepare_request_environment(&start_policy, &low_request, &mut low_arguments, 1);
+        prepare_request_environment(&start_policy, &low_request, &mut low_arguments);
     assert_eq!(high_environment.record.cargo_build_jobs, Some(16));
     assert_eq!(low_environment.record.cargo_build_jobs, Some(2));
     assert_eq!(
@@ -4399,31 +4275,6 @@ fn target_cleanup_is_blocked_only_by_a_lease_using_the_same_target() -> Result<(
     Ok(())
 }
 
-/// Provenance: SWM-446
-#[test]
-fn target_directory_never_reuses_legacy_targets_but_trims_them() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = store(root.path())?;
-    let mut policy: Config = serde_json::from_slice(&std::fs::read(&store.config_path)?)?;
-    let targets = root.path().join("targets");
-    policy.target_root = Some(targets.clone());
-    policy.max_bytes = Some(1);
-    std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
-    let id = queued(&store)?;
-    clear_caller_target_directory(&store, &id)?;
-    let request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
-    let legacy = targets.join(owner_target_key(&request.owner));
-    std::fs::create_dir_all(&legacy)?;
-    std::fs::write(legacy.join("artifact"), b"old")?;
-    let target = target_directory(&policy, &request, true)?;
-    assert_ne!(target.as_deref(), Some(legacy.as_path()));
-    finish_started_request(&store, &id)?;
-    cleanup_target(&store, &id)?;
-    assert!(!legacy.exists());
-    assert!(target.is_some_and(|path| path.is_dir()));
-    Ok(())
-}
-
 #[test]
 fn target_lifecycle_assigns_owner_directory_and_deletes_oversized_target() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -4580,51 +4431,27 @@ fn target_cleanup_treats_walk_bound_as_oversized_and_removes_symlink_tree() -> R
     Ok(())
 }
 
-/// Trace: FR-015-AC-10
+/// Trace: FR-015-AC-10, FR-005-AC-4
 #[test]
-fn legacy_embedded_metrics_field_is_ignored_without_breaking_state_decode() -> Result<()> {
+fn corrupt_metrics_ledger_is_rebaselined_and_admission_succeeds() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
-    let mut encoded = store.transaction(|state, _| Ok(serde_json::to_value(state)?))?;
-    let object = encoded
-        .as_object_mut()
-        .ok_or_else(|| Error::new(ErrorCode::State, "state JSON is not an object"))?;
-    object.insert("schema_version".into(), 1.into());
-    object.remove("min_reader_version");
-    object.insert(
-        "metrics".to_owned(),
-        serde_json::json!({
-            "builds": [
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-            ],
-            "queue_wait": [
-                {"buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "count": 0, "sum_ms": 0},
-                {"buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "count": 0, "sum_ms": 0},
-                {"buckets": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "count": 0, "sum_ms": 0}
-            ],
-            "blocked_millis": [0, 0, 0, 0, 0],
-            "active_block": null
-        }),
-    );
-    let decoded: crate::model::State = serde_json::from_value(encoded)?;
-    assert_eq!(decoded.schema_version, 1);
-    Ok(())
-}
-
-/// Trace: FR-015-AC-10
-#[test]
-fn corrupt_metrics_ledger_is_reported_without_replacing_history() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let store = store(root.path())?;
+    let first = queued(&store)?;
     std::fs::write(store.path.join("metrics.json"), "{broken")?;
-    assert!(queued(&store).is_err());
-    assert!(metrics(&store).is_err());
-    assert_eq!(
-        std::fs::read_to_string(store.path.join("metrics.json"))?,
-        "{broken"
+    let second = queued(&store)?;
+    store.transaction(|state, _| {
+        state.find(&first)?;
+        state.find(&second)?;
+        Ok(())
+    })?;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(
+            store.path.join("metrics.json")
+        )?)
+        .is_ok(),
+        "the ledger is rewritten valid"
     );
+    metrics(&store)?;
     Ok(())
 }
 
@@ -5073,7 +4900,7 @@ fn metric_outcome_lines(text: &str) -> Vec<String> {
 /// Trace: FR-015-AC-3, FR-015-AC-10
 /// Provenance: SWM-405
 #[test]
-fn missing_ledger_after_pruning_cannot_publish_a_counter_reset() -> Result<()> {
+fn missing_ledger_after_pruning_is_rebaselined_and_counted_not_refused() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -5085,11 +4912,15 @@ fn missing_ledger_after_pruning_cannot_publish_a_counter_reset() -> Result<()> {
     metrics_to_file(&store, &output)?;
     let before = std::fs::read(&output)?;
     std::fs::remove_file(&path)?;
-    assert!(metrics_to_file(&store, &output).is_err());
-    assert!(status(&store).is_err());
-    assert_eq!(std::fs::read(&output)?, before);
-    std::fs::write(&path, ledger)?;
-    assert!(metrics(&store)?.contains("outcome=\"cancelled\"} 1"));
+    // A lost ledger never stops the queue or the exporter; the loss is counted.
+    metrics_to_file(&store, &output)?;
+    assert!(status(&store).is_ok());
+    assert_ne!(std::fs::read(&output)?, before);
+    assert!(
+        std::fs::read_to_string(&output)?.contains("ledger_rebaselined"),
+        "rebaseline not counted"
+    );
+    let _ = ledger;
     Ok(())
 }
 
@@ -5151,14 +4982,13 @@ fn pending_live_launch_does_not_count_as_repaired_until_replacement_registers() 
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
-    let (generation, lease) = spawn_worker_with(&store, &id, false, |claim, lease| {
-        Ok((claim.generation, lease))
-    })?
-    .ok_or_else(|| Error::new(ErrorCode::State, "first claim absent"))?;
+    let (generation, lease) =
+        spawn_worker_with(&store, &id, |claim, lease| Ok((claim.generation, lease)))?
+            .ok_or_else(|| Error::new(ErrorCode::State, "first claim absent"))?;
     for _ in 0..2 {
         assert!(recover_with_processes(&store, || Processes::test_snapshot([]))?.contains(&id));
         assert!(
-            spawn_worker_with(&store, &id, false, |_, _| -> Result<()> {
+            spawn_worker_with(&store, &id, |_, _| -> Result<()> {
                 panic!("live launch duplicated")
             })?
             .is_none()
@@ -5170,10 +5000,9 @@ fn pending_live_launch_does_not_count_as_repaired_until_replacement_registers() 
     let identity = Processes::self_identity()?;
     assert!(claim_spawned_worker(&store, &id, &identity, generation)?.is_some());
     drop(lease);
-    let (generation, _lease) = spawn_worker_with(&store, &id, true, |claim, lease| {
-        Ok((claim.generation, lease))
-    })?
-    .ok_or_else(|| Error::new(ErrorCode::State, "replacement claim absent"))?;
+    let (generation, _lease) =
+        spawn_worker_with(&store, &id, |claim, lease| Ok((claim.generation, lease)))?
+            .ok_or_else(|| Error::new(ErrorCode::State, "replacement claim absent"))?;
     assert!(metrics(&store)?.contains("ix_build_recover_events_total{host=\"your-build-host\"} 0"));
     assert!(claim_spawned_worker(&store, &id, &identity, generation)?.is_some());
     assert!(claim_spawned_worker(&store, &id, &identity, generation)?.is_none());
@@ -5426,9 +5255,9 @@ fn plain_policy_edits_admit_the_same_queued_worker_and_preserve_running_leases()
             .memory_reserve_per_job_by_class
             .insert("block".into(), 1_250_000_000);
         policy.memory_limit_per_job_bytes = 8_000_000_000;
-        let legacy = store.path.join("policy.json");
-        std::fs::write(&legacy, serde_json::to_vec(&policy)?)?;
-        let store = Store::open(&store.path, &legacy)?;
+        let policy_file = store.path.join("policy.json");
+        std::fs::write(&policy_file, serde_json::to_vec(&policy)?)?;
+        let store = Store::open(&store.path, &policy_file)?;
         let running = enqueue(
             &store,
             "running",
@@ -5450,10 +5279,9 @@ fn plain_policy_edits_admit_the_same_queued_worker_and_preserve_running_leases()
         let identity = Processes::self_identity()?;
         let mut leases = Vec::new();
         for id in [&running, &waiting] {
-            let (generation, lease) = spawn_worker_with(&store, id, false, |claim, lease| {
-                Ok((claim.generation, lease))
-            })?
-            .ok_or_else(|| Error::new(ErrorCode::State, "missing worker claim"))?;
+            let (generation, lease) =
+                spawn_worker_with(&store, id, |claim, lease| Ok((claim.generation, lease)))?
+                    .ok_or_else(|| Error::new(ErrorCode::State, "missing worker claim"))?;
             claim_spawned_worker(&store, id, &identity, generation)?;
             leases.push(lease);
         }
@@ -5473,11 +5301,8 @@ fn plain_policy_edits_admit_the_same_queued_worker_and_preserve_running_leases()
             before.find(&waiting)?.reason.as_deref(),
             Some("memory_budget")
         );
-        let durable = root.path().join(".ix/ix-build/policy.json");
-        crate::writable::durable_policy(&durable, &store.path)?;
-        assert!(!std::fs::symlink_metadata(&durable)?.is_symlink());
-        assert_eq!(store.config_path, legacy);
-        // A plain editor write after migration, using the existing scheduler's
+        let durable = store.config_path.clone();
+        // A plain editor write, using the existing scheduler's
         // Store and worker claims rather than replacing or restarting either.
         if change_budget {
             policy.memory_budget_bytes = Some(10_000_000_000);
@@ -5590,7 +5415,7 @@ fn grant_recomputes_class_reservations_and_explicit_jobs_keep_four() -> Result<(
             );
             let mut args = r.command[1..].to_vec();
             assert_eq!(
-                prepare_request_environment(config, r, &mut args, 8)
+                prepare_request_environment(config, r, &mut args)
                     .record
                     .cargo_build_jobs,
                 r.memory_cargo_jobs
@@ -6070,10 +5895,9 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
     let identity = Processes::self_identity()?;
     let mut leases = Vec::new();
     for id in [&impossible, &small] {
-        let (generation, lease) = spawn_worker_with(&store, id, false, |claim, lease| {
-            Ok((claim.generation, lease))
-        })?
-        .ok_or_else(|| Error::new(ErrorCode::State, "missing backfill claim"))?;
+        let (generation, lease) =
+            spawn_worker_with(&store, id, |claim, lease| Ok((claim.generation, lease)))?
+                .ok_or_else(|| Error::new(ErrorCode::State, "missing backfill claim"))?;
         claim_spawned_worker(&store, id, &identity, generation)?;
         leases.push(lease);
     }
@@ -6508,7 +6332,7 @@ fn owner_status_and_metrics_expose_counts_ages_and_zero_samples() -> Result<()> 
 
 /// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-559.
 #[test]
-fn automatic_and_legacy_caps_obey_the_default_request_bound_with_numeric_refusals() -> Result<()> {
+fn automatic_and_fixed_caps_obey_the_default_request_bound_with_numeric_refusals() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -6534,12 +6358,12 @@ fn automatic_and_legacy_caps_obey_the_default_request_bound_with_numeric_refusal
         assert!(refuse_impossible_request(state, &config, &id, 100, 100)?);
         assert!(state.find(&id)?.phase.terminal());
         assert_eq!(state.find(&id)?.trace.lifecycle_state, "refused");
-        let mut legacy = state.find(&id)?.clone();
-        legacy.memory_cap_bytes = Some(52_000_000_000);
-        legacy.memory_parallelism = None;
-        assert!(admission_memory_cap(&legacy, &config, 1).is_err());
+        let mut fixed = state.find(&id)?.clone();
+        fixed.memory_cap_bytes = Some(52_000_000_000);
+        fixed.memory_limit_key = Some("request.memory_bytes".into());
+        assert!(admission_memory_cap(&fixed, &config, 1).is_err());
         config.max_request_memory = Some(52_000_000_000);
-        assert_eq!(admission_memory_cap(&legacy, &config, 1)?, 52_000_000_000);
+        assert_eq!(admission_memory_cap(&fixed, &config, 1)?, 52_000_000_000);
         Ok(())
     })?;
     Ok(())
@@ -6755,13 +6579,13 @@ fn memory_ceiling_fits_jobs_from_cli_environment_and_defaults_and_launches_them(
             let id = queued(&store)?;
             let mut request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
             request.command = command.clone();
-            request.memory_parallelism = Some(parallelism);
+            request.memory_parallelism = parallelism;
             request.memory_cargo_jobs = jobs;
             request.memory_rust_test_threads = threads;
             request.caller_cargo_build_jobs = env.map(str::to_owned);
             request.caller_rust_test_threads = Some("4".into());
             let mut arguments = command[1..].to_vec();
-            let prepared = prepare_request_environment(&config, &request, &mut arguments, 1);
+            let prepared = prepare_request_environment(&config, &request, &mut arguments);
             assert_eq!(prepared.cargo_build_jobs_env, Some(granted.to_string()));
             assert_eq!(prepared.rust_test_threads_env, Some(granted.to_string()));
             let mut launched = vec![command[0].clone()];
@@ -7005,9 +6829,8 @@ fn live_idle_impossible_heads_are_refused_and_automatic_jobs_fit_before_grant() 
         config.memory_limit_per_job_bytes = 16 * GB;
         config.cargo_build_jobs = Some(4);
         let request = state.find_mut(&head)?;
-        // A fixed legacy or explicit cap cannot be silently resized.
+        // A fixed or explicit cap cannot be silently resized.
         request.memory_cap_bytes = Some(64 * GB);
-        request.memory_parallelism = None;
         request.memory_limit_key = Some("request.memory_bytes".into());
         assert!(refuse_impossible_head(state, &config, 100, 100)?);
         let refused = state.find(&head)?;
@@ -7035,7 +6858,7 @@ fn live_idle_impossible_heads_are_refused_and_automatic_jobs_fit_before_grant() 
             "--".into(),
             "--test-threads=4".into(),
         ];
-        request.memory_parallelism = Some(4);
+        request.memory_parallelism = 4;
         assert!(!refuse_impossible_head(state, &config, 100, 100)?);
         grant_memory_fixture(state, &config, &next, 100, 100)?;
         let request = state.find(&next)?;
@@ -7115,7 +6938,7 @@ fn live_four_job_queue_drains_under_the_cap_sum_and_host_reserve() -> Result<()>
                 "--".into(),
                 "--test-threads=4".into(),
             ];
-            r.memory_parallelism = Some(4);
+            r.memory_parallelism = 4;
             r.memory_cap_bytes = Some(40 * GB);
         }
         let mut host = HostSample {

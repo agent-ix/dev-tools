@@ -83,6 +83,7 @@ pub(crate) fn publish(state: &Path, config: &Path, output: Option<&Path>) -> Res
             )
         });
     crate::telemetry::append_gauge(&mut text, "ix_build_export_error", &host, f64::from(failed));
+    append_store_health(&mut text, state, config, &host);
     if let Some(output) = output {
         crate::metrics::write_atomic(output, &text)?;
         if !failed
@@ -94,6 +95,43 @@ pub(crate) fn publish(state: &Path, config: &Path, output: Option<&Path>) -> Res
         }
     }
     Ok(text)
+}
+
+/// Report whether admission can use the store and how often it refused.
+fn append_store_health(text: &mut String, state: &Path, config: &Path, host: &str) {
+    const NAMES: [&str; 2] = [
+        "ix_build_store_available",
+        "ix_build_admission_refusals_total",
+    ];
+    *text = text
+        .lines()
+        .filter(|line| {
+            !NAMES.iter().any(|name| {
+                line.starts_with(name)
+                    || line.starts_with(&format!("# HELP {name} "))
+                    || line.starts_with(&format!("# TYPE {name} "))
+            })
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let store = crate::store::Store {
+        path: state.to_owned(),
+        config_path: config.to_owned(),
+    };
+    let health = store.health();
+    crate::telemetry::append_gauge(text, NAMES[0], host, f64::from(health.available));
+    text.push_str(&format!(
+        "# HELP {name} Admission requests refused because the store was unavailable.\n# TYPE {name} counter\n",
+        name = NAMES[1]
+    ));
+    let counts = store.refusal_counts();
+    for code in ["IB_STATE_UNAVAILABLE", "IB_STORE_VERSION"] {
+        text.push_str(&format!(
+            "{}{{host=\"{host}\",code=\"{code}\"}} {}\n",
+            NAMES[1],
+            counts.get(code).copied().unwrap_or(0)
+        ));
+    }
 }
 
 fn read_previous(path: &Path) -> Result<Option<String>> {
@@ -237,6 +275,44 @@ mod tests {
         )
         .map_err(|e| Error::new(ErrorCode::Io, e.to_string()))?;
         assert!(read_previous(&fifo).is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod store_health_tests {
+    use super::*;
+
+    /// Trace: FR-005-AC-4
+    #[test]
+    fn exporter_reports_store_availability_and_refusal_counts_by_code() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join("state");
+        std::fs::create_dir(&state)?;
+        std::fs::write(state.join("state.json"), b"{\"schema_version\":2}")?;
+        let policy = root.path().join("policy.json");
+        std::fs::write(
+            &policy,
+            serde_json::to_vec(&crate::config::Config::default())?,
+        )?;
+        let mut text = String::from(
+            "ix_build_store_available{host=\"stale\"} 1\nix_build_other{host=\"h\"} 1\n",
+        );
+        append_store_health(&mut text, &state, &policy, "h");
+        assert!(
+            text.contains("ix_build_store_available{host=\"h\"} 0"),
+            "{text}"
+        );
+        assert!(!text.contains("stale"), "{text}");
+        assert!(text.contains("ix_build_other{host=\"h\"} 1"));
+        for code in ["IB_STATE_UNAVAILABLE", "IB_STORE_VERSION"] {
+            assert!(
+                text.contains(&format!(
+                    "ix_build_admission_refusals_total{{host=\"h\",code=\"{code}\"}} 0"
+                )),
+                "{text}"
+            );
+        }
         Ok(())
     }
 }

@@ -32,7 +32,7 @@ type Labels = BTreeMap<String, String>;
 
 /// Measurements frozen in an event before its request can be pruned.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EventTelemetry {
     pub repo: String,
     pub subcommand: String,
@@ -96,28 +96,14 @@ impl EventTelemetry {
 }
 
 /// Compact durable event ledger; repositories and lanes have independent lifetime bounds.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Ledger {
     families: Vec<MetricFamily>,
-    #[serde(alias = "identities")]
     repos: BTreeSet<String>,
-    #[serde(default)]
-    format_version: Option<u32>,
     lanes: BTreeSet<String>,
     /// Admission wait stays until terminal reconciliation; bounded by active requests.
     admitted_wait_ms: BTreeMap<String, u64>,
-}
-impl Default for Ledger {
-    fn default() -> Self {
-        Self {
-            families: vec![],
-            repos: BTreeSet::new(),
-            lanes: BTreeSet::new(),
-            admitted_wait_ms: BTreeMap::new(),
-            format_version: Some(2),
-        }
-    }
 }
 fn labels(values: &[(&str, &str)]) -> Labels {
     values
@@ -154,85 +140,21 @@ fn bounded(value: &str) -> &str {
     }
 }
 impl Ledger {
-    pub(crate) fn legacy_gap(&mut self, count: u64) -> Result<()> {
-        add(self.family("ix_build_telemetry_dropped_total", "Unavailable new-version observations pruned by a legacy writer; legacy totals remain in metrics.json.", MetricKind::Counter), "", labels(&[("cause", "legacy_pruned_history")]), MetricValue::Integer(count))
+    /// Count events that can no longer be folded because the counter ledger was
+    /// missing, unreadable or behind the retained events.
+    pub(crate) fn rebaselined(&mut self, count: u64) -> Result<()> {
+        add(
+            self.family(
+                "ix_build_telemetry_dropped_total",
+                "Observations that could not be folded because the metrics ledger was rebaselined.",
+                MetricKind::Counter,
+            ),
+            "",
+            labels(&[("cause", "ledger_rebaselined")]),
+            MetricValue::Integer(count),
+        )
     }
 
-    // Upgrade stored counters once. Changed histogram boundaries start a new epoch.
-    // This preserves pruned lifetime totals without exporting retired families.
-    fn upgrade(&mut self) -> Result<()> {
-        if self.format_version == Some(2) {
-            return Ok(());
-        }
-        if self.format_version.is_some() {
-            return Err(Error::new(
-                ErrorCode::State,
-                "unsupported telemetry ledger format",
-            ));
-        }
-        let previous = std::mem::take(&mut self.families);
-        self.repos.clear();
-        for family in previous {
-            if matches!(family.kind, MetricKind::Histogram) {
-                continue;
-            }
-            for sample in family.samples {
-                let mut labels = sample.labels;
-                labels.remove("host");
-                if family.name == "ix_build_identity_total" {
-                    if let (Some(class), Some(outcome)) =
-                        (labels.get("class"), labels.get("outcome"))
-                    {
-                        let build_labels =
-                            crate::telemetry::labels(&[("class", class), ("outcome", outcome)]);
-                        add(
-                            self.family(
-                                "ix_build_builds_total",
-                                "Terminal attempts by class and outcome.",
-                                MetricKind::Counter,
-                            ),
-                            "",
-                            build_labels,
-                            sample.value.clone(),
-                        )?;
-                    }
-                    labels.remove("class");
-                    labels.remove("lane");
-                    labels.remove("ticket");
-                    if let Some(outcome) = labels.get_mut("outcome")
-                        && outcome != "ok"
-                        && outcome != "failed"
-                    {
-                        *outcome = "other".into();
-                    }
-                    if let Some(repo) = labels.get_mut("repo") {
-                        if self.repos.contains(repo) || self.repos.len() < MAX_REPOS {
-                            self.repos.insert(repo.clone());
-                        } else {
-                            *repo = "other".into();
-                        }
-                    }
-                } else if family.name == "ix_build_failures_total" {
-                    labels.retain(|key, _| key == "class" || key == "code");
-                }
-                let help = match family.name.as_str() {
-                    "ix_build_identity_total" => {
-                        "Terminal attempts by repository, subcommand and ok/failed/other outcome."
-                    }
-                    "ix_build_failures_total" => "Abnormal outcomes by stable diagnostic code.",
-                    _ => &family.help,
-                };
-                add(
-                    self.family(&family.name, help, family.kind),
-                    &sample.suffix,
-                    labels,
-                    sample.value,
-                )?;
-            }
-        }
-        self.format_version = Some(2);
-        Ok(())
-    }
     fn register_lane(&mut self, value: &str) -> String {
         if valid_lane(value) && (self.lanes.contains(value) || self.lanes.len() < MAX_LANES) {
             self.lanes.insert(value.into());
@@ -242,7 +164,6 @@ impl Ledger {
         }
     }
     pub(crate) fn observe(&mut self, event: &Event, pre_reboot_wait_ms: u64) -> Result<()> {
-        self.upgrade()?;
         self.register_lane(&event.owner);
         let system_name = match event.kind.as_str() {
             "supervisor_restart" => Some("ix_build_supervisor_restarts_total"),
@@ -485,9 +406,7 @@ impl Ledger {
         clock: u64,
         pre_reboot_wait_ms: &BTreeMap<String, u64>,
     ) -> Result<Vec<MetricFamily>> {
-        let mut normalized = self.clone();
-        normalized.upgrade()?;
-        let mut families = normalized.families;
+        let mut families = self.families.clone();
         for name in [
             "ix_build_supervisor_restarts_total",
             "ix_build_recover_events_total",

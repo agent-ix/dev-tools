@@ -8,7 +8,6 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,10 +22,6 @@ const NPM_SCOPE_REGISTRY: &str = "--@agent-ix:registry=https://registry.npmjs.or
 mod environment;
 #[path = "install/transaction.rs"]
 mod transaction;
-
-pub(crate) fn recover_transaction(store: &crate::store::Store) -> Result<()> {
-    transaction::recover(store)
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,7 +45,6 @@ struct ToolPin {
 #[serde(deny_unknown_fields)]
 struct InstalledRecord {
     schema_version: u32,
-    #[serde(alias = "locked_build_version")]
     ix_build_version: String,
     policy_path: PathBuf,
     cargo_shim: PathBuf,
@@ -64,7 +58,6 @@ pub(crate) fn install_tools(
     search_path: Option<&OsStr>,
     owner: &str,
     transfer_from: Option<&str>,
-    drain_timeout: Option<Duration>,
 ) -> Result<()> {
     if crate::build_info::DIRTY != "false" {
         return Err(Error::new(
@@ -74,15 +67,16 @@ pub(crate) fn install_tools(
     }
     let textfile_directory = std::cell::RefCell::new(None);
     let metrics_environment = std::cell::RefCell::new(String::new());
+    let shared = crate::writable::default_state(Some(home))?;
+    let policy = crate::writable::policy_path(Some(home))?;
     install_tools_owned(
         home,
         current_exe,
         search_path,
-        &crate::writable::shared_root()?,
+        &shared,
         owner,
         transfer_from,
         crate::build_info::COMMIT,
-        drain_timeout,
         Config::measured_default,
         || {
             let kache = resolve_tool_executable("kache", search_path, Some(home));
@@ -96,13 +90,11 @@ pub(crate) fn install_tools(
             Ok(())
         },
         || {
-            let shared = crate::writable::shared_root()?;
-            retire_legacy_monitoring(home)?;
             install_monitoring(
                 home,
                 &home.join(".local/bin/ix-build"),
                 &shared,
-                &shared.join("policy.json"),
+                &policy,
                 textfile_directory.borrow().as_deref().ok_or_else(|| {
                     Error::new(ErrorCode::State, "monitoring preflight result missing")
                 })?,
@@ -118,23 +110,7 @@ pub(crate) fn install_tools(
                 cfg!(target_os = "macos"),
             );
             write_if_changed(&metrics_path, body.as_bytes(), 0o644)?;
-            migrate_metric_file(textfile_directory.borrow().as_deref().ok_or_else(|| {
-                Error::new(ErrorCode::State, "monitoring preflight result missing")
-            })?)?;
             activate_monitoring(home)
-        },
-        |election, token| {
-            let shared = crate::writable::shared_root()?;
-            crate::scheduler::handoff(
-                &crate::store::Store {
-                    path: shared.clone(),
-                    config_path: shared.join("policy.json"),
-                },
-                &home.join(".local/bin/ix-build"),
-                election,
-                token,
-            )
-            .map(Some)
         },
     )
 }
@@ -155,17 +131,16 @@ fn install_tools_with_measurement(
         "fixture-rollout",
         None,
         "1111111111111111111111111111111111111111",
-        None,
         measure_policy,
         || Ok(()),
         || Ok(()),
-        |_, _| Ok(None),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Every step after the binary swap is idempotent; only the swap is journaled.
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
 /// Implements: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
+#[allow(clippy::too_many_arguments)]
 fn install_tools_owned(
     home: &Path,
     current_exe: &Path,
@@ -174,24 +149,10 @@ fn install_tools_owned(
     owner: &str,
     transfer_from: Option<&str>,
     source: &str,
-    drain_timeout: Option<Duration>,
     measure_policy: impl FnOnce() -> Result<Config>,
     prepare: impl FnOnce() -> Result<()>,
     finish: impl FnOnce() -> Result<()>,
-    resume: impl FnOnce(std::fs::File, &str) -> Result<Option<std::process::Child>>,
 ) -> Result<()> {
-    crate::writable::migrate_namespace(&home.join(".ix/ix-build"), &home.join(".ix/locked-build"))?;
-    let legacy_shared = crate::writable::legacy_shared_path();
-    if shared
-        == legacy_shared
-            .canonicalize()
-            .unwrap_or_else(|_| legacy_shared.clone())
-    {
-        crate::writable::migrate_namespace(
-            &legacy_shared.with_file_name(format!("ix-build-{}", nix::unistd::geteuid())),
-            &legacy_shared,
-        )?;
-    }
     let provenance = crate::provenance::InstallGuard::acquire(
         home,
         owner,
@@ -209,101 +170,30 @@ fn install_tools_owned(
         )
     })?;
     std::fs::create_dir_all(installed_bin_dir)?;
-    let config_dir = crate::writable::validated_host_root(Some(home))?;
+    let config_dir = crate::writable::host_root(Some(home))?;
+    let policy_path = config_dir.join("policy.json");
     let shared = crate::writable::private_directory(shared)?;
-    crate::policy::refuse_divergence(&shared.join("policy.json"), &config_dir.join("policy.json"))?;
-    for legacy in [
-        ".config/locked-build/policy.json",
-        ".config/ix-build/policy.json",
-    ] {
-        crate::policy::refuse_divergence(&shared.join("policy.json"), &home.join(legacy))?;
-    }
-    let policy_limit = [
-        shared.join("policy.json"),
-        config_dir.join("policy.json"),
-        home.join(".config/locked-build/policy.json"),
-        home.join(".config/ix-build/policy.json"),
-    ]
-    .iter()
-    .find(|path| path.exists())
-    .map(|path| Config::read(path))
-    .transpose()?
-    .unwrap_or_default()
-    .install_drain_timeout_ms;
-    let drain_timeout = Some(
-        drain_timeout
-            .unwrap_or(Duration::from_secs(30))
-            .min(Duration::from_millis(policy_limit)),
-    );
-    let first_rename = first_rename_required(home, &shared)?;
-    let existing = crate::store::Store {
+    let store = crate::store::Store {
         path: shared.clone(),
-        config_path: shared.join("policy.json"),
+        config_path: policy_path.clone(),
     };
-    if shared.join("state.json").exists() && (first_rename || existing.coexisting()?) {
-        prepare()?;
-        return install_live_rename(
-            home,
-            current_exe,
-            &shared,
-            provenance,
-            manifest,
-            drain_timeout,
-            finish,
-        );
-    }
-    let checked = transaction::Checked::new(home, &shared)?;
-    let preflight = || -> Result<Option<Config>> {
-        prepare()?;
-        if !shared.join("policy.json").exists()
-            && !config_dir.join("policy.json").exists()
-            && !home.join(".config/ix-build/policy.json").exists()
-            && !home.join(".config/locked-build/policy.json").exists()
-        {
-            Ok(Some(measure_policy()?))
-        } else {
-            Ok(None)
-        }
+    let checked = transaction::Checked::new(store.clone())?;
+    // Package installation and discovery cannot hold the publication locks.
+    prepare()?;
+    let measured_policy = if policy_path.exists() {
+        None
+    } else {
+        Some(measure_policy()?)
     };
-    // Package installation and discovery cannot freeze admission while draining.
-    let measured_policy = preflight()?;
-    // Compatible readers share the same store and lock inodes. Executing Unix
-    // images survive atomic replacement; neither workers nor the elected
-    // scheduler need to exit before publication.
-    let idle = checked.share(drain_timeout)?;
-    let swapped = idle.swap(current_exe, &installed_path)?;
-    // Temporary compatibility command; removed once all lanes confirm migration.
-    install_symlink(&installed_path, &home.join(".local/bin/locked-build"))?;
-    crate::store::Store {
-        path: shared.clone(),
-        config_path: shared.join("policy.json"),
-    }
-    .publish_service_binary(&installed_path)?;
+    let locked = checked.lock()?;
+    let swapped = locked.swap(current_exe, &installed_path)?;
+    store.publish_service_binary(&installed_path)?;
     crate::writable::install_host_namespace(&shared)?;
     let data_dir = home.join(".local/share/dev-tools");
     let shim_dir = home.join(".local/lib/ix-build/shims");
     create_private_dir(&config_dir)?;
     create_private_dir(&data_dir)?;
     create_private_dir(&shim_dir)?;
-
-    let host_policy = config_dir.join("policy.json");
-    for path in [
-        home.join(".config/locked-build/policy.json"),
-        home.join(".config/ix-build/policy.json"),
-        host_policy.clone(),
-        shared.join("policy.json"),
-    ] {
-        migrate_memory_fields(&path)?;
-    }
-    for legacy in [
-        ".config/locked-build/policy.json",
-        ".config/ix-build/policy.json",
-    ] {
-        let legacy = home.join(legacy);
-        let preserve = shared.join("state.json").exists() && legacy.try_exists()?;
-        migrate_policy(&legacy, &host_policy, preserve)?;
-    }
-    let policy_path = crate::writable::durable_policy(&host_policy, &shared)?;
     if !policy_path.exists() {
         let mut policy = measured_policy.ok_or_else(|| {
             Error::new(
@@ -319,22 +209,6 @@ fn install_tools_owned(
         crate::writable::publish_file(&policy_path, &serde_json::to_vec_pretty(&policy)?, false)?;
     }
     Config::read(&policy_path)?;
-    // Old workers still open the shared path; point it at the durable file.
-    let shared_policy = shared.join("policy.json");
-    if std::fs::read_link(&shared_policy).ok().as_deref() != Some(policy_path.as_path()) {
-        if shared_policy.exists() && std::fs::read(&shared_policy)? != std::fs::read(&policy_path)?
-        {
-            crate::writable::publish_file(
-                &shared.join("policy.before-host-migration.json"),
-                &std::fs::read(&shared_policy)?,
-                false,
-            )?;
-        }
-        let next = shared.join(format!(".policy-alias-{}.next", crate::store::random_id()?));
-        symlink(&policy_path, &next)?;
-        std::fs::rename(next, &shared_policy)?;
-    }
-    crate::writable::shared_state(&config_dir.join("state"), &shared)?;
 
     let shim_path = shim_dir.join("cargo");
     install_symlink(&installed_path, &shim_path)?;
@@ -367,452 +241,16 @@ fn install_tools_owned(
             ));
         }
         finish()?;
-        crate::policy::baseline(&shared, &shared.join("policy.json"), "install")?;
-        crate::store::Store {
-            path: shared.clone(),
-            config_path: shared.join("policy.json"),
-        }
-        .write_atomic("rename-ix-build", b"1\n")?;
+        crate::policy::baseline(&store, "install")?;
         provenance.publish()
     })?;
-    verified.resume(resume)?;
+    verified.commit()?;
 
     println!("installed ix-build {}", env!("CARGO_PKG_VERSION"));
     println!("policy: {}", policy_path.display());
     println!("cargo shim: {}", shim_path.display());
     println!("binary: {}", installed_path.display());
     println!("version record: {}", record_path.display());
-    Ok(())
-}
-
-fn first_rename_required(home: &Path, shared: &Path) -> Result<bool> {
-    match std::fs::read(shared.join("rename-ix-build")) {
-        Ok(bytes) if bytes == b"1\n" => Ok(false),
-        Ok(_) => Err(Error::new(
-            ErrorCode::State,
-            "unknown rename migration marker; preserving installation",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(home
-            .join(".local/bin/locked-build")
-            .symlink_metadata()
-            .is_ok()
-            || home.join(".ix/locked-build").exists()
-            || shared
-                == crate::writable::legacy_shared_path()
-                    .canonicalize()
-                    .unwrap_or_default()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn install_live_rename(
-    home: &Path,
-    source: &Path,
-    shared: &Path,
-    provenance: crate::provenance::InstallGuard,
-    manifest: ToolManifest,
-    timeout: Option<Duration>,
-    finish: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    // Alias publication neither moves the store nor hands off its scheduler.
-    // Only exclude short state writers while publishing the compatible view.
-    let ready = transaction::Checked::new(home, shared)?.share(timeout)?;
-    let bytes = std::fs::read(shared.join("state.json"))?;
-    crate::store::check_state_header(&bytes, 3)?;
-    let state: crate::model::State = crate::record::from_slice(&bytes)?;
-    let original_policy = state.config_path.canonicalize()?;
-    Config::read(&original_policy)?;
-    let installed = home.join(".local/bin/ix-build");
-    let store = crate::store::Store {
-        path: shared.to_owned(),
-        config_path: original_policy.clone(),
-    };
-    // This additive store capability must survive installer rollback/crash:
-    // a caller can observe the replacement as soon as its name is published.
-    store.begin_coexistence()?;
-    // Like coexistence metadata, relocation is additive before binary
-    // publication: rollback must not rewind a subsequent live policy edit.
-    let config_dir = crate::writable::validated_host_root(Some(home))?;
-    create_private_dir(&config_dir)?;
-    if !shared.join("policy.json").try_exists()? {
-        crate::writable::install_alias(&shared.join("policy.json"), &original_policy)?;
-    }
-    let policy = crate::writable::durable_policy(&config_dir.join("policy.json"), shared)?;
-    let shared_policy = shared.join("policy.json");
-    if shared_policy.canonicalize()? != policy.canonicalize()? {
-        if std::fs::read(&shared_policy)? != std::fs::read(&policy)? {
-            crate::writable::publish_file(
-                &shared.join("policy.before-host-migration.json"),
-                &std::fs::read(&shared_policy)?,
-                false,
-            )?;
-        }
-        let next = shared.join(format!(".policy-alias-{}.next", crate::store::random_id()?));
-        symlink(policy.canonicalize()?, &next)?;
-        std::fs::rename(next, &shared_policy)?;
-        std::fs::File::open(shared)?.sync_all()?;
-    }
-    let swapped = ready.swap(source, &installed)?;
-    install_symlink(&installed, &home.join(".local/bin/locked-build"))?;
-    store.publish_service_binary(&installed)?;
-    crate::writable::install_host_namespace(shared)?;
-    crate::writable::shared_state(&config_dir.join("state"), shared)?;
-    let shim_dir = home.join(".local/lib/ix-build/shims");
-    create_private_dir(&shim_dir)?;
-    let shim = shim_dir.join("cargo");
-    install_symlink(&installed, &shim)?;
-    let data = home.join(".local/share/dev-tools");
-    create_private_dir(&data)?;
-    write_if_changed(
-        &data.join("installed.json"),
-        &serde_json::to_vec_pretty(&InstalledRecord {
-            schema_version: MANIFEST_VERSION,
-            ix_build_version: env!("CARGO_PKG_VERSION").into(),
-            policy_path: policy,
-            cargo_shim: shim,
-            pinned_tools: manifest.tools,
-        })?,
-        0o600,
-    )?;
-    let path_line = format!(
-        "export PATH=\"{}:$HOME/.local/bin:$PATH\"",
-        shell_quote_path(&shim_dir)
-    );
-    for profile in [".profile", ".bashrc", ".zshrc"] {
-        ensure_profile_line(&home.join(profile), &path_line)?;
-    }
-    let verified = swapped.verify(|| {
-        if crate::provenance::artifact_hash(&installed)? != provenance.record.artifact_sha256 {
-            return Err(Error::new(
-                ErrorCode::Configuration,
-                "installed artifact changed",
-            ));
-        }
-        finish()?;
-        store.write_atomic("rename-ix-build", b"1\n")?;
-        provenance.publish()
-    })?;
-    verified.resume(|_, _| {
-        Err(Error::new(
-            ErrorCode::State,
-            "live rename must retain the scheduler",
-        ))
-    })?;
-    println!(
-        "installed ix-build {}; shared legacy store retained",
-        env!("CARGO_PKG_VERSION")
-    );
-    Ok(())
-}
-
-/// Admission is held independently of state writes, so workers can finish and
-/// callers can enqueue while installation waits. Dropping either file releases
-/// its OS lock, including on error or process exit. Never unlink lock files.
-/// Provenance: SWM-429. Trace: FR-011-AC-7, FR-005-AC-4
-struct InstallHold {
-    admission: Option<std::fs::File>,
-    state: Option<std::fs::File>,
-    election: Option<std::fs::File>,
-    durable: Option<(PathBuf, String)>,
-    deadline: Option<u64>,
-    signals: Option<DrainSignals>,
-}
-
-struct DrainSignals {
-    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    registrations: Vec<signal_hook::SigId>,
-}
-
-#[cfg(test)]
-impl DrainSignals {
-    fn new() -> Result<Self> {
-        let mut signals = Self {
-            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            registrations: Vec::new(),
-        };
-        for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-            signals.registrations.push(signal_hook::flag::register(
-                signal,
-                signals.cancelled.clone(),
-            )?);
-        }
-        Ok(signals)
-    }
-}
-
-impl Drop for DrainSignals {
-    fn drop(&mut self) {
-        for id in self.registrations.drain(..) {
-            signal_hook::low_level::unregister(id);
-        }
-    }
-}
-
-fn drain_aborted() -> Error {
-    Error::new(
-        ErrorCode::Configuration,
-        "drain aborted, retry in a quiet window (drain timed out or interrupted)",
-    )
-}
-
-impl InstallHold {
-    fn check(&self) -> Result<()> {
-        let expired = match self.deadline {
-            Some(deadline) => crate::runtime::now_ms()? >= deadline,
-            None => false,
-        };
-        if expired
-            || self
-                .signals
-                .as_ref()
-                .is_some_and(|signals| signals.cancelled.load(std::sync::atomic::Ordering::Relaxed))
-        {
-            return Err(drain_aborted());
-        }
-        Ok(())
-    }
-    fn open(&mut self) -> Result<()> {
-        if let Some((path, id)) = self.durable.as_ref() {
-            crate::queue::resume_locked(
-                &crate::store::Store {
-                    path: path.clone(),
-                    config_path: path.join("policy.json"),
-                },
-                Some(id),
-            )?;
-        }
-        self.durable = None;
-        Ok(())
-    }
-}
-
-impl Drop for InstallHold {
-    /// Implements: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-575.
-    fn drop(&mut self) {
-        // Closing alone can retain a flock in a copy inherited by a concurrent
-        // fork until exec. Release these locks on the shared description now.
-        if let Some(state) = self.state.take() {
-            let _ = state.unlock();
-        }
-        if let Some((path, id)) = self.durable.take() {
-            let store = crate::store::Store {
-                config_path: path.join("policy.json"),
-                path,
-            };
-            if let Err(error) = crate::queue::resume_locked(&store, Some(&id)) {
-                eprintln!(
-                    "install drain resume failed: {error}; use queue resume after repairing state"
-                );
-            }
-        }
-        if let Some(admission) = self.admission.take() {
-            let _ = admission.unlock();
-        }
-    }
-}
-
-#[cfg(test)]
-fn begin_hold(shared: &Path, drain_timeout: Option<Duration>) -> Result<InstallHold> {
-    let store = crate::store::Store {
-        path: shared.to_path_buf(),
-        config_path: shared.join("policy.json"),
-    };
-    let started = Instant::now();
-    let policy_limit = if store.config_path.exists() {
-        Config::read(&store.config_path)?.install_drain_timeout_ms
-    } else {
-        Config::default().install_drain_timeout_ms
-    };
-    let timeout = drain_timeout
-        .unwrap_or(Duration::from_secs(5))
-        .min(Duration::from_millis(policy_limit));
-    let deadline = crate::runtime::now_ms()?
-        .saturating_add(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
-    let signals = DrainSignals::new()?;
-    let hold = {
-        loop {
-            if signals.cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                || started.elapsed() >= timeout
-            {
-                return Err(drain_aborted());
-            }
-            if let Some(hold) = store.try_lock_member("admission.lock")? {
-                break Some(hold);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    // Construct cleanup ownership immediately after persistence. Any later
-    // returned error resumes the exact hold created by this installation.
-    let durable = {
-        let durable = crate::queue::pause_until_locked(&store, "install_drain", deadline)?;
-        Some((shared.to_path_buf(), durable.id))
-    };
-    let guard = InstallHold {
-        admission: hold,
-        state: None,
-        election: None,
-        durable,
-        deadline: Some(deadline),
-        signals: Some(signals),
-    };
-    Ok(guard)
-}
-
-#[cfg(test)]
-fn install_admission_hold(shared: &Path, drain_timeout: Option<Duration>) -> Result<InstallHold> {
-    wait_idle(begin_hold(shared, drain_timeout)?, shared, drain_timeout)
-}
-
-#[cfg(test)]
-fn wait_idle(
-    mut guard: InstallHold,
-    shared: &Path,
-    drain_timeout: Option<Duration>,
-) -> Result<InstallHold> {
-    let store = crate::store::Store {
-        path: shared.to_path_buf(),
-        config_path: shared.join("policy.json"),
-    };
-    guard.election = {
-        loop {
-            guard.check()?;
-            if let Some(election) = store.try_lock_member("scheduler.lock")? {
-                break Some(election);
-            }
-            let protocol = std::fs::read(shared.join("scheduler.lock"))?;
-            if drain_timeout.is_some()
-                && protocol.get(12..) != Some(crate::scheduler::DRAIN_PROTOCOL)
-            {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "active scheduler does not support install drain; bootstrap with an empty-queue installation",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    loop {
-        guard.check()?;
-        if let Some(state_lock) = store.try_lock_member("lock")? {
-            let busy = match std::fs::read(shared.join("state.json")) {
-                Ok(bytes) => {
-                    crate::store::check_state_header(&bytes, 3)?;
-                    let state: crate::model::State = crate::record::from_slice(&bytes)?;
-                    let mut busy = false;
-                    for request in &state.requests {
-                        if request.phase.terminal() {
-                            continue;
-                        }
-                        if drain_timeout.is_none() || request.phase != crate::model::Phase::Queued {
-                            busy = true;
-                            continue;
-                        }
-                        if store
-                            .try_lock_member(&format!("{}.spawn.lock", request.id.0))?
-                            .is_none()
-                        {
-                            let supported = store.claim(&request.id)?.is_some_and(|claim| {
-                                claim.protocol == 2
-                                    && claim.store_id == state.store_id
-                                    && claim.request_id == request.id
-                                    && claim.generation == request.worker_generation
-                            });
-                            if !supported {
-                                return Err(Error::new(
-                                    ErrorCode::Configuration,
-                                    "queued supervisor does not support install drain; bootstrap with an empty-queue installation",
-                                ));
-                            }
-                            busy |= store
-                                .claim(&request.id)?
-                                .is_some_and(|claim| claim.worker.is_some());
-                        }
-                    }
-                    busy
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            if !busy {
-                guard.state = Some(state_lock);
-                return Ok(guard);
-            }
-            if drain_timeout.is_none() {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "drain queued and running leases before install-tools, or use --drain; run installation outside an admitted lease",
-                ));
-            }
-            // Running supervisors need the state lock to checkpoint completion.
-            drop(state_lock);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Implements: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
-fn migrate_policy(old: &Path, new: &Path, preserve_readers: bool) -> Result<()> {
-    if !old.try_exists()? {
-        return Ok(());
-    }
-    // Validate before moving; never measure over hand-tuned host settings.
-    Config::read(old)?;
-    if new.try_exists()? {
-        if std::fs::read(old)? != std::fs::read(new)? {
-            return Err(Error::new(
-                ErrorCode::Configuration,
-                "both old and new policies exist and differ; preserving both",
-            ));
-        }
-    } else {
-        // Exclusive creation refuses to overwrite a concurrently installed policy.
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(new)?;
-        file.write_all(&std::fs::read(old)?)?;
-        file.sync_all()?;
-    }
-    if preserve_readers {
-        // Readers do not take the publication lock. Replace the name atomically;
-        // unlinking it first would expose a missing policy to running workers.
-        if let Some(parent) = new.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-        install_symlink(new, old)?;
-        if let Some(parent) = old.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
-        }
-    } else {
-        std::fs::remove_file(old)?;
-    }
-    Ok(())
-}
-
-fn migrate_memory_fields(path: &Path) -> Result<()> {
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let path = path.canonicalize()?;
-    let before = std::fs::read(&path)?;
-    let mut policy: serde_json::Value = serde_json::from_slice(&before)?;
-    if !crate::config::normalize_memory_fields(&mut policy)? {
-        return Ok(());
-    }
-    let validated: Config = serde_json::from_value(policy.clone())?;
-    validated.validate()?;
-    let backup = path.with_file_name("policy.before-memory-split.json");
-    if !crate::writable::publish_file(&backup, &before, false)? && std::fs::read(&backup)? != before
-    {
-        return Err(Error::new(
-            ErrorCode::Configuration,
-            "memory-policy migration backup conflicts; preserving policy",
-        ));
-    }
-    crate::writable::publish_file(&path, &serde_json::to_vec_pretty(&policy)?, true)?;
     Ok(())
 }
 
@@ -866,7 +304,10 @@ pub(crate) fn check_install(manifest_path: Option<&Path>, state: Option<&Path>) 
     };
     let mut mismatches = 0_u32;
     let override_state = std::env::var_os("IX_BUILD_STATE").map(PathBuf::from);
-    let state = crate::writable::state_path(state.or(override_state.as_deref()))?;
+    let state = crate::writable::state_path(
+        state.or(override_state.as_deref()),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )?;
     match runtime_check::store_header(&state) {
         Ok(()) => println!(
             "ok ix-build live-store reader_version={}",
@@ -879,7 +320,7 @@ pub(crate) fn check_install(manifest_path: Option<&Path>, state: Option<&Path>) 
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = &home {
-        let root = crate::writable::validated_host_root(Some(home))?;
+        let root = crate::writable::host_root(Some(home))?;
         if root.join("state").exists() || root.join("policy.json").exists() {
             Config::read(&root.join("policy.json"))?;
         }
@@ -1117,7 +558,6 @@ fn install_symlink(target: &Path, link: &Path) -> Result<()> {
 
 fn ensure_profile_line(path: &Path, line: &str) -> Result<()> {
     let current = std::fs::read_to_string(path).unwrap_or_default();
-    let current = current.replace(".local/lib/locked-build/shims", ".local/lib/ix-build/shims");
     if current.lines().any(|existing| existing == line) {
         return write_if_changed(path, current.as_bytes(), 0o600);
     }
@@ -1137,64 +577,15 @@ fn shell_quote_path(path: &Path) -> String {
 }
 
 #[cfg(test)]
-#[path = "install/drain_tests.rs"]
-mod drain_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
-    // Policy/migration tests compare artifact bytes and never execute them.
+    // Install tests compare artifact bytes and never execute them.
     // Keep hashing/copying independent of the debug test executable's size.
     fn fixture_artifact(root: &Path) -> Result<PathBuf> {
         let artifact = root.join("candidate");
         std::fs::write(&artifact, b"candidate artifact\n")?;
         Ok(artifact)
-    }
-
-    /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-431.
-    #[test]
-    fn host_install_migrates_legacy_policy_profile_and_compatibility_command() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let home = root.path().join("home");
-        let old = crate::writable::private_directory(&root.path().join("old-host"))?;
-        std::fs::create_dir_all(home.join(".ix"))?;
-        // Use a real directory, as on hosts installed before the rename.
-        std::fs::rename(&old, home.join(".ix/locked-build"))?;
-        let old = home.join(".ix/locked-build");
-        std::fs::write(old.join("policy.json"), br#"{"host":"test-host","capacity_units":4,"maximum_units":4,"cargo_build_jobs":4,"rust_test_threads":4}"#)?;
-        std::fs::write(
-            home.join(".zshrc"),
-            format!(
-                "export PATH=\"{}:$HOME/.local/bin:$PATH\"\n",
-                home.join(".local/lib/locked-build/shims").display()
-            ),
-        )?;
-        let shared = root.path().join("shared");
-        let source = fixture_artifact(root.path())?;
-        install_tools_with_measurement(&home, &source, None, &shared, || {
-            Err(Error::new(
-                ErrorCode::State,
-                "existing policy must be preserved",
-            ))
-        })?;
-        assert_eq!(
-            home.join(".ix/ix-build").canonicalize()?,
-            old.canonicalize()?
-        );
-        assert_eq!(
-            std::fs::read_link(home.join(".local/bin/locked-build"))?,
-            home.join(".local/bin/ix-build").canonicalize()?
-        );
-        assert_eq!(
-            Config::read(&shared.join("policy.json"))?.cargo_build_jobs,
-            Some(4)
-        );
-        let profile = std::fs::read_to_string(home.join(".zshrc"))?;
-        assert!(!profile.contains(".local/lib/locked-build/shims"));
-        assert_eq!(profile.lines().count(), 1);
-        assert!(profile.contains(".local/lib/ix-build/shims"));
-        Ok(())
     }
 
     /// Provenance: SWM-412. Trace: FR-011-AC-7
@@ -1218,7 +609,7 @@ mod tests {
             },
         )?;
         assert_eq!(
-            Config::read(&shared.join("policy.json"))?.target_root,
+            Config::read(&home.join(".ix/ix-build/policy.json"))?.target_root,
             Some(target)
         );
         Ok(())
@@ -1239,10 +630,6 @@ mod tests {
         )?;
         let path = home.join(".ix/ix-build/policy.json");
         assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
-        assert_eq!(
-            std::fs::read_link(shared.join("policy.json"))?,
-            path.canonicalize()?
-        );
         let installed = Config::read(&path)?;
         let example: Config = serde_json::from_str(include_str!("../policy.example.json"))?;
         for config in [&installed, &example] {
@@ -1260,7 +647,7 @@ mod tests {
                 crate::config::OnMissingCgroup::RssWatchdog
             );
         }
-        // Preserve the exact bytes of an operator edit, even with an old ledger.
+        // Preserve the exact bytes of an operator edit.
         let edited = br#"{ "host": "edited", "memory_budget_bytes": 52000000000, "memory_reserve_per_job_by_class": {"point": 600000000} }"#;
         std::fs::write(&path, edited)?;
         install_tools_with_measurement(
@@ -1277,48 +664,9 @@ mod tests {
         )?;
         assert_eq!(std::fs::read(&path)?, edited);
         assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
-        // Simulate the temporary state disappearing at reboot.
-        std::fs::remove_file(shared.join("policy.json"))?;
         assert_eq!(
             Config::read(&path)?.memory_budget_bytes,
             Some(52_000_000_000)
-        );
-        Ok(())
-    }
-
-    /// Provenance: SWM-444. Trace: FR-011-AC-7
-    #[test]
-    fn install_replaces_the_old_temporary_policy_alias_with_a_durable_file() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let home = root.path().join("home");
-        let shared = crate::writable::private_directory(&root.path().join("shared"))?;
-        let host = home.join(".ix/locked-build");
-        std::fs::create_dir_all(&host)?;
-        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o700))?;
-        std::fs::write(shared.join("policy.json"), br#"{"host":"edited","memory_budget_bytes":52000000000,"target_root":"targets","memory_reserve_per_job_by_class":{"point":600000000}}"#)?;
-        symlink(shared.join("policy.json"), host.join("policy.json"))?;
-        install_tools_with_measurement(
-            &home,
-            &fixture_artifact(root.path())?,
-            None,
-            &shared,
-            || {
-                Err(Error::new(
-                    ErrorCode::State,
-                    "must preserve temporary policy",
-                ))
-            },
-        )?;
-        let path = home.join(".ix/ix-build/policy.json");
-        assert!(!std::fs::symlink_metadata(&path)?.is_symlink());
-        let config = Config::read(&path)?;
-        assert_eq!(config.host, "edited");
-        assert_eq!(config.memory_budget_bytes, Some(52_000_000_000));
-        assert_eq!(config.memory_reserve_per_job_by_class["point"], 600_000_000);
-        assert_eq!(config.target_root, Some(shared.join("targets")));
-        assert_eq!(
-            std::fs::read_link(shared.join("policy.json"))?,
-            path.canonicalize()?
         );
         Ok(())
     }
@@ -1370,90 +718,7 @@ mod tests {
         install_tools_with_measurement(&home, &candidate, None, &shared, || Ok(Config::default()))?;
         assert_eq!(std::fs::read(binary)?, std::fs::read(candidate)?);
         assert_eq!(std::fs::read(shared.join("state.json"))?, before);
-        assert!(shared.join("policy.json").exists());
         assert!(store.queue_hold()?.is_none());
-        Ok(())
-    }
-
-    /// Trace: FR-011-AC-7
-    #[test]
-    fn memory_policy_split_migrates_once_and_preserves_host_tuning() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let path = root.path().join("policy.json");
-        let before = br#"{"host":"host_c","cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000,"memory_per_job_bytes":6000000000,"memory_per_job_by_class":{"point":2500000000}}"#;
-        std::fs::write(&path, before)?;
-        let interpreted = Config::read(&path)?;
-        assert_eq!(interpreted.memory_limit_per_job_bytes, 8_000_000_000);
-        assert_eq!(
-            std::fs::read(&path)?,
-            before,
-            "reading legacy policy must preserve bytes for old callers"
-        );
-        migrate_memory_fields(&path)?;
-        let policy = Config::read(&path)?;
-        assert_eq!(
-            (
-                policy.memory_reserve_per_job_bytes,
-                policy.memory_limit_per_job_bytes
-            ),
-            (3_000_000_000, 8_000_000_000)
-        );
-        assert_eq!(
-            policy.memory_reserve_per_job_by_class.get("point"),
-            Some(&2_500_000_000)
-        );
-        assert_eq!(
-            (
-                policy.cargo_build_jobs,
-                policy.rust_test_threads,
-                policy.disk_reserve_bytes,
-                policy.hold_ms
-            ),
-            (Some(4), Some(4), 100_000_000_000, 5_400_000)
-        );
-        assert_eq!(
-            std::fs::read(root.path().join("policy.before-memory-split.json"))?,
-            before
-        );
-        let installed = std::fs::read(&path)?;
-        migrate_memory_fields(&path)?;
-        assert_eq!(std::fs::read(&path)?, installed);
-        let explicit = root.path().join("explicit");
-        std::fs::create_dir(&explicit)?;
-        let explicit = explicit.join("policy.json");
-        std::fs::write(&explicit, br#"{"memory_per_job_bytes":6000000000,"memory_reserve_per_job_bytes":1000000000,"memory_limit_per_job_bytes":16000000000}"#)?;
-        migrate_memory_fields(&explicit)?;
-        let policy = Config::read(&explicit)?;
-        assert_eq!(
-            (
-                policy.memory_reserve_per_job_bytes,
-                policy.memory_limit_per_job_bytes
-            ),
-            (1_000_000_000, 16_000_000_000)
-        );
-        Ok(())
-    }
-
-    /// Provenance: SWM-374. Trace: FR-011-AC-7
-    #[test]
-    fn migration_moves_hand_tuned_policy_without_regeneration() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let old = root.path().join("old-policy.json");
-        let new = root.path().join("policy.json");
-        let bytes = br#"{"host":"host_c","capacity_units":4,"maximum_units":4,"cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000}"#;
-        std::fs::write(&old, bytes)?;
-        migrate_policy(&old, &new, false)?;
-        assert!(!old.exists());
-        assert_eq!(std::fs::read(&new)?, bytes);
-        let policy = Config::read(&new)?;
-        assert_eq!(policy.cargo_build_jobs, Some(4));
-        assert_eq!(policy.rust_test_threads, Some(4));
-        assert_eq!(policy.disk_reserve_bytes, 100_000_000_000);
-        assert_eq!(policy.hold_ms, 5_400_000);
-        std::fs::write(&old, b"{\"host\":\"host_b\"}")?;
-        assert!(migrate_policy(&old, &new, false).is_err());
-        assert_eq!(std::fs::read(&new)?, bytes);
-        assert!(old.exists());
         Ok(())
     }
 
@@ -1725,41 +990,14 @@ mod tests {
         assert_eq!(metadata.modified()?, first_modified);
         Ok(())
     }
-
+    /// Provenance: SWM-374. Trace: FR-011-AC-7
     #[test]
     fn host_install_creates_the_policy_shim_and_record_idempotently() -> Result<()> {
         let root = tempfile::tempdir()?;
         let home = root.path().join("home");
         std::fs::create_dir_all(&home)?;
-        let legacy = home.join(".config/ix-build/policy.json");
-        std::fs::create_dir_all(
-            legacy
-                .parent()
-                .ok_or_else(|| Error::new(ErrorCode::State, "fixture parent"))?,
-        )?;
-        std::fs::write(&legacy, br#"{"host":"test-host","capacity_units":4,"maximum_units":4,"cargo_build_jobs":4,"rust_test_threads":4,"disk_reserve_bytes":100000000000,"hold_ms":5400000}"#)?;
         let current_exe = fixture_artifact(root.path())?;
-
         let shared = root.path().join("shared");
-        let prior = crate::store::Store::open(&shared, &legacy)?;
-        prior.transaction(|_, _| Ok(()))?;
-        let competing = br#"{"host":"test-host","capacity_units":1,"maximum_units":1,"cargo_build_jobs":8,"rust_test_threads":8}"#;
-        std::fs::write(shared.join("policy.json"), competing)?;
-        // A new binary may already have opened status before installation,
-        // rewriting the old config_path. Divergence must require an explicit choice.
-        crate::store::Store::open(&shared, &shared.join("policy.json"))?
-            .transaction(|_, _| Ok(()))?;
-        let refused = install_tools_with_measurement(&home, &current_exe, None, &shared, || {
-            Ok(Config::default())
-        });
-        assert!(refused.is_err_and(|error| error.message.contains("policy divergence")));
-        assert_eq!(std::fs::read(shared.join("policy.json"))?, competing);
-        // The fixture operator chooses the durable values and explicitly relinks.
-        let durable = home.join(".ix/ix-build/policy.json");
-        create_private_dir(&home.join(".ix/ix-build"))?;
-        std::fs::write(&durable, std::fs::read(&legacy)?)?;
-        std::fs::remove_file(shared.join("policy.json"))?;
-        symlink(&durable, shared.join("policy.json"))?;
         install_tools_with_measurement(&home, &current_exe, None, &shared, || {
             let mut config: Config =
                 serde_json::from_str(include_str!("../policy.example.json"))
@@ -1782,14 +1020,7 @@ mod tests {
         );
         assert_eq!(std::fs::read_link(&shim)?, binary.canonicalize()?);
         let policy = Config::read(&policy_path)?;
-        assert!(!shared.join("policy.before-host-migration.json").exists());
-        assert_eq!(legacy.canonicalize()?, policy_path.canonicalize()?);
-        // A scheduler retaining the old Store path can still read and commit.
-        prior.transaction(|_, _| Ok(()))?;
-        assert_eq!(policy.cargo_build_jobs, Some(4));
-        assert_eq!(policy.rust_test_threads, Some(4));
-        assert_eq!(policy.disk_reserve_bytes, 100_000_000_000);
-        assert_eq!(policy.hold_ms, 5_400_000);
+        assert_eq!(policy.host, "test-host");
         assert_eq!(policy.priority_classes.get("arch-test"), Some(&2));
         assert_eq!(policy.priority_classes.get("kani"), Some(&0));
         let profile = std::fs::read_to_string(home.join(".zshrc"))?;
@@ -1946,81 +1177,6 @@ fn install_monitoring(
     Ok(())
 }
 
-// Retire only the previous producer's units; queue supervisors are untouched.
-fn retire_legacy_monitoring(home: &Path) -> Result<()> {
-    if cfg!(target_os = "macos") {
-        let domain = format!("gui/{}", nix::unistd::getuid());
-        for label in [
-            "com.agent-ix.locked-build-metrics",
-            "com.agent-ix.locked-build-prune",
-            "com.agentix.locked-build-metrics",
-        ] {
-            let target = format!("{domain}/{label}");
-            if Command::new("launchctl")
-                .args(["print", &target])
-                .output()?
-                .status
-                .success()
-                && !Command::new("launchctl")
-                    .args(["bootout", &target])
-                    .status()?
-                    .success()
-            {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "legacy monitoring bootout failed",
-                ));
-            }
-            remove_legacy_file(
-                &home
-                    .join("Library/LaunchAgents")
-                    .join(format!("{label}.plist")),
-            )?;
-        }
-    } else {
-        for kind in ["metrics", "prune"] {
-            let timer = format!("locked-build-{kind}.timer");
-            let service = format!("locked-build-{kind}.service");
-            let directory = home.join(".config/systemd/user");
-            if (directory.join(&timer).exists() || directory.join(&service).exists())
-                && !Command::new("systemctl")
-                    .args(["--user", "disable", "--now", &timer, &service])
-                    .status()?
-                    .success()
-            {
-                return Err(Error::new(
-                    ErrorCode::Configuration,
-                    "legacy monitoring disable failed",
-                ));
-            }
-            remove_legacy_file(&directory.join(timer))?;
-            remove_legacy_file(&directory.join(service))?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_legacy_file(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn migrate_metric_file(directory: &Path) -> Result<()> {
-    let old = directory.join("locked-build.prom");
-    let new = directory.join("ix-build.prom");
-    if old.try_exists()? {
-        if new.try_exists()? {
-            remove_legacy_file(&old)?;
-        } else {
-            std::fs::rename(old, new)?;
-        }
-    }
-    Ok(())
-}
-
 fn activate_monitoring(home: &Path) -> Result<()> {
     if cfg!(target_os = "macos") {
         let domain = format!("gui/{}", nix::unistd::getuid());
@@ -2083,29 +1239,6 @@ fn activate_monitoring(home: &Path) -> Result<()> {
 #[cfg(test)]
 mod monitoring_tests {
     use super::*;
-    /// Trace: FR-015-AC-5, FR-015-AC-10. Provenance: SWM-431.
-    #[test]
-    fn metric_file_migration_keeps_a_single_collector_file() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        std::fs::write(
-            root.path().join("locked-build.prom"),
-            b"ix_build_busy_units 1\n",
-        )?;
-        migrate_metric_file(root.path())?;
-        assert_eq!(
-            std::fs::read(root.path().join("ix-build.prom"))?,
-            b"ix_build_busy_units 1\n"
-        );
-        std::fs::write(root.path().join("locked-build.prom"), b"stale")?;
-        migrate_metric_file(root.path())?;
-        migrate_metric_file(root.path())?;
-        assert_eq!(
-            std::fs::read(root.path().join("ix-build.prom"))?,
-            b"ix_build_busy_units 1\n"
-        );
-        assert!(!root.path().join("locked-build.prom").exists());
-        Ok(())
-    }
     /// Trace: FR-015-AC-5, FR-015-AC-10
     #[test]
     fn telemetry_install_uses_detected_exporter_path_and_safe_schedules() -> Result<()> {

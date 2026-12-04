@@ -8,7 +8,7 @@ use std::process::Command;
 #[test]
 fn probe_batch_rejects_forged_request_id_without_lease_state()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let state = root.path().join("state");
     fs::create_dir(&state)?;
     let config = root.path().join("policy.json");

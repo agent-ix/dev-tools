@@ -146,7 +146,7 @@ mod tests {
     /// Trace: FR-011-AC-7. Provenance: SWM-507.
     #[test]
     fn policy_writers_wait_for_a_two_hundred_millisecond_lock_then_succeed() -> Result<()> {
-        for action in ["set", "init", "adopt"] {
+        for action in ["set", "init"] {
             let root = tempfile::tempdir()?;
             let state = root.path().join("state");
             let policy = root.path().join("durable.json");
@@ -170,7 +170,6 @@ mod tests {
                 match action {
                     "set" => set(&store, "hold_ms", "700")?,
                     "init" => init(&store, || Ok(()))?,
-                    "adopt" => adopt_runtime(&state.join("policy.json"), &policy, true)?,
                     _ => unreachable!(),
                 }
                 assert!(
@@ -185,10 +184,6 @@ mod tests {
             match action {
                 "set" => assert_eq!(Config::read(&policy)?.hold_ms, 700),
                 "init" => assert!(state.join("policy-ledger.json").exists()),
-                "adopt" => assert_eq!(
-                    state.join("policy.json").canonicalize()?,
-                    policy.canonicalize()?
-                ),
                 _ => unreachable!(),
             }
         }

@@ -53,7 +53,7 @@ impl InstallGuard {
                 "install-tools requires a full source commit; build with IX_BUILD_COMMIT",
             ));
         }
-        let root = crate::writable::validated_host_root(Some(home))?;
+        let root = crate::writable::host_root(Some(home))?;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -147,7 +147,7 @@ pub(crate) fn artifact_hash(path: &Path) -> Result<String> {
 }
 
 pub(crate) fn check(home: &Path) -> Result<(bool, String)> {
-    let path = crate::writable::validated_host_root(Some(home))?.join("install.json");
+    let path = crate::writable::host_root(Some(home))?.join("install.json");
     let Some(record) = read_record(&path)? else {
         return Ok((
             false,
@@ -236,40 +236,17 @@ mod tests {
         Ok(())
     }
 
-    /// Trace: FR-011-AC-7. Provenance: SWM-436.
     #[test]
-    fn provenance_uses_the_validated_host_alias_and_refuses_escape() -> Result<()> {
-        for reverse in [false, true] {
-            let home = tempfile::tempdir()?;
-            let ix = crate::writable::private_directory(&home.path().join(".ix"))?;
-            let new = ix.join("ix-build");
-            let legacy = ix.join("locked-build");
-            let (real, alias) = if reverse {
-                (&new, &legacy)
-            } else {
-                (&legacy, &new)
-            };
-            let canonical = crate::writable::private_directory(real)?;
-            std::os::unix::fs::symlink(real, alias)?;
-            let binary = home.path().join(".local/bin/ix-build");
-            std::fs::create_dir_all(home.path().join(".local/bin"))?;
-            std::fs::write(&binary, b"abc")?;
-            let guard = InstallGuard::acquire(home.path(), "rollout", None, SOURCE, &binary, 123)?;
-            assert_eq!(guard.path, canonical.join("install.json"));
-            guard.publish()?;
-            drop(guard);
-            assert!(check(home.path())?.0);
-            let before = std::fs::read(canonical.join("install.json"))?;
-            std::fs::remove_file(alias)?;
-            let outside = crate::writable::private_directory(&home.path().join("outside"))?;
-            std::os::unix::fs::symlink(&outside, alias)?;
-            assert!(check(home.path()).is_err());
-            assert!(
-                InstallGuard::acquire(home.path(), "rollout", None, SOURCE, &binary, 124).is_err()
-            );
-            assert_eq!(std::fs::read(canonical.join("install.json"))?, before);
-            assert!(!outside.join("install.json").exists());
-        }
+    fn provenance_publishes_under_the_host_root_and_checks_it() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let binary = home.path().join(".local/bin/ix-build");
+        std::fs::create_dir_all(home.path().join(".local/bin"))?;
+        std::fs::write(&binary, b"abc")?;
+        let guard = InstallGuard::acquire(home.path(), "rollout", None, SOURCE, &binary, 123)?;
+        assert_eq!(guard.path, home.path().join(".ix/ix-build/install.json"));
+        guard.publish()?;
+        drop(guard);
+        assert!(check(home.path())?.0);
         Ok(())
     }
 }

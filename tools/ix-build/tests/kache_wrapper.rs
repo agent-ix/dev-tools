@@ -10,7 +10,7 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
 -> Result<(), Box<dyn std::error::Error>> {
     let source = std::env::var_os("IX_BUILD_KACHE_WRAPPER_FIXTURE")
         .ok_or("IX_BUILD_KACHE_WRAPPER_FIXTURE required")?;
-    let root = tempfile::tempdir()?;
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let build = root.path().join("fixture-build");
     std::fs::copy(&source, &build)?;
     let binary = env!("CARGO_BIN_EXE_ix-build");
@@ -62,11 +62,8 @@ fn kache_wrapper_admitted_commands_default_on_off_unhealthy_and_remote_fallback(
             ])
             .arg(&build)
             .env_remove("IX_BUILD_LEASE")
-            .env_remove("LOCKED_BUILD_LEASE")
             .env_remove("IX_BUILD_STATE")
-            .env_remove("LOCKED_BUILD_STATE")
             .env_remove("IX_BUILD_CONFIG")
-            .env_remove("LOCKED_BUILD_CONFIG")
             .env("KACHE_LOCAL_ONLY", "1")
             .env("CARGO_BUILD_JOBS", "4")
             .env("RUST_TEST_THREADS", "4")

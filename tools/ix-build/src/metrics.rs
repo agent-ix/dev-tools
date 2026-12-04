@@ -100,13 +100,9 @@ impl BlockReason {
 /// Counter sidecar; transitions are folded once before pruning.
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub(crate) struct MetricsState {
-    #[serde(default)]
     telemetry: crate::telemetry::Ledger,
-    #[serde(default)]
     store_id: String,
-    #[serde(default)]
     last_event_sequence: u64,
-    #[serde(default)]
     pre_reboot_wait_ms: BTreeMap<String, u64>,
     #[serde(flatten)]
     blocked: BlockedAccumulator,
@@ -114,13 +110,10 @@ pub(crate) struct MetricsState {
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 struct BlockedAccumulator {
     /// Cumulative time by the resource checks currently implemented.
-    #[serde(default)]
     blocked_millis: BTreeMap<String, u64>,
     /// Current host-wide denial interval, independent of waiter identity.
-    #[serde(default)]
     active_block: Option<(BlockReason, u64)>,
     /// UTC start is retained only to checkpoint an active interval on reboot.
-    #[serde(default)]
     active_started_at_ms: Option<u64>,
 }
 
@@ -141,22 +134,6 @@ impl MetricsState {
                 &self.pre_reboot_wait_ms,
             )?,
         })
-    }
-    pub(crate) fn has_history(&self) -> bool {
-        !self.store_id.is_empty()
-    }
-    pub(crate) fn can_reconcile(&self, state: &State) -> bool {
-        let latest = state.next_event.saturating_sub(1);
-        if self.last_event_sequence > latest {
-            return false;
-        }
-        let retained: std::collections::BTreeSet<_> = state
-            .events
-            .iter()
-            .filter_map(|e| event_sequence(&e.event_id))
-            .filter(|n| *n > self.last_event_sequence && *n <= latest)
-            .collect();
-        u64::try_from(retained.len()).ok() == Some(latest - self.last_event_sequence)
     }
     pub(crate) fn exported_sequence(&self) -> u64 {
         self.last_event_sequence
@@ -183,13 +160,28 @@ impl MetricsState {
         }
     }
 
-    pub(crate) fn allow_legacy_gaps(&mut self, state: &State) -> Result<()> {
+    /// Rebaseline a counter ledger that is missing, unreadable or does not line up with
+    /// the retained events. Admission never depends on the ledger: lost events are
+    /// counted as dropped telemetry and the cursor moves to the current event.
+    /// Returns how many events were dropped.
+    pub(crate) fn rebaseline(&mut self, state: &State) -> Result<Option<u64>> {
+        let missing = self.gap(state);
+        if missing == 0 {
+            return Ok(None);
+        }
+        self.last_event_sequence = self
+            .last_event_sequence
+            .min(state.next_event.saturating_sub(1));
+        self.telemetry.rebaselined(missing)?;
+        Ok(Some(missing))
+    }
+
+    /// Observations the ledger can no longer fold: events that were pruned before the
+    /// ledger saw them, or one when the ledger is ahead of the state.
+    pub(crate) fn gap(&self, state: &State) -> u64 {
         let latest = state.next_event.saturating_sub(1);
         if self.last_event_sequence > latest {
-            return Err(Error::new(
-                ErrorCode::State,
-                "coexistence metrics cursor exceeds state",
-            ));
+            return 1;
         }
         let retained = state
             .events
@@ -197,13 +189,9 @@ impl MetricsState {
             .filter_map(|event| event_sequence(&event.event_id))
             .filter(|sequence| *sequence > self.last_event_sequence && *sequence <= latest)
             .count();
-        let missing = latest
+        latest
             .saturating_sub(self.last_event_sequence)
-            .saturating_sub(u64::try_from(retained).unwrap_or(u64::MAX));
-        if missing > 0 {
-            self.telemetry.legacy_gap(missing)?;
-        }
-        Ok(())
+            .saturating_sub(u64::try_from(retained).unwrap_or(u64::MAX))
     }
 
     pub(crate) fn reconcile_events(&mut self, events: &[Event], next_event: u64) -> Result<()> {
@@ -521,7 +509,7 @@ pub(crate) mod tests {
             memory_limit_key: None,
             memory_cargo_jobs: None,
             memory_rust_test_threads: None,
-            memory_parallelism: None,
+            memory_parallelism: 1,
             caller_cargo_build_jobs: None,
             caller_rust_test_threads: None,
             caller_cargo_incremental: None,
@@ -633,8 +621,9 @@ pub(crate) mod tests {
     /// Trace: FR-015-AC-11
     #[test]
     fn persisted_host_interval_uses_the_closed_reason_enum() -> Result<()> {
-        let persisted = br#"{"active_block":["memory",10],"active_started_at_ms":100}"#;
-        let metrics: MetricsState = serde_json::from_slice(persisted)?;
+        let mut metrics = MetricsState::default();
+        metrics.blocked.active_block = Some((BlockReason::Memory, 10));
+        metrics.blocked.active_started_at_ms = Some(100);
         assert_eq!(metrics.active_elapsed(35, BlockReason::Memory), 25);
         let encoded = serde_json::to_vec(&metrics)?;
         let restored: MetricsState = serde_json::from_slice(&encoded)?;
@@ -674,7 +663,7 @@ pub(crate) mod tests {
             memory_limit_key: None,
             memory_cargo_jobs: None,
             memory_rust_test_threads: None,
-            memory_parallelism: None,
+            memory_parallelism: 1,
             caller_cargo_build_jobs: None,
             caller_rust_test_threads: None,
             caller_cargo_incremental: None,

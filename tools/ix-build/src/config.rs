@@ -63,7 +63,6 @@ pub enum CacheMode {
     #[default]
     Local,
     /// Permit the configured shared remote, retaining local fallback.
-    #[serde(alias = "both")]
     Shared,
 }
 
@@ -236,11 +235,8 @@ impl CachePolicy {
 fn deserialize_cache_mode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<CacheMode, D::Error> {
-    CacheMode::deserialize(deserializer).map_err(|error| {
-        serde::de::Error::custom(format!(
-            "cache.mode (local or shared; both is an alias): {error}"
-        ))
-    })
+    CacheMode::deserialize(deserializer)
+        .map_err(|error| serde::de::Error::custom(format!("cache.mode (local or shared): {error}")))
 }
 fn deserialize_cache_role<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -308,8 +304,6 @@ pub struct Config {
     /// Maximum wall duration of any running command.
     /// Maximum interval without new captured command output before cancellation.
     pub hold_ms: u64,
-    /// Maximum installer drain wait; callers may choose a shorter timeout.
-    pub install_drain_timeout_ms: u64,
     /// Maximum time policy writers retry a contended lock.
     pub policy_writer_wait_ms: u64,
     /// Grace after SIGTERM before SIGKILL.
@@ -406,7 +400,6 @@ impl Default for Config {
             aging_ms: 60_000,
             max_wait_ms: 1_200_000,
             hold_ms: 5_400_000,
-            install_drain_timeout_ms: 1_200_000,
             policy_writer_wait_ms: 10_000,
             termination_grace_ms: 10_000,
             memory_sample_failure_limit: 8,
@@ -504,7 +497,7 @@ impl Config {
         config.apply_hardware(cores, memory_system().total_memory())?;
 
         let disks = Disks::new_with_refreshed_list();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::writable::home();
         let disk_path = crate::build_disk::default_root(home.as_deref(), &disks)?;
         let disk = disks
             .list()
@@ -558,14 +551,16 @@ impl Config {
         Self::from_slice(path, &std::fs::read(path)?)
     }
 
-    /// Decode one policy snapshot, retaining legacy field interpretation.
+    /// Decode one policy snapshot; unknown keys are an error naming the file.
     /// Trace: FR-011-AC-7. Provenance: SWM-444, SWM-436, SWM-515.
     pub(crate) fn from_slice(path: &Path, bytes: &[u8]) -> Result<Self> {
-        let mut value: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|error| Error::new(ErrorCode::Configuration, error.to_string()))?;
-        normalize_memory_fields(&mut value)?;
-        let mut config: Self = crate::record::from_slice(&serde_json::to_vec(&value)?)
-            .map_err(|error| Error::new(ErrorCode::Configuration, error.to_string()))?;
+        let mut config: Self = crate::record::decode(
+            bytes,
+            path,
+            ErrorCode::Configuration,
+            ErrorCode::Configuration,
+            "",
+        )?;
         let directory = path
             .parent()
             .ok_or_else(|| Error::new(ErrorCode::Configuration, "policy path has no directory"))?;
@@ -718,9 +713,6 @@ impl Config {
         }
         if self.memory_sample_failure_limit == 0 {
             return Err(invalid("memory_sample_failure_limit", "must be positive"));
-        }
-        if self.install_drain_timeout_ms == 0 || self.install_drain_timeout_ms > 86_400_000 {
-            return Err(invalid("install_drain_timeout_ms", "must be 1..=86400000"));
         }
         if self.policy_writer_wait_ms == 0 || self.policy_writer_wait_ms > 86_400_000 {
             return Err(invalid("policy_writer_wait_ms", "must be 1..=86400000"));
@@ -1068,52 +1060,6 @@ impl HostSample {
         BlockReason::select(&reasons).map(BlockReason::admission_reason)
     }
 }
-
-/// Interpret legacy combined memory policy without changing bytes seen by old callers.
-pub(crate) fn normalize_memory_fields(policy: &mut serde_json::Value) -> Result<bool> {
-    let fields = policy
-        .as_object_mut()
-        .ok_or_else(|| Error::new(ErrorCode::Configuration, "host policy must be an object"))?;
-    if fields.remove("memory_per_job_bytes").is_none() {
-        return Ok(false);
-    }
-    fields
-        .entry("memory_reserve_per_job_bytes")
-        .or_insert(3_000_000_000_u64.into());
-    fields
-        .entry("memory_limit_per_job_bytes")
-        .or_insert(8_000_000_000_u64.into());
-    // Preserve a deliberately smaller per-class cap without reserving more
-    // than it can enforce after the split.
-    let reserve = fields
-        .get("memory_reserve_per_job_bytes")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(3_000_000_000);
-    let overrides: Vec<_> = fields
-        .get("memory_per_job_by_class")
-        .and_then(serde_json::Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(class, limit)| {
-            limit
-                .as_u64()
-                .filter(|limit| *limit < reserve)
-                .map(|limit| (class.clone(), limit))
-        })
-        .collect();
-    if !overrides.is_empty() {
-        let reservations = fields
-            .entry("memory_reserve_per_job_by_class")
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(reservations) = reservations.as_object_mut() {
-            for (class, bytes) in overrides {
-                reservations.entry(class).or_insert(bytes.into());
-            }
-        }
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     /// Trace: FR-005-AC-4, FR-011-AC-7.
@@ -1550,35 +1496,24 @@ mod tests {
 }
 
 #[cfg(test)]
-mod drain_policy_tests {
+mod writer_wait_policy_tests {
     use super::*;
     /// Trace: FR-011-AC-7. Provenance: SWM-504.
     #[test]
-    fn install_drain_defaults_to_twenty_minutes_and_rejects_unbounded_values() -> Result<()> {
+    fn policy_writer_wait_defaults_to_ten_seconds_and_rejects_unbounded_values() -> Result<()> {
         let path = Path::new("policy.json");
-        assert_eq!(
-            Config::from_slice(path, b"{}")?.install_drain_timeout_ms,
-            1_200_000
-        );
         assert_eq!(
             Config::from_slice(path, b"{}")?.policy_writer_wait_ms,
             10_000
         );
         for bytes in [
-            b"{\"install_drain_timeout_ms\":0}".as_slice(),
-            b"{\"install_drain_timeout_ms\":86400001}",
-            b"{\"install_drain_timeout_ms\":\"100\"}",
-            b"{\"policy_writer_wait_ms\":0}",
+            b"{\"policy_writer_wait_ms\":0}".as_slice(),
             b"{\"policy_writer_wait_ms\":86400001}",
             b"{\"policy_writer_wait_ms\":\"100\"}",
+            b"{\"install_drain_timeout_ms\":1200000}",
         ] {
             assert!(Config::from_slice(path, bytes).is_err());
         }
-        assert_eq!(
-            Config::from_slice(path, b"{\"install_drain_timeout_ms\":86400000}")?
-                .install_drain_timeout_ms,
-            86_400_000
-        );
         Ok(())
     }
 }
@@ -1610,7 +1545,7 @@ mod overcommit_tests {
 
     /// Trace: FR-005-AC-4, FR-011-AC-7. Provenance: SWM-559.
     #[test]
-    fn legacy_policies_get_safe_defaults_and_fraction_limits_are_bounded() -> Result<()> {
+    fn partial_policies_get_safe_defaults_and_fraction_limits_are_bounded() -> Result<()> {
         let config = Config::from_slice(Path::new("/fixture/policy.json"), br#"{"memory_admission":"live_available","memory_per_unit_bytes":100,"memory_budget_bytes":null}"#)?;
         assert_eq!(config.memory_expected_peak_percent, 50);
         assert_eq!(config.memory_cap_overcommit_percent, 100);

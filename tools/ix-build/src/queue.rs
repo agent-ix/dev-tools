@@ -4,7 +4,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
 
-/// Persisted host admission state machine. Missing legacy state means Open.
+/// Persisted host admission state machine. A missing record means Open.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Mode {
@@ -18,8 +18,8 @@ pub enum Mode {
     },
 }
 
-// Streaming decoding keeps unknown fields visible to the record warning adapter;
-// serde's internally tagged derive buffers them and bypasses that adapter.
+// Streaming decoding keeps unknown fields visible to the strict record decoder;
+// serde's internally tagged derive buffers them and bypasses it.
 impl<'de> Deserialize<'de> for Mode {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
         struct Visitor;
@@ -49,8 +49,8 @@ impl<'de> Deserialize<'de> for Mode {
                             }
                             hold = Some(map.next_value::<Hold>()?);
                         }
-                        _ => {
-                            map.next_value::<serde::de::IgnoredAny>()?;
+                        other => {
+                            return Err(M::Error::unknown_field(other, &["state", "hold"]));
                         }
                     }
                 }
@@ -72,9 +72,9 @@ impl<'de> Deserialize<'de> for Mode {
 
 /// Current host-wide admission hold. No request is removed or cancelled.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Hold {
     /// Installer process or operator identity creating the hold.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub holder: String,
     /// Unique hold identity, used to avoid releasing another operator's hold.
     pub id: String,
@@ -82,17 +82,10 @@ pub struct Hold {
     pub since_ms: u64,
     /// Duration after which the monitoring rule should alert.
     pub alert_after_ms: u64,
-    /// Operator pause or installation drain.
+    /// Why admission is held.
     pub reason: String,
     /// Absolute UTC deadline for the overdue-hold alert.
     pub deadline_ms: u64,
-}
-
-/// Optional diagnostics, identity-bound so stale metadata cannot describe a new hold.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct HoldMetadata {
-    pub id: String,
-    pub holder: String,
 }
 
 pub(crate) fn pause(store: &Store, alert_after_ms: u64) -> Result<Hold> {
@@ -115,24 +108,12 @@ pub(crate) fn pause_locked(store: &Store, kind: &str, alert_after_ms: u64) -> Re
     )
 }
 
-#[cfg(test)]
-pub(crate) fn pause_until_locked(store: &Store, kind: &str, deadline_ms: u64) -> Result<Hold> {
-    let since_ms = crate::runtime::now_ms()?;
-    if since_ms >= deadline_ms {
-        return Err(Error::new(
-            ErrorCode::Configuration,
-            "drain aborted, retry in a quiet window",
-        ));
-    }
-    write_hold(store, kind, since_ms, deadline_ms)
-}
-
 /// Provenance: SWM-515.
 fn write_hold(store: &Store, kind: &str, since_ms: u64, deadline_ms: u64) -> Result<Hold> {
     if store.queue_hold()?.is_some() {
         return Err(Error::new(
             ErrorCode::Transition,
-            "queue is already paused; use queue resume before install drain",
+            "queue is already paused; run queue resume first",
         ));
     }
     let hold = Hold {
@@ -144,15 +125,8 @@ fn write_hold(store: &Store, kind: &str, since_ms: u64, deadline_ms: u64) -> Res
         deadline_ms,
     };
     store.write_atomic(
-        "queue-hold.meta.json",
-        &serde_json::to_vec(&HoldMetadata {
-            id: hold.id.clone(),
-            holder: hold.holder.clone(),
-        })?,
-    )?;
-    store.write_atomic(
         "queue-hold.json",
-        &ix_build::wire::persistence::to_vec(&Mode::Held { hold: hold.clone() })?,
+        &serde_json::to_vec(&Mode::Held { hold: hold.clone() })?,
     )?;
     Ok(hold)
 }
@@ -161,10 +135,9 @@ pub(crate) fn resume(store: &Store) -> Result<()> {
     let _guard = store.try_lock_member("admission.lock")?.ok_or_else(|| {
         Error::new(
             ErrorCode::Transition,
-            "installation drain is active; queue resume cannot release its admission guard",
+            "an install or a scheduler transition holds the admission guard; retry queue resume",
         )
     })?;
-    crate::install::recover_transaction(store)?;
     resume_locked(store, None)
 }
 
@@ -307,46 +280,5 @@ mod tests {
         assert!(text.contains("ix_build_queue_hold_age_seconds{host=\"fixture\"} 3.5\n"));
         assert!(text.contains("ix_build_queue_hold_alert_after_seconds{host=\"fixture\"} 2\n"));
         assert!(!text.contains("private"));
-    }
-}
-
-#[cfg(test)]
-mod expiry_tests {
-    use super::*;
-    /// Trace: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-504.
-    #[test]
-    fn expired_drain_lifts_but_interrupted_swap_stays_fenced_until_recovery() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = Store {
-            path: root.path().to_owned(),
-            config_path: root.path().join("policy.json"),
-        };
-        let hold = Hold {
-            holder: "fixture".into(),
-            id: "expired".into(),
-            since_ms: 1,
-            deadline_ms: 2,
-            alert_after_ms: 1,
-            reason: "install_drain".into(),
-        };
-        store.write_atomic(
-            "queue-hold.json",
-            &serde_json::to_vec(&Mode::Held { hold })?,
-        )?;
-        assert!(store.queue_hold()?.is_none());
-        assert!(store.try_admission_lock()?.is_some());
-        std::fs::write(
-            store.path.join("install-transaction.json"),
-            b"{\"stage\":\"swapped\",\"entries\":[]}",
-        )?;
-        assert!(store.queue_hold()?.is_some());
-        assert!(store.try_admission_lock()?.is_none());
-        std::fs::remove_file(store.path.join("install-transaction.json"))?;
-        resume_locked(&store, Some("expired"))?;
-        assert_eq!(
-            std::fs::read_to_string(store.path.join("queue-hold.json"))?,
-            "{\"state\":\"open\"}"
-        );
-        Ok(())
     }
 }

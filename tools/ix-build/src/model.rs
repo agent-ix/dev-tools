@@ -28,12 +28,9 @@ pub(crate) struct ActiveMemory {
     pub memory_unsampled_running: u32,
 }
 
-fn default_request_class() -> String {
-    "periodic".to_owned()
-}
-
 /// A supervisor identity includes its unguessable request token, not only PID.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProcessIdentity {
     /// Native process ID; the owning group is verified separately for its role.
     pub pid: u32,
@@ -43,6 +40,7 @@ pub struct ProcessIdentity {
 
 /// Durable launch authorization, written before a worker process is created.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct WorkerClaim {
     pub protocol: u32,
     pub store_id: String,
@@ -55,6 +53,7 @@ pub(crate) struct WorkerClaim {
 
 /// A wakeup hint. The state snapshot and worker fence remain authoritative.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RequestNotice {
     pub store_id: String,
     pub request_id: RequestId,
@@ -111,6 +110,7 @@ pub(crate) struct Completion<'reason> {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CommandOutcome {
     pub code: Option<i32>,
     pub signal: Option<i32>,
@@ -120,7 +120,7 @@ pub(crate) struct CommandOutcome {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheWrapperStatus {
-    /// Old records contain no wrapper selection evidence.
+    /// No wrapper selection has been made for this request yet.
     #[default]
     Unrecorded,
     /// A runnable kache binary was selected.
@@ -139,45 +139,34 @@ pub enum CacheWrapperStatus {
 
 /// Effective build limits and memory enforcement selected for a running lease.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseRecord {
     /// Aggregate slice, when systemd confinement was established.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_slice: Option<String>,
     /// Aggregate MemoryMax in force when this lease started.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_slice_limit_bytes: Option<u64>,
     /// Clear explanation when scopes/slice are unavailable.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_fallback_reason: Option<String>,
     /// Effective kache executable, absent when caching was skipped.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub cache_wrapper: Option<PathBuf>,
     /// Why the per-request wrapper was selected or skipped.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub cache_wrapper_status: CacheWrapperStatus,
     /// Exact systemd scope owned by this lease, excluding nested caller scopes.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_scope: Option<String>,
     /// Maximum observed OOM-kill counter across verified command cgroups.
-    #[serde(default)]
     pub oom_kill_count: u64,
     /// An owned or verified descendant unit reported Result=oom-kill.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub scope_oom_killed: bool,
     /// Actual OOM source, including a nested scope outside the lease.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub oom_scope: Option<String>,
     /// MemoryMax of the OOM source, when readable.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub oom_scope_limit_bytes: Option<u64>,
     /// Identity of the launched command; memory accounting starts here.
-    #[serde(default)]
     pub command: Option<ProcessIdentity>,
     /// Measured memory that triggered enforcement, including its metric.
-    #[serde(default)]
     pub memory_sample: Option<MemorySample>,
     /// Latest readable watchdog sample, retaining metric changes below the peak.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_memory_sample: Option<MemorySample>,
     /// Effective Cargo jobs, when numeric and known.
     pub cargo_build_jobs: Option<u32>,
@@ -201,9 +190,9 @@ pub struct LeaseRecord {
 
 /// Memory measurements name their accounting basis as well as bytes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemorySample {
     /// Per-process contributions for a watchdog sample.
-    #[serde(default)]
     pub contributors: Vec<ProcessMemory>,
     /// Measured bytes, before the command was terminated.
     pub bytes: u64,
@@ -213,10 +202,10 @@ pub struct MemorySample {
 
 /// One process's contribution to a measured command tree.
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProcessMemory {
-    /// Per-process accounting basis; absent in records written before fallback support.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metric: Option<MemoryMetric>,
+    /// Per-process accounting basis.
+    pub metric: MemoryMetric,
     /// PID in the lease's namespace.
     pub pid: u32,
     /// Bytes attributed by the named sample metric.
@@ -265,41 +254,28 @@ pub enum MemoryEnforcement {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Request {
-    /// Inherited lease for queued children retained across launcher versions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Lease inherited by a nested request launched under another admitted request.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_request: Option<RequestId>,
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub cache_intent: crate::cache_publish::Intent,
     /// Original caller identity, independent of later scheduler launches.
-    #[serde(default)]
     pub client: Option<ProcessIdentity>,
-    #[serde(default)]
     pub client_pid_namespace: Option<String>,
     /// Request is independent of the submitting CLI process lifetime.
-    #[serde(default)]
     pub detached: bool,
-    #[serde(default)]
     pub telemetry: crate::telemetry::EventTelemetry,
-    #[serde(default)]
     pub supervision_detail: Option<String>,
     /// Consecutive polls with no readable live command-tree memory measurement.
-    #[serde(default)]
     pub memory_sample_failures: u32,
-    #[serde(default, flatten, deserialize_with = "crate::record::flattened")]
+    #[serde(flatten, deserialize_with = "crate::record::flattened")]
     pub trace: ix_build::wire::RequestTrace,
-    #[serde(default)]
     pub command_started_clock_ms: Option<u64>,
-    #[serde(default)]
     pub blocked_at_clock_ms: Option<u64>,
-    #[serde(default)]
     pub active_blocked_reasons: Vec<String>,
-    #[serde(default)]
     pub measured_memory_bytes: Option<u64>,
     /// Largest observed command-tree RSS, independent from enforcement metrics.
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub peak_rss_bytes: Option<u64>,
     /// Linux PID namespace in which worker/watchdog IDs are meaningful.
-    #[serde(default)]
     pub pid_namespace: Option<String>,
     pub id: RequestId,
     pub sequence: u64,
@@ -308,56 +284,40 @@ pub(crate) struct Request {
     pub units: u32,
     pub priority: u32,
     /// Named priority class selected by the caller.
-    #[serde(default = "default_request_class")]
     pub class: String,
     /// Memory limit reserved for this lease when policy configures one.
-    #[serde(default)]
     pub memory_cap_bytes: Option<u64>,
     /// Admission reservation, independent of the enforced hard cap.
-    #[serde(default)]
     pub memory_reservation_bytes: Option<u64>,
     /// Policy source selected with the recorded hard cap, before policy edits.
-    #[serde(default)]
     pub memory_limit_key: Option<String>,
     /// Cargo job count paired with the reserved memory lease.
-    #[serde(default)]
     pub memory_cargo_jobs: Option<u32>,
     /// Rust test thread count paired with the reserved memory lease.
-    #[serde(default)]
     pub memory_rust_test_threads: Option<u32>,
     /// Effective Cargo jobs (or non-Cargo resource units) charged to this lease.
-    #[serde(default)]
-    pub memory_parallelism: Option<u32>,
+    pub memory_parallelism: u32,
     /// Caller-supplied build env values captured when the lease was queued.
-    #[serde(default)]
     pub caller_cargo_build_jobs: Option<String>,
     /// Caller-supplied test-thread env value captured when the lease was queued.
-    #[serde(default)]
     pub caller_rust_test_threads: Option<String>,
     /// Caller-supplied incremental setting captured when the lease was queued.
-    #[serde(default)]
     pub caller_cargo_incremental: Option<String>,
     /// Caller-supplied Cargo target directory captured when the lease was queued.
-    #[serde(default)]
     pub caller_cargo_target_dir: Option<String>,
     /// Effective per-lease settings, populated when its command starts.
-    #[serde(default)]
     pub lease_record: Option<LeaseRecord>,
     pub enqueued_at_ms: u64,
     pub enqueued_clock_ms: u64,
     pub started_at_ms: Option<u64>,
     pub started_clock_ms: Option<u64>,
     /// Next inactivity deadline, extended only when captured command output grows.
-    #[serde(default)]
     pub hold_deadline_clock_ms: Option<u64>,
     /// Output byte count at the last hold deadline or extension.
-    #[serde(default)]
     pub hold_output_bytes: u64,
     /// Number of deadline extensions backed by new output or process CPU time.
-    #[serde(default)]
     pub hold_extensions: u32,
     /// Command process-group CPU milliseconds at the latest deadline extension.
-    #[serde(default)]
     pub hold_cpu_time_ms: u64,
     pub ended_at_ms: Option<u64>,
     pub ended_clock_ms: Option<u64>,
@@ -373,66 +333,43 @@ pub(crate) struct Request {
     pub reason: Option<String>,
     pub command: Vec<String>,
     /// User-configured command to run once after this request becomes terminal.
-    #[serde(default)]
     pub completion_notification_command: Option<String>,
     /// Durable at-most-once claim for the optional completion notification.
-    #[serde(default)]
     pub completion_notification_claimed: bool,
     pub cwd: PathBuf,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct State {
-    #[serde(default, skip_serializing_if = "ix_build::wire::persistence::hide")]
     pub memory_history: crate::memory_history::MemoryHistory,
-    #[serde(serialize_with = "ix_build::wire::persistence::schema")]
     pub schema_version: u32,
-    #[serde(
-        default = "legacy_reader_version",
-        skip_serializing_if = "ix_build::wire::persistence::hide"
-    )]
     pub min_reader_version: u32,
     pub store_id: String,
     pub config_path: PathBuf,
     pub host: String,
     pub boot_time: u64,
-    #[serde(default)]
     pub boot_id: Option<String>,
     pub next_sequence: u64,
     pub next_event: u64,
     pub pruned_events: u64,
-    #[serde(default, skip_serializing, deserialize_with = "ignore_legacy_metrics")]
+    #[serde(skip)]
     pub metrics: MetricsState,
     pub requests: Vec<Request>,
     pub events: Vec<Event>,
-}
-
-fn legacy_reader_version() -> u32 {
-    1
-}
-
-fn ignore_legacy_metrics<'de, D>(deserializer: D) -> std::result::Result<MetricsState, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = serde_json::Value::deserialize(deserializer)?;
-    Ok(MetricsState::default())
 }
 
 /// Stable transition evidence; command arguments and environment are excluded.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Event {
     /// Frozen build measurements and bounded identity inputs.
-    #[serde(default)]
     pub(crate) telemetry: crate::telemetry::EventTelemetry,
     /// Repairs a previously published outcome without counting a new attempt.
-    #[serde(default)]
     pub correction: bool,
     /// Queue/diagnostic fields shared with status consumers.
-    #[serde(default, flatten, deserialize_with = "crate::record::flattened")]
+    #[serde(flatten, deserialize_with = "crate::record::flattened")]
     pub trace: ix_build::wire::RequestTrace,
     /// transition, blocked, command_started, or refused.
-    #[serde(default = "transition_kind")]
     pub kind: String,
     /// Version of this event schema.
     pub schema_version: u32,
@@ -455,7 +392,6 @@ pub struct Event {
     /// Base priority.
     pub priority: u32,
     /// Named priority class captured at this transition.
-    #[serde(default = "default_request_class")]
     pub class: String,
     /// Configured capacity at transition time.
     pub capacity_units: u32,
@@ -467,10 +403,6 @@ pub struct Event {
     pub hold_ms: Option<u64>,
     /// Termination/failure classification, if present.
     pub reason: Option<String>,
-}
-
-fn transition_kind() -> String {
-    "transition".to_owned()
 }
 
 impl Request {
@@ -943,7 +875,7 @@ impl State {
             telemetry: crate::telemetry::EventTelemetry::for_request(request, config),
             correction: false,
             trace: request.trace_snapshot(clock),
-            kind: transition_kind(),
+            kind: "transition".to_owned(),
             schema_version: 1,
             event_id: format!("{}:e{}", self.store_id, self.next_event),
             request_id: id.clone(),
@@ -1399,6 +1331,7 @@ mod tests;
 
 /// Durable acknowledgement of a successfully published telemetry ledger.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExportCheckpoint {
     pub store_id: String,
     pub sequence: u64,

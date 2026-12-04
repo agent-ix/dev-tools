@@ -72,25 +72,6 @@ fn kache_wrapper_binary_health_is_not_executable_presence_alone() {
     assert!(!healthy(Path::new("/missing/kache")));
 }
 
-/// Provenance: SWM-409; old persisted lease records retain an explicit unknown decision.
-#[test]
-fn kache_wrapper_legacy_lease_record_defaults_are_unrecorded()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut record = serde_json::to_value(crate::model::LeaseRecord::default())?;
-    let object = record
-        .as_object_mut()
-        .ok_or("lease record is not an object")?;
-    object.remove("cache_wrapper");
-    object.remove("cache_wrapper_status");
-    let restored: crate::model::LeaseRecord = serde_json::from_value(record)?;
-    assert_eq!(
-        restored.cache_wrapper_status,
-        CacheWrapperStatus::Unrecorded
-    );
-    assert!(restored.cache_wrapper.is_none());
-    Ok(())
-}
-
 /// Provenance: SWM-409; configured binary overrides PATH for wrappers and both sampler routes.
 #[test]
 fn kache_wrapper_policy_executable_takes_precedence_without_path_lookup() {
@@ -135,7 +116,7 @@ fn kache_wrapper_policy_paths_resolve_from_the_configuration_directory()
 #[test]
 fn kache_wrapper_mode_role_matrix_and_caller_local_override()
 -> Result<(), Box<dyn std::error::Error>> {
-    for mode in ["local", "shared", "both"] {
+    for mode in ["local", "shared"] {
         for role in ["client", "server"] {
             let policy: CachePolicy =
                 serde_json::from_value(serde_json::json!({"mode":mode,"cache_role":role}))?;
@@ -171,9 +152,9 @@ fn kache_wrapper_mode_role_matrix_and_caller_local_override()
     Ok(())
 }
 
-/// Provenance: SWM-409 delta review; errors name the invalid policy field, and legacy files still load.
+/// Provenance: SWM-409 delta review; errors name the invalid policy field, and partial files load with defaults.
 #[test]
-fn kache_wrapper_config_loader_reports_bad_mode_and_role_and_loads_legacy_policy()
+fn kache_wrapper_config_loader_reports_bad_mode_and_role_and_loads_partial_policy()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let path = root.path().join("policy.json");

@@ -5,13 +5,9 @@ use super::*;
 pub(super) fn capture(home: &Path, macos: bool, kache: Option<&Path>) -> Result<String> {
     let mut preserved = String::new();
     let names: &[&str] = if macos {
-        &[
-            "com.agentix.locked-build-metrics.plist",
-            "com.agent-ix.locked-build-metrics.plist",
-            "com.agent-ix.ix-build-metrics.plist",
-        ]
+        &["com.agent-ix.ix-build-metrics.plist"]
     } else {
-        &["locked-build-metrics.service", "ix-build-metrics.service"]
+        &["ix-build-metrics.service"]
     };
     let directory = home.join(if macos {
         "Library/LaunchAgents"

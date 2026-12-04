@@ -164,10 +164,10 @@ fn request(sequence: u64, priority: u32, units: u32, time: u64) -> Request {
         class: "periodic".to_owned(),
         memory_cap_bytes: Some(100),
         memory_reservation_bytes: None,
-        memory_limit_key: None,
+        memory_limit_key: Some("request.memory_bytes".into()),
         memory_cargo_jobs: None,
         memory_rust_test_threads: None,
-        memory_parallelism: None,
+        memory_parallelism: 1,
         caller_cargo_build_jobs: None,
         caller_rust_test_threads: None,
         caller_cargo_incremental: None,
@@ -233,7 +233,7 @@ fn stable_boot_identity_and_timestamp_jitter_never_expire_healthy_leases() {
     state.boot_time = 0;
     assert!(!state.rebooted(None, 10_000));
     state.boot_time = 10_000;
-    // Upgrade adopts a UUID without declaring the existing host rebooted.
+    // First observation of a boot UUID without declaring the existing host rebooted.
     assert!(!state.rebooted(Some("boot-a"), 10_600));
     state.boot_id = Some("boot-a".to_owned());
     assert!(!state.rebooted(Some("boot-a"), 10_600));
@@ -725,6 +725,7 @@ fn every_terminal_path_has_code_limit_measurement_and_roundtrips() -> Result<()>
         running.started_at_ms = Some(20);
         running.started_clock_ms = Some(20);
         running.memory_cap_bytes = Some(24_000_000_000);
+        running.memory_limit_key = Some("policy.memory_limit_per_job_bytes*parallelism".into());
         running.measured_memory_bytes = Some(25_000_000_000);
         running.watchdog = Some(ProcessIdentity {
             pid: 42,
