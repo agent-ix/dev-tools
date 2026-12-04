@@ -440,7 +440,7 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 }),
                 memory_cargo_jobs,
                 memory_rust_test_threads,
-                memory_parallelism: Some(memory_parallelism),
+                memory_parallelism,
                 caller_cargo_build_jobs,
                 caller_rust_test_threads,
                 caller_cargo_incremental,
@@ -665,9 +665,7 @@ pub(crate) fn admission_memory_cap(
                 )));
         }
     }
-    if (request.memory_parallelism.is_none() && request.memory_cap_bytes.is_some())
-        || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
-    {
+    if request.memory_limit_key.as_deref() == Some("request.memory_bytes") {
         let cap = request.memory_cap_bytes.unwrap_or(0);
         validate_request_memory_cap(config, &request.class, cap)?;
         return Ok(cap);
@@ -896,8 +894,7 @@ pub(crate) fn admission_reservation(
     config: &Config,
     active_units: u32,
 ) -> Result<u64> {
-    if (request.memory_parallelism.is_none() && request.memory_cap_bytes.is_some())
-        || request.memory_limit_key.as_deref() == Some("request.memory_bytes")
+    if request.memory_limit_key.as_deref() == Some("request.memory_bytes")
         || config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted
     {
         return Ok(request.reservation_bytes());
@@ -1055,7 +1052,6 @@ fn prepare_request_environment(
     config: &crate::config::Config,
     request: &Request,
     arguments: &mut Vec<String>,
-    active_units: u32,
 ) -> PreparedBuildEnvironment {
     let invocation = cargo_invocation(
         &request.command,
@@ -1064,23 +1060,18 @@ fn prepare_request_environment(
     );
     let mut reserved_config = config.clone();
     let mut no_arguments = Vec::new();
-    let (settings, pressure) = if let Some(parallelism) = request.memory_parallelism {
-        reserved_config.cargo_build_jobs = Some(request.memory_cargo_jobs.unwrap_or(parallelism));
-        reserved_config.rust_test_threads = if invocation.is_some() {
-            request.memory_rust_test_threads
-        } else {
-            Some(parallelism)
-        };
-        (&reserved_config, 1)
+    let parallelism = request.memory_parallelism;
+    reserved_config.cargo_build_jobs = Some(request.memory_cargo_jobs.unwrap_or(parallelism));
+    reserved_config.rust_test_threads = if invocation.is_some() {
+        request.memory_rust_test_threads
     } else {
-        (config, active_units)
+        Some(parallelism)
     };
+    let (settings, pressure) = (&reserved_config, 1);
     let environment_arguments = if let Some(invocation) = &invocation {
         &mut arguments[invocation.index..]
-    } else if request.memory_parallelism.is_some() {
-        no_arguments.as_mut_slice()
     } else {
-        arguments.as_mut_slice()
+        no_arguments.as_mut_slice()
     };
     let prepared = prepare_build_environment(
         settings,
@@ -1371,7 +1362,7 @@ pub struct Report {
     pub queue_hold: Option<crate::queue::Hold>,
     /// Current hold age in milliseconds, if admission is paused.
     pub queue_hold_age_ms: Option<u64>,
-    /// Active request ids the installer is waiting to finish.
+    /// Running request ids that continue while admission is held.
     pub queue_hold_waiting_for: Vec<String>,
     /// Effective policy path, symlink target, digest and modification time.
     pub policy_file: crate::policy::FileReport,
@@ -1421,6 +1412,19 @@ pub struct Report {
     pub next_event_sequence: u64,
 }
 
+/// Status rows name blockers `current_blocked_reasons` and `historical_blocked_reasons`;
+/// the trace's own cumulative `blocked_reasons` is not a third name.
+fn without_blocked_reasons<S: serde::Serializer>(
+    trace: &ix_build::wire::RequestTrace,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(trace).map_err(serde::ser::Error::custom)?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("blocked_reasons");
+    }
+    serde::Serialize::serialize(&value, serializer)
+}
+
 /// One redacted request, including exact wait/hold ages and uncertainty.
 #[derive(Serialize)]
 pub struct RequestReport {
@@ -1439,7 +1443,7 @@ pub struct RequestReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_publication: Option<crate::cache_publish::Publication>,
     /// Shared diagnostic and queue analysis fields.
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "without_blocked_reasons")]
     pub trace: ix_build::wire::RequestTrace,
     /// Memory needed by this queued request.
     pub memory_needed_bytes: Option<u64>,
@@ -1814,7 +1818,6 @@ fn status_with_clock(
                     if request.phase == Phase::Queued {
                         trace.position = positions.get(&request.id.0).copied();
                     }
-                    trace.blocked_reasons = current_blocked_reasons.clone();
                     trace
                 },
                 current_blocked_reasons,
@@ -2820,47 +2823,45 @@ fn allocate_request_memory(
 ) -> Result<()> {
     let measured_per_job = state.memory_history.per_job(&state.find(id)?.class, config);
     let request = state.find_mut(id)?;
-    if request.memory_parallelism.is_some() || request.memory_cap_bytes.is_none() {
-        let (jobs, threads, parallelism) = resolve_memory_parallelism(
-            config,
-            &request.class,
-            request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
-            &request.command,
-            request.caller_cargo_build_jobs.as_deref(),
-            request.caller_rust_test_threads.as_deref(),
-            request.units,
-            active_units,
-        );
-        if request.memory_limit_key.as_deref() != Some("request.memory_bytes") {
-            request.memory_cap_bytes =
-                Some(estimate_memory_lease(config, &request.class, parallelism)?);
-            if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted {
-                request.memory_reservation_bytes = Some(
-                    measured_per_job
-                        .checked_mul(u64::from(parallelism))
-                        .ok_or_else(|| {
-                            Error::new(ErrorCode::Request, "measured reservation overflows")
-                        })?,
-                );
-            }
-            request.memory_limit_key = Some(
-                if config.memory_per_job_by_class.contains_key(&request.class) {
-                    format!(
-                        "policy.memory_per_job_by_class.{}*parallelism",
-                        request.class
-                    )
-                } else {
-                    "policy.memory_limit_per_job_bytes*parallelism".into()
-                },
+    let (jobs, threads, parallelism) = resolve_memory_parallelism(
+        config,
+        &request.class,
+        request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
+        &request.command,
+        request.caller_cargo_build_jobs.as_deref(),
+        request.caller_rust_test_threads.as_deref(),
+        request.units,
+        active_units,
+    );
+    if request.memory_limit_key.as_deref() != Some("request.memory_bytes") {
+        request.memory_cap_bytes =
+            Some(estimate_memory_lease(config, &request.class, parallelism)?);
+        if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted {
+            request.memory_reservation_bytes = Some(
+                measured_per_job
+                    .checked_mul(u64::from(parallelism))
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Request, "measured reservation overflows")
+                    })?,
             );
         }
-        request.memory_cargo_jobs = jobs;
-        request.memory_rust_test_threads = threads;
-        request.memory_parallelism = Some(parallelism);
-        let mut arguments = request.command.get(1..).unwrap_or_default().to_vec();
-        request.lease_record =
-            Some(prepare_request_environment(config, request, &mut arguments, active_units).record);
+        request.memory_limit_key = Some(
+            if config.memory_per_job_by_class.contains_key(&request.class) {
+                format!(
+                    "policy.memory_per_job_by_class.{}*parallelism",
+                    request.class
+                )
+            } else {
+                "policy.memory_limit_per_job_bytes*parallelism".into()
+            },
+        );
     }
+    request.memory_cargo_jobs = jobs;
+    request.memory_rust_test_threads = threads;
+    request.memory_parallelism = parallelism;
+    let mut arguments = request.command.get(1..).unwrap_or_default().to_vec();
+    request.lease_record =
+        Some(prepare_request_environment(config, request, &mut arguments).record);
     Ok(())
 }
 
@@ -3843,17 +3844,8 @@ fn start_command(
         let program = direct_scope_launcher.as_ref().unwrap_or(program);
         let group = i32::try_from(watchdog.pid)
             .map_err(|_| Error::new(ErrorCode::State, "command group out of range"))?;
-        // Creation and every quiescence decision share the durable store lock.
-        let active_units = state
-            .requests
-            .iter()
-            .filter(|candidate| candidate.phase == Phase::Running)
-            .fold(0_u32, |total, candidate| {
-                total.saturating_add(candidate.units)
-            });
         let mut arguments = request.command[1..].to_vec();
-        let environment =
-            prepare_request_environment(config, &request, &mut arguments, active_units);
+        let environment = prepare_request_environment(config, &request, &mut arguments);
         let memory_cap = request.memory_cap_bytes;
         let mut lease_record = environment.record;
         if enforcement == MemoryEnforcement::SystemdScope {

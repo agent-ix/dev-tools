@@ -355,7 +355,6 @@ fn status_separates_current_policy_blocks_from_accumulated_history() -> Result<(
     );
     assert!(request.historical_blocked_reasons[0].seconds >= 70.0);
     assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
-    assert!(request.trace.blocked_reasons.is_empty());
     config.memory_reserve_bytes = 16_000_000_000;
     std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
     let report = status(&store)?;
@@ -408,7 +407,6 @@ fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<(
         .find(|r| r.request_id == running)
         .ok_or_else(|| Error::new(ErrorCode::State, "running fixture missing"))?;
     assert!(running_report.current_blocked_reasons.is_empty());
-    assert!(running_report.trace.blocked_reasons.is_empty());
     assert_eq!(running_report.reason, None);
     assert!(running_report.queue_hold.is_none());
     assert_eq!(
@@ -427,15 +425,14 @@ fn status_names_hold_on_every_waiter_and_separates_running_history() -> Result<(
     assert_eq!(json["queue_hold"]["reason"], hold.reason);
     assert!(
         waiter
-            .trace
-            .blocked_reasons
+            .current_blocked_reasons
             .iter()
             .any(|b| b.reason == "queue_hold" && b.seconds == 2.0)
     );
-    assert_eq!(
-        serde_json::to_value(&waiter.trace.blocked_reasons)?,
-        serde_json::to_value(&waiter.current_blocked_reasons)?
-    );
+    // The row names current and historical blockers; the trace alias is not emitted.
+    assert!(json.get("blocked_reasons").is_none());
+    assert!(json.get("current_blocked_reasons").is_some());
+    assert!(json.get("historical_blocked_reasons").is_some());
     assert_eq!(std::fs::read(store.path.join("state.json"))?, before);
     crate::queue::resume(&store)?;
     let resumed = status(&store)?;
@@ -2997,11 +2994,11 @@ fn memory_charge_uses_cargo_jobs_and_non_cargo_environment_is_capped_by_units() 
     request.command = make_command.to_vec();
     request.caller_cargo_build_jobs = Some("16".to_owned());
     request.caller_rust_test_threads = Some("12".to_owned());
-    request.memory_parallelism = Some(parallelism);
+    request.memory_parallelism = parallelism;
     request.memory_rust_test_threads = threads;
     request.memory_cargo_jobs = jobs;
     let mut arguments = request.command[1..].to_vec();
-    let environment = prepare_request_environment(&policy, &request, &mut arguments, 1);
+    let environment = prepare_request_environment(&policy, &request, &mut arguments);
     assert_eq!(environment.cargo_build_jobs_env.as_deref(), Some("1"));
     assert_eq!(environment.rust_test_threads_env.as_deref(), Some("1"));
     Ok(())
@@ -3194,11 +3191,10 @@ fn start_environment_uses_the_exact_job_count_reserved_by_its_memory_cap() -> Re
         &start_policy,
         &store.transaction(|state, _| Ok(state.find(&high_parallelism)?.clone()))?,
         &mut high_arguments,
-        16,
     );
     let mut low_arguments = vec!["build".to_owned()];
     let low_environment =
-        prepare_request_environment(&start_policy, &low_request, &mut low_arguments, 1);
+        prepare_request_environment(&start_policy, &low_request, &mut low_arguments);
     assert_eq!(high_environment.record.cargo_build_jobs, Some(16));
     assert_eq!(low_environment.record.cargo_build_jobs, Some(2));
     assert_eq!(
@@ -4435,18 +4431,27 @@ fn target_cleanup_treats_walk_bound_as_oversized_and_removes_symlink_tree() -> R
     Ok(())
 }
 
-/// Trace: FR-015-AC-10
+/// Trace: FR-015-AC-10, FR-005-AC-4
 #[test]
-fn corrupt_metrics_ledger_is_reported_without_replacing_history() -> Result<()> {
+fn corrupt_metrics_ledger_is_rebaselined_and_admission_succeeds() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
+    let first = queued(&store)?;
     std::fs::write(store.path.join("metrics.json"), "{broken")?;
-    assert!(queued(&store).is_err());
-    assert!(metrics(&store).is_err());
-    assert_eq!(
-        std::fs::read_to_string(store.path.join("metrics.json"))?,
-        "{broken"
+    let second = queued(&store)?;
+    store.transaction(|state, _| {
+        state.find(&first)?;
+        state.find(&second)?;
+        Ok(())
+    })?;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(
+            store.path.join("metrics.json")
+        )?)
+        .is_ok(),
+        "the ledger is rewritten valid"
     );
+    metrics(&store)?;
     Ok(())
 }
 
@@ -5410,7 +5415,7 @@ fn grant_recomputes_class_reservations_and_explicit_jobs_keep_four() -> Result<(
             );
             let mut args = r.command[1..].to_vec();
             assert_eq!(
-                prepare_request_environment(config, r, &mut args, 8)
+                prepare_request_environment(config, r, &mut args)
                     .record
                     .cargo_build_jobs,
                 r.memory_cargo_jobs
@@ -6355,7 +6360,7 @@ fn automatic_and_fixed_caps_obey_the_default_request_bound_with_numeric_refusals
         assert_eq!(state.find(&id)?.trace.lifecycle_state, "refused");
         let mut fixed = state.find(&id)?.clone();
         fixed.memory_cap_bytes = Some(52_000_000_000);
-        fixed.memory_parallelism = None;
+        fixed.memory_limit_key = Some("request.memory_bytes".into());
         assert!(admission_memory_cap(&fixed, &config, 1).is_err());
         config.max_request_memory = Some(52_000_000_000);
         assert_eq!(admission_memory_cap(&fixed, &config, 1)?, 52_000_000_000);
@@ -6574,13 +6579,13 @@ fn memory_ceiling_fits_jobs_from_cli_environment_and_defaults_and_launches_them(
             let id = queued(&store)?;
             let mut request = store.transaction(|state, _| Ok(state.find(&id)?.clone()))?;
             request.command = command.clone();
-            request.memory_parallelism = Some(parallelism);
+            request.memory_parallelism = parallelism;
             request.memory_cargo_jobs = jobs;
             request.memory_rust_test_threads = threads;
             request.caller_cargo_build_jobs = env.map(str::to_owned);
             request.caller_rust_test_threads = Some("4".into());
             let mut arguments = command[1..].to_vec();
-            let prepared = prepare_request_environment(&config, &request, &mut arguments, 1);
+            let prepared = prepare_request_environment(&config, &request, &mut arguments);
             assert_eq!(prepared.cargo_build_jobs_env, Some(granted.to_string()));
             assert_eq!(prepared.rust_test_threads_env, Some(granted.to_string()));
             let mut launched = vec![command[0].clone()];
@@ -6826,7 +6831,6 @@ fn live_idle_impossible_heads_are_refused_and_automatic_jobs_fit_before_grant() 
         let request = state.find_mut(&head)?;
         // A fixed or explicit cap cannot be silently resized.
         request.memory_cap_bytes = Some(64 * GB);
-        request.memory_parallelism = None;
         request.memory_limit_key = Some("request.memory_bytes".into());
         assert!(refuse_impossible_head(state, &config, 100, 100)?);
         let refused = state.find(&head)?;
@@ -6854,7 +6858,7 @@ fn live_idle_impossible_heads_are_refused_and_automatic_jobs_fit_before_grant() 
             "--".into(),
             "--test-threads=4".into(),
         ];
-        request.memory_parallelism = Some(4);
+        request.memory_parallelism = 4;
         assert!(!refuse_impossible_head(state, &config, 100, 100)?);
         grant_memory_fixture(state, &config, &next, 100, 100)?;
         let request = state.find(&next)?;
@@ -6934,7 +6938,7 @@ fn live_four_job_queue_drains_under_the_cap_sum_and_host_reserve() -> Result<()>
                 "--".into(),
                 "--test-threads=4".into(),
             ];
-            r.memory_parallelism = Some(4);
+            r.memory_parallelism = 4;
             r.memory_cap_bytes = Some(40 * GB);
         }
         let mut host = HostSample {

@@ -67,6 +67,24 @@ pub(crate) fn is_installed_host_namespace(
         })
 }
 
+/// The install journal; its presence means a binary swap may need rolling back.
+pub(crate) const INSTALL_JOURNAL: &str = "install-transaction.json";
+
+/// Members of the store directory that are host-level, not queue state: the lock
+/// files, the host namespace marker, the policy audit trail and the install backup.
+/// `ix-build reset` leaves them in place.
+pub(crate) fn is_host_member(name: &str) -> bool {
+    matches!(
+        name,
+        "lock"
+            | "admission.lock"
+            | "host-namespace.json"
+            | "host-namespace.lock"
+            | "policy-ledger.json"
+            | "install-backup"
+    ) || name.starts_with("policy-backup-")
+}
+
 /// The one host directory: `~/.ix/ix-build`. Nothing else is read or written
 /// for host policy, install records or the default queue store.
 pub(crate) fn host_root(home: Option<&Path>) -> Result<PathBuf> {
@@ -123,17 +141,18 @@ pub(crate) fn shared_root() -> Result<PathBuf> {
     private_directory(&shared_path()?)
 }
 
-/// Explicit `--state` / `IX_BUILD_STATE` paths are used as given, except that
-/// a store under the system temporary directory is refused: temporary cleaners
-/// delete files that are read often but written rarely, which loses queue state.
-pub(crate) fn state_path(explicit: Option<&Path>) -> Result<PathBuf> {
-    match explicit {
-        Some(path) => {
-            refuse_temporary(path)?;
-            Ok(path.to_owned())
-        }
-        None => shared_path(),
-    }
+/// The one store path: an explicit `--state` / `IX_BUILD_STATE`, else the default
+/// under `home`. A store under the system temporary directory is refused here,
+/// for all three sources, so the client fails before it spawns a worker: temporary
+/// cleaners delete files that are read often but written rarely, which loses queue
+/// state.
+pub(crate) fn state_path(explicit: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
+    let path = match explicit {
+        Some(path) => path.to_owned(),
+        None => default_state(home)?,
+    };
+    refuse_temporary(&path)?;
+    Ok(path)
 }
 
 /// Resolve the longest existing prefix, so a not-yet-created store is judged
@@ -275,6 +294,7 @@ pub(crate) fn access_denied(error: &std::io::Error) -> bool {
 mod tests {
     use super::*;
 
+    /// Trace: FR-011-AC-7
     #[test]
     fn default_store_and_policy_live_under_the_home_ix_directory_never_under_temp() -> Result<()> {
         let home = std::path::Path::new("/home/fixture");
@@ -291,6 +311,7 @@ mod tests {
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7
     #[test]
     fn explicit_state_under_the_system_temp_directory_is_refused_with_a_reason() -> Result<()> {
         for path in [
@@ -298,14 +319,24 @@ mod tests {
             "/tmp/ix-build-state".into(),
             "/private/tmp/ix-build-state".into(),
         ] {
-            let error = state_path(Some(&path))
+            let error = state_path(Some(&path), None)
                 .err()
                 .ok_or_else(|| Error::new(ErrorCode::State, "temporary state path was accepted"))?;
             assert!(error.message.contains("system temporary directory"));
             assert!(error.message.contains(&path.display().to_string()));
         }
         let elsewhere = Path::new("/var/lib/ix-build-fixture");
-        assert_eq!(state_path(Some(elsewhere))?, elsewhere);
+        assert_eq!(state_path(Some(elsewhere), None)?, elsewhere);
+        // The default is judged by the same rule: a HOME under the temporary directory is refused.
+        let home = std::env::temp_dir().join("fixture-home");
+        let error = state_path(None, Some(&home))
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "temporary default store was accepted"))?;
+        assert!(error.message.contains("system temporary directory"));
+        assert_eq!(
+            state_path(None, Some(Path::new("/home/fixture")))?,
+            Path::new("/home/fixture/.ix/ix-build/state")
+        );
         Ok(())
     }
 

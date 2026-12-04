@@ -88,14 +88,6 @@ pub struct Hold {
     pub deadline_ms: u64,
 }
 
-/// Optional diagnostics, identity-bound so stale metadata cannot describe a new hold.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct HoldMetadata {
-    pub id: String,
-    pub holder: String,
-}
-
 pub(crate) fn pause(store: &Store, alert_after_ms: u64) -> Result<Hold> {
     let _guard = store.try_lock_member("admission.lock")?.ok_or_else(|| {
         Error::new(
@@ -132,13 +124,6 @@ fn write_hold(store: &Store, kind: &str, since_ms: u64, deadline_ms: u64) -> Res
         reason: kind.to_owned(),
         deadline_ms,
     };
-    store.write_atomic(
-        "queue-hold.meta.json",
-        &serde_json::to_vec(&HoldMetadata {
-            id: hold.id.clone(),
-            holder: hold.holder.clone(),
-        })?,
-    )?;
     store.write_atomic(
         "queue-hold.json",
         &serde_json::to_vec(&Mode::Held { hold: hold.clone() })?,

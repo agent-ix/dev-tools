@@ -283,6 +283,7 @@ mod tests {
 mod store_health_tests {
     use super::*;
 
+    /// Trace: FR-005-AC-4
     #[test]
     fn exporter_reports_store_availability_and_refusal_counts_by_code() -> Result<()> {
         let root = tempfile::tempdir()?;

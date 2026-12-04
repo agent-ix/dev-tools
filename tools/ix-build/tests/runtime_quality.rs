@@ -30,7 +30,7 @@ fn check_install_checks_environment_selected_store_and_reports_missing_binary()
     std::fs::create_dir(root.path().join("state"))?;
     std::fs::write(
         root.path().join("state/state.json"),
-        br#"{"schema_version":3,"min_reader_version":99}"#,
+        br#"{"schema_version":4,"min_reader_version":99}"#,
     )?;
     let output = check_command(root.path())?.output()?;
     assert!(!output.status.success());

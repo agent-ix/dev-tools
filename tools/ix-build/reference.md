@@ -55,7 +55,7 @@ Rules:
    nonnegative byte value. It backs up the previous bytes and records the policy hash
    in `policy-ledger.json` and prints the field's before/after values.
    Plain file edits are supported; this command is an optional convenience.
-7. Store schema 3 declares `min_reader_version: 3`. Readers check the header
+7. Store schema 4 declares `min_reader_version: 4`. Readers check the header
    before decoding request payloads, and decoding rejects unknown fields. Any
    other schema, or an unknown field, returns `IB_STORE_VERSION` naming the
    file and the store, with the `ix-build reset` step.
@@ -125,7 +125,8 @@ The following projection was captured from `ix-build status` on ix-build
   "request_id": "store-a:r1181",
   "lifecycle_state": "succeeded",
   "queued_seconds": 5.678,
-  "blocked_reasons": [{
+  "current_blocked_reasons": [],
+  "historical_blocked_reasons": [{
     "reason": "memory_budget",
     "value": 60000000000.0,
     "limit": 51539607552.0,
@@ -144,7 +145,7 @@ The captured snapshot returned `[{"owner":"user@host-a:work","count":1}]`.
 Print the current queue, with reason names joined safely:
 
 ```sh
-ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.owner, .request_id, .lifecycle_state, .queued_seconds, ([.blocked_reasons[].reason] | join(","))] | @tsv'
+ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.owner, .request_id, .lifecycle_state, .queued_seconds, ([.current_blocked_reasons[].reason] | join(","))] | @tsv'
 ```
 
 The captured snapshot had one running request and no queued requests, so the
@@ -540,11 +541,16 @@ A running command's nonzero result is preserved as its own outcome.
 `ix-build reset` recovers a store that admission cannot use, for example after
 `IB_STATE_UNAVAILABLE` or `IB_STORE_VERSION`. It does not read the store, so it
 works on a corrupt, partial or other-schema store. It refuses and lists the pids
-while any `ix-build` lease, worker or watchdog for that store is alive. Otherwise
-it renames the whole state directory to
-`~/.ix/ix-build/archive/<UTC YYYYmmddTHHMMSSZ>/`, creates an empty store and
-prints `{"archive": ..., "store": ...}`. Queued and running requests in the
-archived store are not carried over. `install-tools` never runs it.
+while any `ix-build` process that may use that store is alive, including one whose
+store cannot be determined. Otherwise it moves the queue members of the state
+directory to `archive/<UTC YYYYmmddTHHMMSSZ>/` next to it, which is on the same
+filesystem, so the move is a rename. The lock files, `host-namespace.json`,
+`policy-ledger.json` and `policy-backup-*` stay in place. It prints
+`{"archive": ..., "store": ...}`; `archive` is null when there was no queue.
+Queued and running requests in the archived queue are not carried over. Reset
+refuses a directory that is not an ix-build store, a store with an unfinished
+`install-transaction.json`, and a store whose locks are held. `install-tools`
+never runs it.
 
 A missing, corrupt or gapped metrics ledger never refuses admission. The ledger
 is rebaselined at the current event and the loss is counted in
@@ -746,7 +752,7 @@ signals in `current_blocked_reasons`, with observed values and limits.
 
 Quiet high occupancy appears in `status.memory_pressure_warnings` as
 `swap_occupied_quiet`, with occupancy as `value` and its threshold as `limit`.
-Warnings never enter `blocked_reasons` or accumulate blocked-time metrics.
+Warnings never enter `current_blocked_reasons`, `historical_blocked_reasons` or accumulate blocked-time metrics.
 If the paging interface is absent, high occupancy instead warns with
 `swap_activity_unavailable`; the combined occupancy/RAM gate still applies.
 

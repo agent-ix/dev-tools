@@ -103,7 +103,7 @@ fn a_corrupt_store_names_its_file_and_reset_archives_it_for_a_fresh_queue() -> T
         std::fs::read(archive.join("state.json"))?,
         b"{\"schema_version\":2,\"surprise\":1}"
     );
-    assert_eq!(std::fs::read_dir(&state)?.count(), 0);
+    assert!(!state.join("state.json").exists());
 
     let admitted = invoke(root.path(), &["run", "--", "/usr/bin/true"])?;
     assert!(admitted.status.success(), "{}", text(&admitted.stderr));
@@ -148,5 +148,55 @@ fn reset_refuses_and_lists_pids_while_a_lease_is_live() -> TestResult {
     build.wait()?;
     assert!(refused, "{stderr}");
     assert!(untouched, "reset touched a live store");
+    Ok(())
+}
+
+/// The layout `install-tools` leaves in the store: lock files and records, no
+/// queue yet. The first build must be admitted.
+/// Trace: FR-005-AC-4
+#[test]
+fn a_freshly_installed_store_admits_its_first_run() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let root = home()?;
+    let state = root.path().join(".ix/ix-build/state");
+    std::fs::create_dir_all(&state)?;
+    for directory in [
+        root.path().join(".ix"),
+        root.path().join(".ix/ix-build"),
+        state.clone(),
+    ] {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    for (member, bytes) in [
+        ("admission.lock", String::new()),
+        ("lock", String::new()),
+        (
+            "service-binary.json",
+            serde_json::to_string(env!("CARGO_BIN_EXE_ix-build"))?,
+        ),
+        ("failures.jsonl", String::new()),
+    ] {
+        std::fs::write(state.join(member), bytes)?;
+    }
+    let output = invoke(root.path(), &["run", "--", "/usr/bin/true"])?;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(state.join("state.json").is_file());
+    Ok(())
+}
+
+/// A HOME under the system temporary directory refuses the default store up
+/// front, with the reason, and creates nothing.
+/// Trace: FR-011-AC-7
+#[test]
+fn a_home_under_the_system_temporary_directory_is_refused_up_front() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let output = invoke(root.path(), &["run", "--", "/usr/bin/true"])?;
+    assert!(!output.status.success());
+    assert!(
+        text(&output.stderr).contains("system temporary directory"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(!root.path().join(".ix").exists());
     Ok(())
 }

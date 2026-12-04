@@ -296,7 +296,7 @@ pub(crate) struct Request {
     /// Rust test thread count paired with the reserved memory lease.
     pub memory_rust_test_threads: Option<u32>,
     /// Effective Cargo jobs (or non-Cargo resource units) charged to this lease.
-    pub memory_parallelism: Option<u32>,
+    pub memory_parallelism: u32,
     /// Caller-supplied build env values captured when the lease was queued.
     pub caller_cargo_build_jobs: Option<String>,
     /// Caller-supplied test-thread env value captured when the lease was queued.

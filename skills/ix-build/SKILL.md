@@ -93,12 +93,12 @@ Observed result, with owner anonymized:
 Print queued owner, request id, state, wait seconds and reason names:
 
 ```sh
-ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.owner, .request_id, .lifecycle_state, .queued_seconds, ([.blocked_reasons[].reason] | join(","))] | @tsv'
+ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.owner, .request_id, .lifecycle_state, .queued_seconds, ([.current_blocked_reasons[].reason] | join(","))] | @tsv'
 ```
 
 The observed queue was empty, so the second command printed no rows while the
-owner count included one running request. `blocked_reasons` is `[]` when no
-block was recorded. See [status JSON](../../tools/ix-build/reference.md#status-json)
+owner count included one running request. `current_blocked_reasons` is `[]` when no
+block is active. See [status JSON](../../tools/ix-build/reference.md#status-json)
 for the captured object shape and field meanings.
 
 One elected scheduler batches admissions every 250 ms and recovery every two
@@ -203,7 +203,7 @@ jitter, so small clock changes do not expire live leases.
 
 Queued requests expose `memory_needed_bytes`, `memory_free_budget_bytes`,
 `position`, `queue_depth_at_enqueue`, requested/granted jobs and memory,
-per-state timestamps/durations, and current `blocked_reasons` with observed
+per-state timestamps/durations, and `current_blocked_reasons` with observed
 value, limit and seconds. Reasons can overlap. Lease-accounted memory-blocked
 heads allow fitting backfill through the aging reservation until `max_wait_ms`.
 Live-available backfill stops at `(maximum priority + 1) * aging_ms`, or
@@ -248,7 +248,7 @@ admits and appears in `status.memory_pressure_warnings` as
 `swap_occupied_quiet`. High occupancy waits with `swap_io_warming_up` while
 the first activity window is collected. Missing paging interfaces skip
 activity gating and warn with `swap_activity_unavailable` instead.
-Warnings stay separate from request `blocked_reasons` and blocked-time metrics.
+Warnings stay separate from request `current_blocked_reasons` and blocked-time metrics.
 
 Set any threshold or window in `~/.ix/ix-build/policy.json` or with
 `policy set`; each admission rereads the file. `policy show` includes each
@@ -286,8 +286,9 @@ the installer.
 `IB_STATE_UNAVAILABLE` and `IB_STORE_VERSION` name the bad or missing files and
 the store path. Stop all builds, then run `ix-build reset`: it refuses and lists
 the pids while any lease, worker or watchdog is alive; otherwise it moves the
-store to `~/.ix/ix-build/archive/<UTC YYYYmmddTHHMMSSZ>/`, creates an empty
-queue and prints the archive path. Never delete store files by hand, and
+queue to `archive/<UTC YYYYmmddTHHMMSSZ>/` next to the store directory (default
+`~/.ix/ix-build/archive/`) and prints the archive path; policy history and lock
+files stay in place, and it refuses a directory that is not an ix-build store. Never delete store files by hand, and
 `install-tools` never resets a store. A missing or corrupt metrics ledger never
 refuses admission; it is rebaselined and counted in
 `ix_build_telemetry_dropped_total{cause="ledger_rebaselined"}`. `status.store`

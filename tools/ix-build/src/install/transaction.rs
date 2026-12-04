@@ -5,11 +5,11 @@ use super::*;
 use std::marker::PhantomData;
 use std::time::{Duration, Instant};
 
-const JOURNAL: &str = "install-transaction.json";
+const JOURNAL: &str = crate::writable::INSTALL_JOURNAL;
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 pub(super) struct Checked {
-    shared: PathBuf,
+    store: crate::store::Store,
 }
 pub(super) struct Locked;
 pub(super) struct Swapped;
@@ -45,21 +45,16 @@ enum Original {
 
 impl Checked {
     /// An interrupted earlier install is rolled back before another begins.
-    pub(super) fn new(shared: &Path) -> Result<Self> {
-        recover(shared)?;
-        Ok(Self {
-            shared: shared.to_owned(),
-        })
+    pub(super) fn new(store: crate::store::Store) -> Result<Self> {
+        recover(&store)?;
+        Ok(Self { store })
     }
 
     /// Take the admission grant and the state publication lock, sharing one deadline.
     /// Implements: FR-011-AC-7, FR-005-AC-4. Provenance: SWM-604.
     pub(super) fn lock(self) -> Result<Transaction<Locked>> {
         let started = Instant::now();
-        let store = crate::store::Store {
-            path: self.shared.clone(),
-            config_path: self.shared.join("policy.json"),
-        };
+        let store = &self.store;
         let acquire = |name| -> Result<std::fs::File> {
             let file = store.open_lock_member(name)?;
             if !crate::blocking_lock::acquire(&file, started + LOCK_WAIT)? {
@@ -73,16 +68,16 @@ impl Checked {
         let admission = acquire("admission.lock")?;
         let state = acquire("lock")?;
         // Refuse to publish a binary over a store it cannot read.
-        match std::fs::read(self.shared.join("state.json")) {
+        match std::fs::read(store.path.join("state.json")) {
             Ok(bytes) => {
-                crate::store::decode_state(&bytes, &self.shared.join("state.json"))?;
+                crate::store::decode_state(&bytes, &store.path.join("state.json"))?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         Ok(Transaction {
             inner: Some(Inner {
-                shared: self.shared,
+                shared: self.store.path,
                 locks: vec![admission, state],
                 journal: None,
             }),
@@ -252,16 +247,13 @@ fn restore(journal: &Journal) -> Result<()> {
 }
 
 /// Roll back an install that died after journaling its binary swap.
-fn recover(shared: &Path) -> Result<()> {
+fn recover(store: &crate::store::Store) -> Result<()> {
+    let shared = &store.path;
     let path = shared.join(JOURNAL);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
-    };
-    let store = crate::store::Store {
-        path: shared.to_owned(),
-        config_path: shared.join("policy.json"),
     };
     let _state = store.try_lock_member("lock")?.ok_or_else(|| {
         Error::new(
@@ -287,6 +279,13 @@ mod tests {
     use super::*;
     use ix_trace_rs::trace;
 
+    fn store_of(shared: &Path) -> crate::store::Store {
+        crate::store::Store {
+            path: shared.to_owned(),
+            config_path: shared.with_file_name("policy.json"),
+        }
+    }
+
     fn fixture(root: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
         let shared = crate::writable::private_directory(&root.join("shared"))?;
         let target = root.join("installed");
@@ -301,7 +300,9 @@ mod tests {
     fn failed_verification_rolls_the_binary_back_and_clears_the_journal() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (shared, source, target) = fixture(root.path())?;
-        let swapped = Checked::new(&shared)?.lock()?.swap(&source, &target)?;
+        let swapped = Checked::new(store_of(&shared))?
+            .lock()?
+            .swap(&source, &target)?;
         assert_eq!(std::fs::read(&target)?, b"new binary");
         let failed = swapped.verify(|| Err(Error::new(ErrorCode::State, "injected")));
         assert!(failed.is_err());
@@ -315,7 +316,7 @@ mod tests {
     fn committed_install_keeps_the_new_binary_and_leaves_no_journal() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (shared, source, target) = fixture(root.path())?;
-        Checked::new(&shared)?
+        Checked::new(store_of(&shared))?
             .lock()?
             .swap(&source, &target)?
             .verify(|| Ok(()))?
@@ -331,10 +332,12 @@ mod tests {
     fn interrupted_install_is_rolled_back_before_the_next_one_begins() -> Result<()> {
         let root = tempfile::tempdir()?;
         let (shared, source, target) = fixture(root.path())?;
-        let swapped = Checked::new(&shared)?.lock()?.swap(&source, &target)?;
+        let swapped = Checked::new(store_of(&shared))?
+            .lock()?
+            .swap(&source, &target)?;
         swapped.crash();
         assert!(shared.join(JOURNAL).exists());
-        Checked::new(&shared)?;
+        Checked::new(store_of(&shared))?;
         assert_eq!(std::fs::read(&target)?, b"old binary");
         assert!(!shared.join(JOURNAL).exists());
         Ok(())
@@ -349,7 +352,7 @@ mod tests {
             shared.join(JOURNAL),
             b"{\"stage\":\"swapped\",\"surprise\":1}",
         )?;
-        let error = Checked::new(&shared)
+        let error = Checked::new(store_of(&shared))
             .err()
             .ok_or_else(|| Error::new(ErrorCode::State, "corrupt journal accepted"))?;
         assert!(error.message.contains("install-transaction.json"));

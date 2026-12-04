@@ -44,18 +44,21 @@ admission continues.
 If `state.json` cannot be used, `IB_STATE_UNAVAILABLE` or `IB_STORE_VERSION`
 names the bad or missing files, the store path, and the recovery step: stop all
 builds, then run `ix-build reset`. `reset` refuses and lists the pids while any
-lease, worker or watchdog is alive. Otherwise it moves the whole store to
-`~/.ix/ix-build/archive/<UTC YYYYmmddTHHMMSSZ>/`, creates an empty store and
-prints the archive path as JSON. `install-tools` never resets a store.
+lease, worker or watchdog is alive. Otherwise it moves the queue members to
+`archive/<UTC YYYYmmddTHHMMSSZ>/` next to the store directory (for the default
+store, `~/.ix/ix-build/archive/`), leaves the empty store in place and prints the
+archive path as JSON. The lock files, host namespace marker and policy audit
+trail stay where they are. Reset refuses a directory that is not an ix-build
+store, a store with an unfinished install journal, and a store whose locks are
+held. `install-tools` never resets a store.
 
 `status` reports the store in a `store` object (`path`, `available`,
 `state_file_present`, `other_files`, `problem`). The metrics exporter publishes
 `ix_build_store_available` (1 or 0) and
 `ix_build_admission_refusals_total{code}` for `IB_STATE_UNAVAILABLE` and
 `IB_STORE_VERSION`.
-Prometheus metric families keep the `ix_build_*` prefix. Installation retires
-the previous monitoring units and renames their collector file, preventing
-duplicate producers. Shell startup files select the new Cargo shim.
+Prometheus metric families use the `ix_build_*` prefix. Shell startup files select
+the Cargo shim.
 
 ## Install all host admission tools
 

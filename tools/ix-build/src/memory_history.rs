@@ -38,11 +38,9 @@ pub(crate) struct MemoryHistory(BTreeMap<String, Vec<Observation>>);
 impl MemoryHistory {
     /// Trace: FR-005-AC-4
     pub(crate) fn record(&mut self, request: &Request, window: usize) {
-        let (Some(peak), Some(jobs), Some(finished_at_ms)) = (
-            request.peak_rss_bytes,
-            request.memory_parallelism,
-            request.ended_at_ms,
-        ) else {
+        let jobs = request.memory_parallelism;
+        let (Some(peak), Some(finished_at_ms)) = (request.peak_rss_bytes, request.ended_at_ms)
+        else {
             return;
         };
         if peak == 0 || jobs == 0 || window == 0 || !request.phase.terminal() {

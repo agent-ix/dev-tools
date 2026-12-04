@@ -15,13 +15,21 @@ use crate::model::{RequestId, RequestNotice, State, WorkerClaim};
 use crate::process::{IdentityState, Processes};
 
 /// The one store format this reader writes and accepts.
-pub(crate) const SCHEMA: u32 = 3;
+pub(crate) const SCHEMA: u32 = 4;
 /// The one reader version this reader writes and accepts.
-pub(crate) const READER_VERSION: u32 = 3;
+pub(crate) const READER_VERSION: u32 = 4;
 
 const STATE_LIMIT: u64 = 32 * 1024 * 1024;
 const METRICS_FILE: &str = "metrics.json";
 const REFUSALS_FILE: &str = "admission-refusals.json";
+/// Members that exist only once a queue has been created or has served requests.
+const QUEUE_MEMBERS: &[&str] = &[
+    "initialized.json",
+    "snapshot.json",
+    METRICS_FILE,
+    "queue-hold.json",
+];
+const QUEUE_MEMBER_SUFFIXES: &[&str] = &[".launch.json", ".notice.json", ".stdout", ".stderr"];
 
 /// Check the store format before decoding the request payload, so a different
 /// layout is reported as a version problem rather than as a serde failure.
@@ -105,6 +113,7 @@ struct Snapshot<S = State, M = crate::metrics::MetricsState> {
     source_metrics: Option<FileStamp>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Store {
     pub path: PathBuf,
     pub config_path: PathBuf,
@@ -155,15 +164,7 @@ impl Store {
             .unwrap_or_default()
         {
             crate::queue::Mode::Open => Ok(None),
-            crate::queue::Mode::Held { mut hold } => {
-                if let Some(meta) =
-                    self.read_member::<crate::queue::HoldMetadata>("queue-hold.meta.json", 4096)?
-                    && meta.id == hold.id
-                {
-                    hold.holder = meta.holder;
-                }
-                Ok(Some(hold))
-            }
+            crate::queue::Mode::Held { hold } => Ok(Some(hold)),
         }
     }
     /// Installed successor used by callers that survived an executable swap.
@@ -261,7 +262,6 @@ impl Store {
     }
 
     /// Provenance: SWM-515.
-    /// Provenance: SWM-515.
     pub(crate) fn read_member<T: serde::de::DeserializeOwned>(
         &self,
         name: &str,
@@ -302,7 +302,7 @@ impl Store {
     pub(crate) fn health(&self) -> StoreHealth {
         let state_path = self.path.join("state.json");
         let state_file_present = state_path.try_exists().unwrap_or(false);
-        let other_files = self.evidence_files(true, false).unwrap_or_default();
+        let other_files = self.evidence_files().unwrap_or_default();
         let problem = match self.snapshot() {
             Ok(_) => None,
             Err(error) => Some(error.message.into_string()),
@@ -364,7 +364,7 @@ impl Store {
                 );
                 return Ok((state, config));
             }
-            let evidence = self.evidence_files(true, false)?;
+            let evidence = self.evidence_files()?;
             if !evidence.is_empty() {
                 return Err(self.missing_state_error(&evidence));
             }
@@ -398,6 +398,8 @@ impl Store {
             self.check_loaded(&state, &config)?;
             metrics.bind_store(&state.store_id);
             if attempt < 3 && metrics.gap(&state) > 0 {
+                // A writer is mid-publish; give it a moment instead of rereading at once.
+                std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
                 continue;
             }
             if let Some(dropped) = metrics.rebaseline(&state)? {
@@ -457,25 +459,21 @@ impl Store {
         Ok(Some(state))
     }
 
-    /// Names of files that show a queue existed here. Lock files and pending
-    /// markers can be excluded when a fresh store is being initialized.
+    /// Names of members that prove a queue existed here. Locks, the service binary
+    /// record and the refusal counter are created by install or by a refusal and
+    /// prove nothing, so a freshly installed store still admits its first build.
     #[implements("FR-005-AC-4")]
-    fn evidence_files(&self, include_lock: bool, ignore_pending: bool) -> Result<Vec<String>> {
+    fn evidence_files(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.path)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if matches!(
-                name.to_str(),
-                Some("policy.json" | "policy-ledger.json" | "host-namespace.json")
-            ) || name.to_string_lossy().starts_with("policy-backup-")
-                || name.to_string_lossy().ends_with(".next")
-                || (!include_lock && name == "lock")
-                || (ignore_pending && name == "initialized.pending")
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if QUEUE_MEMBERS.contains(&name.as_str())
+                || QUEUE_MEMBER_SUFFIXES
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
             {
-                continue;
+                names.push(name);
             }
-            names.push(name.to_string_lossy().into_owned());
         }
         names.sort();
         Ok(names)
@@ -497,17 +495,6 @@ impl Store {
             return Ok(());
         }
         self.write_atomic("initialized.json", &serde_json::to_vec(store_id)?)
-    }
-
-    #[implements("FR-005-AC-4")]
-    fn clear_initialization_pending(&self) -> Result<()> {
-        self.reject_link("initialized.pending")?;
-        match fs::remove_file(self.path.join("initialized.pending")) {
-            Ok(()) => File::open(&self.path)?.sync_all()?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
     }
 
     /// The fresh-queue guard: list what was found instead of seeding an empty queue.
@@ -617,8 +604,15 @@ impl Store {
         read_clock: impl FnMut() -> Result<(u64, u64)>,
         operation: impl FnOnce(&mut State, &Config, u64, u64) -> Result<T>,
     ) -> Result<T> {
-        let result = self.commit_transaction(read_clock, operation);
+        // Only errors from loading and checking the store are store refusals; the
+        // operation's own errors are not.
+        let operating = std::cell::Cell::new(false);
+        let result = self.commit_transaction(read_clock, |state, config, now, clock| {
+            operating.set(true);
+            operation(state, config, now, clock)
+        });
         if let Err(error) = &result
+            && !operating.get()
             && matches!(error.code, ErrorCode::State | ErrorCode::StoreVersion)
         {
             self.note_refusal(error.code);
@@ -631,29 +625,6 @@ impl Store {
         mut read_clock: impl FnMut() -> Result<(u64, u64)>,
         operation: impl FnOnce(&mut State, &Config, u64, u64) -> Result<T>,
     ) -> Result<T> {
-        self.reject_link("initialized.pending")?;
-        let pending_marker = self.read_member::<String>("initialized.pending", 4096)?;
-        let mut fresh_initialization = match pending_marker.as_deref() {
-            None => false,
-            Some("fresh") => true,
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorCode::State,
-                    format!(
-                        "initialization marker {} is invalid{}",
-                        self.path.join("initialized.pending").display(),
-                        reset_advice(&self.path)
-                    ),
-                ));
-            }
-        };
-        if !self.path.join("state.json").try_exists()?
-            && !fresh_initialization
-            && self.evidence_files(true, false)?.is_empty()
-        {
-            self.write_atomic("initialized.pending", &serde_json::to_vec("fresh")?)?;
-            fresh_initialization = true;
-        }
         self.reject_link("lock")?;
         let lock = OpenOptions::new()
             .create(true)
@@ -690,8 +661,7 @@ impl Store {
                     );
                     (state, true)
                 } else {
-                    let evidence =
-                        self.evidence_files(!fresh_initialization, fresh_initialization)?;
+                    let evidence = self.evidence_files()?;
                     if !evidence.is_empty() {
                         return Err(self.missing_state_error(&evidence));
                     }
@@ -721,7 +691,6 @@ impl Store {
         self.check_loaded(&state, &config)?;
         if state_was_initialized {
             self.ensure_initialized_marker(&state.store_id)?;
-            self.clear_initialization_pending()?;
         }
         // The random store ID and host identify the queue, not the location
         // from which a lane happened to read identical host policy.
@@ -846,7 +815,6 @@ impl Store {
         }
         if !state_was_initialized {
             self.ensure_initialized_marker(&state.store_id)?;
-            self.clear_initialization_pending()?;
         }
         if let Err(error) = self.publish_snapshot(&state) {
             eprintln!("ix-build: status snapshot unavailable: {error}");
@@ -1024,9 +992,9 @@ mod version_tests {
     fn state_header_refuses_any_other_schema_and_names_the_file_and_reset() {
         let path = Path::new("/store/state.json");
         for bytes in [
-            br#"{"schema_version":2,"min_reader_version":3,"requests":"future-layout"}"#.as_slice(),
+            br#"{"schema_version":2,"min_reader_version":4,"requests":"future-layout"}"#.as_slice(),
             br#"{"schema_version":99,"min_reader_version":1}"#.as_slice(),
-            br#"{"schema_version":3,"min_reader_version":4}"#.as_slice(),
+            br#"{"schema_version":3,"min_reader_version":3}"#.as_slice(),
             br#"{"schema_version":1}"#.as_slice(),
         ] {
             let error = check_state_header(bytes, path).err();
@@ -1039,7 +1007,7 @@ mod version_tests {
             assert!(message.contains("ix-build reset"), "{message}");
         }
         assert!(
-            check_state_header(br#"{"schema_version":3,"min_reader_version":3}"#, path).is_ok()
+            check_state_header(br#"{"schema_version":4,"min_reader_version":4}"#, path).is_ok()
         );
     }
 
@@ -1051,7 +1019,7 @@ mod version_tests {
         store.transaction(|_, _| Ok(()))?;
         let mut cache: serde_json::Value =
             serde_json::from_slice(&std::fs::read(store.path.join("snapshot.json"))?)?;
-        cache["state"]["min_reader_version"] = 4.into();
+        cache["state"]["min_reader_version"] = 5.into();
         std::fs::write(
             store.path.join("snapshot.json"),
             serde_json::to_vec(&cache)?,
@@ -1114,6 +1082,32 @@ mod version_tests {
         Ok(())
     }
 
+    /// The layout `install-tools` leaves: lock files and records, no queue yet.
+    #[test]
+    #[trace("FR-005-AC-4")]
+    fn a_freshly_installed_store_admits_its_first_build() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = fixture(root.path())?;
+        for member in [
+            "admission.lock",
+            "lock",
+            "service-binary.json",
+            "admission-refusals.json",
+            "failures.jsonl",
+        ] {
+            std::fs::write(
+                store.path.join(member),
+                if member.ends_with("json") { "{}" } else { "" },
+            )?;
+        }
+        let health = store.health();
+        assert!(health.available, "{:?}", health.problem);
+        assert!(health.other_files.is_empty(), "{:?}", health.other_files);
+        enqueue(&store)?;
+        assert!(store.path.join("state.json").is_file());
+        Ok(())
+    }
+
     #[test]
     #[trace("FR-005-AC-4")]
     fn missing_state_without_a_snapshot_refuses_and_lists_the_evidence_files() -> Result<()> {
@@ -1164,10 +1158,8 @@ mod version_tests {
             Some(ErrorCode::Request)
         );
         assert!(!store.path.join("initialized.json").exists());
-        assert!(store.path.join("initialized.pending").is_file());
         store.transaction(|_, _| Ok(()))?;
         assert!(store.path.join("initialized.json").is_file());
-        assert!(!store.path.join("initialized.pending").exists());
         Ok(())
     }
 

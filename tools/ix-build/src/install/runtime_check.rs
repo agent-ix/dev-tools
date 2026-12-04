@@ -170,13 +170,13 @@ mod tests {
         let root = tempfile::tempdir()?;
         store_header(root.path())?;
         let path = root.path().join("state.json");
-        std::fs::write(&path, br#"{"schema_version":3,"min_reader_version":99}"#)?;
+        std::fs::write(&path, br#"{"schema_version":4,"min_reader_version":99}"#)?;
         assert_eq!(
             store_header(root.path()).err().map(|e| e.code),
             Some(ErrorCode::StoreVersion)
         );
         assert_eq!(std::fs::read_dir(root.path())?.count(), 1);
-        std::fs::write(&path, br#"{"schema_version":3,"min_reader_version":3}"#)?;
+        std::fs::write(&path, br#"{"schema_version":4,"min_reader_version":4}"#)?;
         store_header(root.path())?;
         Ok(())
     }

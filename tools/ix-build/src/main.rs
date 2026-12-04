@@ -176,7 +176,7 @@ enum Action {
         #[arg(long, requires = "release")]
         reason: Option<String>,
     },
-    /// Archive the whole store under `~/.ix/ix-build/archive/` and start an empty queue.
+    /// Archive the queue under `archive/` next to the store directory and start an empty queue.
     /// Refuses while any lease, worker or watchdog is alive.
     Reset,
     /// Reattach to an accepted request without submitting its command again.
@@ -301,13 +301,10 @@ fn resolve_paths(
     mut env: impl FnMut(&str) -> Option<PathBuf>,
 ) -> Result<(PathBuf, PathBuf)> {
     let home = env("HOME");
-    let state = match state_flag
+    let explicit = state_flag
         .map(PathBuf::from)
-        .or_else(|| env("IX_BUILD_STATE"))
-    {
-        Some(state) => writable::state_path(Some(&state))?,
-        None => writable::default_state(home.as_deref())?,
-    };
+        .or_else(|| env("IX_BUILD_STATE"));
+    let state = writable::state_path(explicit.as_deref(), home.as_deref())?;
     let config = match config_flag
         .map(PathBuf::from)
         .or_else(|| env("IX_BUILD_CONFIG"))
@@ -356,7 +353,7 @@ fn execute(cli: Cli) -> Result<i32> {
             .clone()
             .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from));
         if let Some(state) = explicit {
-            require_state_directory(&writable::state_path(Some(&state))?)?;
+            require_state_directory(&writable::state_path(Some(&state), None)?)?;
         }
     }
     if let Action::CacheProbe { plan } = &cli.command {
@@ -491,9 +488,7 @@ fn execute(cli: Cli) -> Result<i32> {
         let (state, _) = resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
             std::env::var_os(name).map(PathBuf::from)
         })?;
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let archive_root = writable::host_root(home.as_deref())?.join("archive");
-        let report = reset::reset(&state, &archive_root)?;
+        let report = reset::reset(&state)?;
         println!("{}", serde_json::to_string(&report)?);
         return Ok(0);
     }
@@ -1565,6 +1560,7 @@ mod path_resolution_tests {
         }
     }
 
+    /// Trace: FR-011-AC-7
     #[test]
     fn defaults_are_the_one_host_store_and_policy_under_home_and_nothing_is_created() -> Result<()>
     {
@@ -1576,21 +1572,28 @@ mod path_resolution_tests {
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7
     #[test]
-    fn the_default_store_is_never_under_the_system_temporary_directory() -> Result<()> {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let (state, _) = resolve_paths(None, None, env(&home, &[]))?;
-        assert!(
-            !state.starts_with(std::env::temp_dir()),
-            "{}",
-            state.display()
-        );
-        assert!(!state.starts_with("/tmp"), "{}", state.display());
+    fn a_home_under_the_system_temporary_directory_refuses_the_default_store() -> Result<()> {
+        for home in [
+            std::env::temp_dir().join("lane-home"),
+            PathBuf::from("/tmp/lane-home"),
+        ] {
+            let error = resolve_paths(None, None, env(&home, &[]))
+                .err()
+                .ok_or_else(|| {
+                    error::Error::new(error::ErrorCode::State, "temporary default store accepted")
+                })?;
+            assert!(
+                error.message.contains("system temporary directory"),
+                "{}",
+                error.message
+            );
+        }
         Ok(())
     }
 
+    /// Trace: FR-011-AC-7
     #[test]
     fn explicit_paths_win_but_a_temporary_store_is_refused() -> Result<()> {
         let home = std::path::PathBuf::from("/home/fixture");

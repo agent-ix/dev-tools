@@ -352,7 +352,7 @@ fn psi_rss_rolling_p95_uses_recorded_peaks_and_never_lowers_the_configured_floor
         store.transaction(|state, policy| {
             let request = state.find_mut(&id)?;
             request.peak_rss_bytes = Some(peak);
-            request.memory_parallelism = Some(4);
+            request.memory_parallelism = 4;
             state.finish(
                 &id,
                 Completion {

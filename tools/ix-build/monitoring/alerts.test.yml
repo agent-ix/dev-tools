@@ -558,6 +558,11 @@
       "promql_expr_test": [
         {
           "expr": "ALERTS{alertname=\"IxBuildStoreUnavailable\",alertstate=\"firing\"}",
+          "eval_time": "4m",
+          "exp_samples": []
+        },
+        {
+          "expr": "ALERTS{alertname=\"IxBuildStoreUnavailable\",alertstate=\"firing\"}",
           "eval_time": "20m",
           "exp_samples": [
             {

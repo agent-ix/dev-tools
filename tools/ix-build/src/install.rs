@@ -177,7 +177,7 @@ fn install_tools_owned(
         path: shared.clone(),
         config_path: policy_path.clone(),
     };
-    let checked = transaction::Checked::new(&shared)?;
+    let checked = transaction::Checked::new(store.clone())?;
     // Package installation and discovery cannot hold the publication locks.
     prepare()?;
     let measured_policy = if policy_path.exists() {
@@ -304,7 +304,10 @@ pub(crate) fn check_install(manifest_path: Option<&Path>, state: Option<&Path>) 
     };
     let mut mismatches = 0_u32;
     let override_state = std::env::var_os("IX_BUILD_STATE").map(PathBuf::from);
-    let state = crate::writable::state_path(state.or(override_state.as_deref()))?;
+    let state = crate::writable::state_path(
+        state.or(override_state.as_deref()),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )?;
     match runtime_check::store_header(&state) {
         Ok(()) => println!(
             "ok ix-build live-store reader_version={}",
