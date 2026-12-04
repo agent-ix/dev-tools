@@ -255,6 +255,17 @@
           }
         },
         {
+          "alert": "IxBuildStoreUnavailable",
+          "expr": "ix_build_store_available == 0",
+          "for": "5m",
+          "labels": {
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "IX-build queue store unavailable; stop builds and run ix-build reset"
+          }
+        },
+        {
           "alert": "IxBuildMemoryMeasurementLow",
           "expr": "ix_build:memory_measurement_ratio < 0.8",
           "for": "10m",

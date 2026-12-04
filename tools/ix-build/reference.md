@@ -36,18 +36,15 @@ Rules:
    enqueue sequence and age; running work continues. `queue pause
    --alert-after-ms 900000` persists the hold, and `queue resume` releases it.
    Repeated pause/resume in the wrong mode returns `IB_INVALID_TRANSITION`.
-2. `install-tools --owner OWNER` atomically replaces compatible binaries while
-   preserving the running scheduler and all leases. `--drain` is accepted for
-   existing callers and bounds publication-lock acquisition, without a queue hold.
-   The wait is at most 30 seconds, shortened by `--drain-timeout-ms` and policy
-   `install_drain_timeout_ms`. Preflight runs before publication locks.
-   An incompatible live store fails before the binary swap.
-3. Rust stage types enforce Check → PublicationLocks → Swap → Verify → Unlock.
-   Files are backed up before replacement. A returned failure restores them
-   before reopening admission. An unreadable backup fails closed with the hold
-   and recovery journal retained until recovery completes.
-4. An interrupted swap retains its journal. Explicit `queue resume` restores an uncommitted backup
-   first. A durable committed journal retains the verified replacement. Hold age,
+2. `install-tools --owner OWNER` atomically replaces the binary while
+   preserving the running scheduler and all leases. It takes the admission and
+   state locks with a 30-second deadline. A store the new binary cannot read
+   fails before the binary swap.
+3. Rust stage types enforce Check → Lock → Swap → Verify → Commit. Only the
+   binary swap is journaled: the original binary is backed up before replacement
+   and restored if verification fails.
+4. An installer that dies during the swap leaves its journal. The next
+   `install-tools` restores the original binary before it begins. Hold age,
    bound and paused gauges drive `IxBuildQueueHoldOverdue` after one minute
    beyond the configured deadline.
 5. Running images and queued workers retain their existing locks, identities
@@ -58,9 +55,10 @@ Rules:
    nonnegative byte value. It backs up the previous bytes and records the policy hash
    in `policy-ledger.json` and prints the field's before/after values.
    Plain file edits are supported; this command is an optional convenience.
-7. Store schema 2 declares `min_reader_version: 2`. Readers check compatibility
-   before decoding request payloads and return `IB_STORE_VERSION` with upgrade
-   guidance. Legacy schema 1 remains readable and is upgraded on a write.
+7. Store schema 3 declares `min_reader_version: 3`. Readers check the header
+   before decoding request payloads, and decoding rejects unknown fields. Any
+   other schema, or an unknown field, returns `IB_STORE_VERSION` naming the
+   file and the store, with the `ix-build reset` step.
 8. Admission still enforces resource budgets and priority/FIFO rules. Recovery
    retains live or unverifiable leases; a hold never authorizes release.
 
@@ -75,13 +73,13 @@ After `max_wait_ms`, the oldest eligible waiter takes precedence across all clas
 ## Status JSON
 
 `ix-build status` emits a JSON object without a `--json` option. The envelope
-includes `schema_version`, `store_id`, `host`, `observed_at_ms`, `state_path`,
+includes `schema_version`, `store_id`, `host`, `observed_at_ms`, `state_path`, `store`,
 `source_error`, capacity counters, `queue_hold`, `queued_by_owner`, `requests`,
 `events`, `sample`, `metrics`, `next_event_sequence` and `pruned_events`.
 `requests` includes retained terminal work as well as queued and running work.
 `queued_by_owner` counts only queued requests; it excludes running work.
 `running_by_owner` includes admitted leases, and `oldest_queued_seconds_by_owner` reports each owner's longest wait.
-Request `blocked_reasons` includes `owner_share` alongside memory, load, and capacity blockers.
+Request `current_blocked_reasons` includes `owner_share` alongside memory, load, and capacity blockers.
 Owner gauges `ix_build_owner_running` and `ix_build_owner_queued` emit both values for every active owner.
 
 These fields select and explain individual requests:
@@ -92,7 +90,6 @@ These fields select and explain individual requests:
 | `request_id` | string | Durable store-qualified request identifier |
 | `lifecycle_state` | string | queued, admitted, running, succeeded, failed, timed_out, cancelled or refused |
 | `queued_seconds` | number | Accumulated queue wait in seconds |
-| `blocked_reasons` | array of objects | Alias of current status constraints |
 | `current_blocked_reasons` | array of objects | Constraints under the current policy and host sample |
 | `historical_blocked_reasons` | array of objects | Accumulated constraints and blocked durations |
 | `queue_hold` | object or null | Queued request's hold: holder, reason, deadline |
@@ -100,10 +97,9 @@ These fields select and explain individual requests:
 
 Each blocked-reason object has a string `reason` and numeric `seconds`,
 `value` and `limit`. Empty arrays mean no recorded block.
-In status, `blocked_reasons` aliases `current_blocked_reasons` and is empty
-after admission. History remains in `historical_blocked_reasons` and event traces.
+In status, `current_blocked_reasons` is empty after admission. History remains in `historical_blocked_reasons` and event traces.
 Current observations have `seconds: 0`, except holds, which report hold age.
-`reason` is recomputed for queued work. Every held waiter includes `install_drain`
+`reason` is recomputed for queued work. Every held waiter includes `queue_hold`
 and the hold's holder, reason and deadline in `queue_hold`.
 An observed successful exit has no failure code or claimed kill, even when
 `supervision_warning` records a supervision problem.
@@ -167,23 +163,21 @@ Queued workers and callers read notices, with an authoritative snapshot check
 at least every two seconds. Notices and snapshots are reconstructible caches.
 Status reads an atomic state/metrics snapshot without acquiring the write lock.
 
-`ix-build wait REQUEST-ID` attaches to an accepted request. On Linux,
-`ix-build recover --handoff-queued` fences and replaces legacy queued
-workers in the caller's PID namespace. Running requests retain their workers.
+`ix-build wait REQUEST-ID` attaches to an accepted request. Running requests retain their workers.
 
 Host-side recovery checks foreign namespace inits through readable `NSpid` fields and namespace links.
 Host tasks with protected namespace links do not make this census incomplete.
 An unreadable possible init preserves the lease; a provably extinct namespace produces a terminal `IB_SUPERVISION_LOST` event.
 
-`ix-build recover --dry-run` previews foreign leases without modifying the store or generating policy, aliases or failure logs.
+`ix-build recover --dry-run` previews foreign leases without modifying the store or generating policy or failure logs.
 `recover --dry-run --release <request-id> --reason "owner confirmed ended sandbox"` previews an explicit operator release.
 Omit `--dry-run` to apply that release after authorization.
 Observed live worker, watchdog or command evidence refuses release, including after the hold deadline.
 Release requires an expired hold or a provably dead owner worker.
 The `operator_release` event records the operator UID, reason, prior stop and `IB_SUPERVISION_LOST`; release sends no signals.
-During a compatible live queue upgrade, keep queued callers, running commands
-and their callers alive. Publication preserves their store and lock inodes.
-The installer refuses an incompatible store before replacement.
+During an install, keep queued callers, running commands and their callers
+alive. Publication preserves their store and lock inodes. The installer
+refuses a store it cannot read before replacement.
 
 Nested Cargo uses the outer lease's `IX_BUILD_REAL_CARGO`, or PATH discovery,
 without reading policy or state. A failed nested executable returns its own
@@ -337,7 +331,6 @@ of SHA-256 over the canonical Git toplevel path, or canonical cwd outside Git.
 Subdirectories and symlink aliases of a worktree reuse its target for warm builds.
 Separate worktrees use separate targets even with the same owner.
 After a target's final active lease, cleanup removes it when its size exceeds `max_bytes`.
-Legacy owner-only directories remain eligible for cleanup after the owner's final active lease.
 A caller-supplied `CARGO_TARGET_DIR` takes precedence
 and is never trimmed by per-lease cleanup; worktree hygiene owns cleanup of a
 worktree's `target/`. Symlink entries are skipped and never followed. Reaching
@@ -356,30 +349,25 @@ Different slot numbers run concurrently. The Kani replacement is
 
 Scheduler commands and the PATH shim read policy from `--config`, then
 `IX_BUILD_CONFIG`, then `~/.ix/ix-build/policy.json`.
-An existing legacy `~/.ix/locked-build/policy.json` remains supported.
 State resolves from `--state`, then `IX_BUILD_STATE`, then
-`/tmp/ix-build-<uid>`; the state directory is created mode `0700`.
-Lane `IX_HOME` does not select host state or policy. Host aliases live under
-`~/.ix/ix-build`; generated targets default to its `targets` directory.
-Installation keeps a regular policy file under `~/.ix`, preserving operator
-edits and creating measured defaults only when no policy exists.
-It adopts old `~/.config/ix-build/policy.json` when applicable and recovers
-former temporary policies into durable storage. The shared state's compatibility
-policy link points to this durable file, which survives reboot.
-Policy paths and disk/target directories
+`~/.ix/ix-build/state`; the state directory is created mode `0700`.
+A `--state` or `IX_BUILD_STATE` path under the system temporary directory is
+refused, because temporary cleaners delete files that are read often and
+written rarely.
+Lane `IX_HOME` does not select host state or policy; generated targets default
+to `~/.ix/ix-build/targets`.
+Installation keeps a regular policy file at `~/.ix/ix-build/policy.json`,
+preserving operator edits and creating measured defaults only when no policy
+exists. Policy paths and disk/target directories
 are configuration metadata rather than the random store identity.
 
-The default state path is an owned symlink to `/tmp/ix-build-<uid>`.
 Writable and read-only lanes of the same user share this physical queue.
-Read-only lanes access it directly when they cannot create the IX home alias.
-An existing state path other than that owned alias stops resolution, preserving
-its contents. The shared directory must be owned by the effective user,
-mode `0700`, and a directory rather than a symlink. Unsafe fallback directories
+The state directory must be owned by the effective user, mode `0700`, and a
+directory rather than a symlink. Unsafe directories
 cause an error; commands never bypass admission after a path failure.
-An existing canonical policy is read without opening it for write. If absent,
-generated policy is published atomically once under `~/.ix`.
-This keeps its canonical identity the same for writable and read-only lanes.
-An unwritable target root uses `<fallback>/targets`; explicit `CARGO_TARGET_DIR`
+An existing policy is read without opening it for write. If absent,
+generated policy is published atomically once.
+An unwritable target root uses `<store>/targets`; explicit `CARGO_TARGET_DIR`
 remains authoritative. `status` includes `state_path`. `policy show` prints
 effective state and policy paths to stderr, keeping stdout as policy JSON.
 The persisted state file is `<state-directory>/state.json`.
@@ -389,9 +377,7 @@ to `point`, `cargo-shim`, and `MANUAL`. A leased command receives
 `IX_BUILD_LEASE=1`; when a shim invocation sees that marker, it execs
 `real_cargo` directly to avoid queue recursion. This happens before state
 resolution or policy initialization. Without an installed policy, the nested
-shim discovers real Cargo on PATH, skipping itself. The legacy runner is
-recognized by nonempty `CARGO_TARGET_DIR` and equal positive integer values
-for `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS`.
+shim discovers real Cargo on PATH, skipping itself.
 
 In `lease_accounted` mode, admission requires the sum of active leases plus
 the new request to be at most `memory_budget_bytes`; requests larger than the
@@ -430,9 +416,7 @@ use `status/VmRSS`. Anonymous RSS counts shared anonymous pages in full, and
 VmRSS also includes resident file mappings, so these fallbacks are conservative.
 `lease_record.latest_memory_sample` retains the latest readable sample alongside
 the peak in `memory_sample`. Contributors name their individual metric (`pss_anon`,
-`rss_anon`, or `rss`). Aggregate metrics retain the existing `pss_anon` and `rss`
-spellings for compatibility with running workers. Any RSS fallback makes the
-aggregate `rss`, even when other contributors use proportional memory. The startup
+`rss_anon`, or `rss`). The startup
 probe uses the same fallback reader. Zombies and processes proven gone are skipped.
 
 Readable members continue enforcing the cap even if another member is unavailable.
@@ -534,7 +518,7 @@ ix-build error-codes state
 Read a selected host:
 
 ```sh
-ix-build --state /tmp/build-queue --config /path/to/host-policy.json status
+ix-build --state ~/build-queue --config /path/to/host-policy.json status
 ```
 
 ## Errors
@@ -551,6 +535,25 @@ Diagnostics begin with a stable code:
 
 A running command's nonzero result is preserved as its own outcome.
 
+## Store recovery
+
+`ix-build reset` recovers a store that admission cannot use, for example after
+`IB_STATE_UNAVAILABLE` or `IB_STORE_VERSION`. It does not read the store, so it
+works on a corrupt, partial or other-schema store. It refuses and lists the pids
+while any `ix-build` lease, worker or watchdog for that store is alive. Otherwise
+it renames the whole state directory to
+`~/.ix/ix-build/archive/<UTC YYYYmmddTHHMMSSZ>/`, creates an empty store and
+prints `{"archive": ..., "store": ...}`. Queued and running requests in the
+archived store are not carried over. `install-tools` never runs it.
+
+A missing, corrupt or gapped metrics ledger never refuses admission. The ledger
+is rebaselined at the current event and the loss is counted in
+`ix_build_telemetry_dropped_total{cause="ledger_rebaselined"}`.
+
+`status.store` reports `path`, `available`, `state_file_present`, `other_files`
+and `problem`. The exporter publishes `ix_build_store_available` and
+`ix_build_admission_refusals_total{code}`.
+
 ## Prometheus metrics
 
 `metrics` writes Prometheus text to standard output. `metrics --output PATH` publishes a complete textfile document atomically.
@@ -559,7 +562,7 @@ Collection reads atomic state snapshots without taking the scheduler write lock.
 `install-tools` discovers the running node_exporter's textfile directory and installs metric refresh and daily prune schedules.
 `prune --exported-only` removes terminal requests covered by the last successful export checkpoint, preserving cumulative counters.
 
-See [metric semantics](monitoring/metrics.md) for the family inventory, label bounds, duration clocks, and upgrade behavior.
+See [metric semantics](monitoring/metrics.md) for the family inventory, label bounds and duration clocks.
 See [scrape build telemetry](monitoring/README.md) for host installation and monitoring configuration.
 
 ## Kache wrapper policy
@@ -576,7 +579,6 @@ Disabled, missing, unhealthy, or changed-policy selections set an empty value, w
 A skipped cache never refuses the command.
 
 `cache.mode` defaults to local permission. Shared mode permits the already configured remote while retaining local fallback.
-The input spelling both is a compatibility alias of shared; both serialize and report as shared.
 Local mode preserves the caller's existing KACHE_LOCAL_ONLY=true or1 value without replacing it.
 They do not provision a remote endpoint. Existing jobs, test threads, memory leases, and target-directory limits remain unchanged.
 The lease record stores `cache_wrapper` and `cache_wrapper_status` beside duration and memory evidence.
@@ -788,14 +790,8 @@ selects RSS watchdog enforcement or refusal. The lease's `memory_fallback_reason
 explains that the aggregate slice ceiling is unavailable. The watchdog retains
 per-lease enforcement. On macOS it uses RSS; on Linux it uses anonymous PSS.
 
-Legacy queued records without allocations receive current per-job reservations
-and caps. Pre-command recovery checks the remaining budget before launch.
-Already-started commands retain their allocations.
-
-Native state requires reader version 3 after a write. The legacy coexistence
-projection preserves RSS history and slice metadata in its identity-bound
-sidecar. Compatible upgrades preserve existing runners in place.
-Existing policies retain their values, with the new keys defaulted.
+Already-started commands retain their allocations. Existing policies retain
+their values, with the new keys defaulted.
 
 ### Live admission and build growth
 
@@ -816,7 +812,7 @@ the enforced slice ceiling then provides the final aggregate limit.
 
 The effective request ceiling also fits the cap-sum and growth gates on an idle host.
 Automatic Cargo jobs shrink to fit that ceiling before admission.
-Fixed legacy caps and explicit total-memory requests above it are refused with requested and permitted bytes.
+Fixed caps and explicit total-memory requests above it are refused with requested and permitted bytes.
 An impossible head is removed before selecting the next request.
 Smaller requests can backfill behind memory-blocked heads in both admission modes.
 Lease-accounted backfill continues through the aging reservation until `max_wait_ms`.
@@ -866,7 +862,7 @@ Status includes `memory_admission`, `memory_budget_enforced`, and
 `memory_budget_status`. In `live_available`, `memory_budget_bytes` and each
 request's `memory_free_budget_bytes` are null: the reservation-sum budget is
 not enforced. `memory_configured_budget_bytes` retains its configured value.
-`memory_reserved_bytes` remains the reservation sum for compatibility;
+`memory_reserved_bytes` is the reservation sum;
 `memory_hard_cap_sum_bytes` names the running hard-cap exposure separately.
 
 `memory_current_usage_bytes` sums the latest valid watchdog observations,

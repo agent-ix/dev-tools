@@ -26,40 +26,33 @@ then uploads their artifacts to a configured filesystem remote. See
 [automatic main cache publication](reference.md#automatic-main-cache-publication)
 for configuration, source checks and outcomes.
 
-## Transition from locked-build
+## Store location and recovery
 
-`install-tools` installs `ix-build` and a temporary
-`~/.local/bin/locked-build` symlink to it. Keep that symlink until all lanes
-confirm the migration; remove it afterwards.
+`ix-build` keeps one queue store at `~/.ix/ix-build/state/` and reads one policy
+file, `~/.ix/ix-build/policy.json`. Environment variables use `IX_BUILD_*`;
+diagnostics use `IB_*` codes. `--state` and `IX_BUILD_STATE` select another
+store, but a path under the system temporary directory is refused: temporary
+cleaners delete files that are read often and written rarely, which loses the
+queue. The store has schema 3. Any other schema stops with `IB_STORE_VERSION`
+and names the file.
 
-Existing `/tmp/locked-build-<uid>` and `~/.ix/locked-build` namespaces
-stay in place. Installation publishes the corresponding `ix-build` paths as
-aliases to those exact directories. This preserves open lock inodes, queued
-and running lease paths, policy history and the event ledger. Before
-installation, the new binary selects the existing namespace automatically.
-Conflicting old and new stores cause an error; neither is overwritten.
-Fresh hosts create only the new paths. The initial rename can run with active
-leases, queued work and legacy callers. Aliases share the existing store and
-lock; installation keeps the legacy directory in place. Host policy becomes
-a durable regular file under `~/.ix/ix-build/policy.json`; the old shared policy
-path aliases that file for surviving callers. Policy edits affect subsequent
-admissions while running leases retain their recorded limits. During this
-transition and on ordinary compatible upgrades, `--drain` waits only for short publication locks. It takes
-no queue hold and leaves the running scheduler in charge. Conflicting stores
-and unsafe aliases still cause refusal.
+Admission depends only on `state.json`. A missing, corrupt or gapped metrics
+ledger is rebaselined at the current event, counted as
+`ix_build_telemetry_dropped_total{cause="ledger_rebaselined"}`, warned once, and
+admission continues.
 
-New writers keep shared state readable by legacy callers. Additional metadata
-and telemetry use separate durable files; the legacy metrics ledger stays in
-place. New telemetry starts at the recorded migration boundary. Events pruned
-by a legacy writer before new telemetry observes them produce an explicit
-`legacy_pruned_history` count. Installation rollback restores commands without
-rewinding completed work or its telemetry. Compatible upgrades retain the
-running scheduler and leases.
+If `state.json` cannot be used, `IB_STATE_UNAVAILABLE` or `IB_STORE_VERSION`
+names the bad or missing files, the store path, and the recovery step: stop all
+builds, then run `ix-build reset`. `reset` refuses and lists the pids while any
+lease, worker or watchdog is alive. Otherwise it moves the whole store to
+`~/.ix/ix-build/archive/<UTC YYYYmmddTHHMMSSZ>/`, creates an empty store and
+prints the archive path as JSON. `install-tools` never resets a store.
 
-Environment variables use `IX_BUILD_*`; `LOCKED_BUILD_*` variables are ignored.
-Existing state and policy paths containing `locked-build` remain supported,
-including requests persisted by earlier binaries. New diagnostics emit `IB_*`;
-legacy `LB_*` codes remain readable in existing status and ledger data.
+`status` reports the store in a `store` object (`path`, `available`,
+`state_file_present`, `other_files`, `problem`). The metrics exporter publishes
+`ix_build_store_available` (1 or 0) and
+`ix_build_admission_refusals_total{code}` for `IB_STATE_UNAVAILABLE` and
+`IB_STORE_VERSION`.
 Prometheus metric families keep the `ix_build_*` prefix. Installation retires
 the previous monitoring units and renames their collector file, preventing
 duplicate producers. Shell startup files select the new Cargo shim.
@@ -122,23 +115,18 @@ Status/events retain requested and granted memory and reservations. Status and
 Prometheus expose `ix_build_active_memory_reserved_bytes` and `ix_build_active_memory_limit_bytes`,
 summed by `{host,class,state}` (`queued` or `running`).
 
-All lanes use `/tmp/ix-build-<uid>` and its `policy.json`, independent of
-lane `IX_HOME`. `~/.ix/ix-build/state` and `policy.json` are host aliases.
+All lanes use the store and policy under `~/.ix/ix-build`, independent of
+lane `IX_HOME`.
 New policies select writable local build storage by device class: NVMe before
 other SSDs, then HDDs. Equal classes prefer HOME; another disk needs at least
 100 GB free. Read-only, removable and known network/temporary mounts are
 excluded. Targets use `<mount>/ix-build-<uid>/targets`, or
-`~/.ix/ix-build/targets` when HOME is the selected fallback. Existing host
-policies retain their paths. Installation moves an existing policy from
-`~/.config/ix-build/policy.json`, preserving host settings. Conflicting
-legacy and host policies stop installation and leave both files intact.
+`~/.ix/ix-build/targets` when HOME is the selected fallback.
 
 Writable and read-only lanes use that same queue, owned by the user with mode
-`0700`. If IX home is read-only, the runner uses the queue directly without
-creating the symlink. A conflicting existing state path stops the command.
-Existing canonical policy needs only read access. An absent policy is published
-atomically once in the shared directory. Unwritable generated
-target roots fall back to its `targets` directory. Explicit state and policy
+`0700`. Existing policy needs only read access. An absent policy is published
+atomically once. Unwritable generated
+target roots fall back to the store's `targets` directory. Explicit state and policy
 paths remain authoritative. `status` reports `state_path`; `policy show` prints
 the state and policy paths to stderr alongside policy JSON on stdout.
 
@@ -155,9 +143,7 @@ ix-build run --class point -- env TMPDIR=/tmp cargo test -j 4 -- --test-threads=
 ```
 
 Inside an admitted run, the Cargo shim executes real Cargo directly, without
-state access or policy creation. It recognizes `IX_BUILD_LEASE=1` and the
-legacy runner's nonempty `CARGO_TARGET_DIR` plus equal, positive
-`CARGO_BUILD_JOBS` and `RUST_TEST_THREADS`. The outer runner retains admission.
+state access or policy creation. It recognizes `IX_BUILD_LEASE=1`. The outer runner retains admission.
 
 Check pinned versions of the installed tools with:
 
@@ -248,7 +234,7 @@ without that verification must use `run`. A process group cannot survive the
 destruction of its PID namespace. Submit reports success only after its worker
 registers. An abandoned detached queued request ends with `supervision_lost`
 after a ten-second startup grace, freeing its queue position and reservation.
-Live legacy workers retain their existing behavior. Submit accepts the same
+Submit accepts the same
 admission options as `run` and prints `request=<id>` after worker registration.
 Wait for the result in the background, or configure a completion command; do
 not poll `status`:
@@ -286,10 +272,9 @@ By default, summed hard caps also fit the build budget.
 See [growth accounting and aggregate confinement](reference.md#aggregate-build-memory-confinement) for limits, reserve behavior, and numeric queue reasons.
 
 The installer validates the live store before atomic publication and preserves
-the scheduler, running leases and queued requests. An incompatible store is
-refused before publication. It preserves a backup of the old combined policy
-when migrating to separate reservation and hard-limit settings. See the [operator skill](../../skills/ix-build/SKILL.md)
-for migration and PID-namespace recovery details.
+the scheduler, running leases and queued requests. A store it cannot read is
+refused before publication. See the [operator skill](../../skills/ix-build/SKILL.md)
+for recovery and PID-namespace details.
 
 If memory enforcement kills a command for exceeding its cap, status reports
 `rss_cap`, including a scope whose `memory.events` reports `oom_kill`.
@@ -323,39 +308,24 @@ host setup.
 Prometheus alert rules, and a Grafana dashboard. [Metric semantics](monitoring/metrics.md)
 defines duration, memory, capacity, failure, identity, and host-policy series.
 
-### Installation publication and policy reconciliation
+### Installation publication and policy edits
 
-Compatible `install-tools` upgrades publish atomically under short admission
-and state locks, leaving the scheduler and running builds in place.
-Preflight runs before these locks. `--drain` retains its spelling for existing
-callers and selects a bounded publication wait.
-The wait is at most 30 seconds, shortened by `--drain-timeout-ms` and
-`install_drain_timeout_ms`. Incompatible stores fail before publication.
-During an explicit queue hold, each queued status row includes `queue_hold`
-with holder, reason and deadline. Running rows have empty current blockers;
-`historical_blocked_reasons` retains queue history.
+`install-tools` publishes the binary atomically under the admission and state
+locks, which it takes with a 30-second deadline, leaving the scheduler and
+running builds in place. Only the binary swap is journaled. If an installer dies
+during the swap, the next `install-tools` restores the original binary before it
+begins. During an explicit queue hold (`ix-build queue pause`), each queued
+status row includes `queue_hold` with holder, reason and deadline. Running rows
+have empty current blockers; `historical_blocked_reasons` retains queue history.
 
-A divergent runtime policy and durable policy cause refusal with paths,
-SHA256 hashes, modification times, newer file and differing keys. Preview
-`ix-build policy adopt-runtime` (or `--dry-run`). After choosing runtime
-values, use `ix-build policy adopt-runtime --apply`. Both originals are backed
-up beside their files. Runtime values are copied into the durable policy,
-with relative paths resolved. The runtime path then becomes a symlink.
-Use `--state <runtime-directory> --config <durable-policy>` for explicit roots.
-`status.policy_file` reports the effective path, link target, hash and mtime.
+`status.policy_file` reports the policy path, hash and mtime.
 
 Metrics installation merges existing unit/plist environments, including custom
 keys and configured `IX_BUILD_KACHE`, and reports preserved settings. If absent,
-`IX_BUILD_KACHE` defaults to the detected kache executable. No host policy edits
-are needed for an upgrade.
+`IX_BUILD_KACHE` defaults to the detected kache executable.
 
-If an installer dies during a binary swap, its transaction journal keeps
-admission fenced even after the drain deadline. Use `ix-build queue resume`
-to restore that interrupted transaction before admitting new work.
-
-Policy writers (`set`, `init`, `adopt-runtime --apply`) join the kernel lock queue
-for `policy_writer_wait_ms` (default 10,000 ms; valid 1..=86,400,000). The
-bounded blocking wait shares one budget across adoption's two locks. On
+Policy writers (`set`, `init`) join the kernel lock queue
+for `policy_writer_wait_ms` (default 10,000 ms; valid 1..=86,400,000). On
 timeout, `policy writer is busy` names the lock, elapsed wait and available
 Linux holder PID/command. Plain file edits with a backup remain supported.
 

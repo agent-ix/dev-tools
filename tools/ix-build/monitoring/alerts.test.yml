@@ -547,6 +547,28 @@
       ]
     },
     {
+      "name": "IxBuildStoreUnavailable",
+      "interval": "1m",
+      "input_series": [
+        {
+          "series": "ix_build_store_available{host=\"host_a\"}",
+          "values": "0+0x30"
+        }
+      ],
+      "promql_expr_test": [
+        {
+          "expr": "ALERTS{alertname=\"IxBuildStoreUnavailable\",alertstate=\"firing\"}",
+          "eval_time": "20m",
+          "exp_samples": [
+            {
+              "labels": "ALERTS{alertname=\"IxBuildStoreUnavailable\",alertstate=\"firing\",severity=\"critical\",host=\"host_a\"}",
+              "value": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
       "name": "IxBuildMemoryMeasurementLow",
       "interval": "1m",
       "input_series": [
