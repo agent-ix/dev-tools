@@ -35,7 +35,7 @@ For a per-command override, put `env` inside the admitted command:
 ix-build run --class point -- env TMPDIR=/tmp cargo test -j 4 -- --test-threads=4
 ```
 
-Choose `--class must-fix`, `--class point`, `--class block`, or `--class periodic`. The default is `periodic`. Direct runs and the Cargo shim derive the owner from the user, host, and current worktree directory; `IX_BUILD_OWNER` overrides it. Ticket labels derive from the Git branch; `IX_BUILD_TICKET` overrides them. This gives each worktree its own Cargo target directory.
+Choose `--class must-fix`, `--class point`, `--class block`, or `--class periodic`. `ix-build run` defaults to `periodic`; the Cargo shim defaults to `point`, and `IX_BUILD_CLASS` overrides it. Direct runs and the Cargo shim derive the owner from the user, host, and current worktree directory; `IX_BUILD_OWNER` overrides it. Ticket labels derive from the Git branch; `IX_BUILD_TICKET` overrides them. This gives each worktree its own Cargo target directory.
 
 ## Read request status
 
