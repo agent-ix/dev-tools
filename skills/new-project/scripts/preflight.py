@@ -27,6 +27,7 @@ TEXT_SUFFIXES = {
     ".js",
     ".json",
     ".jsx",
+    ".lean",
     ".license",
     ".lock",
     ".md",

@@ -166,9 +166,10 @@ def test_rejects_non_utf8_typespec_source(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", ["figure.svg", "Cargo.lock", "rule.native", "rule.qsl", "data.json.license"]
+    "name",
+    ["figure.svg", "Cargo.lock", "rule.native", "rule.qsl", "data.json.license", "Main.lean"],
 )
-def test_scans_lockfile_and_svg_text_for_workstation_paths(
+def test_scans_reviewed_text_types_for_workstation_paths(
     tmp_path: Path, name: str
 ) -> None:
     """Admitting these formats means scanning them, not skipping them."""
@@ -179,9 +180,9 @@ def test_scans_lockfile_and_svg_text_for_workstation_paths(
     assert PREFLIGHT.check(project) == [f"{name}: absolute workstation path"]
 
 
-@pytest.mark.parametrize("name", ["rule.native", "rule.qsl", "data.json.license"])
-def test_admits_qsl_source_and_license_sidecars(tmp_path: Path, name: str) -> None:
-    """Quire source and REUSE sidecars are plain text under the repo license."""
+@pytest.mark.parametrize("name", ["rule.native", "rule.qsl", "data.json.license", "Main.lean"])
+def test_admits_reviewed_source_and_license_sidecars(tmp_path: Path, name: str) -> None:
+    """Source and REUSE sidecars are plain text under the repo license."""
     project = _project(tmp_path)
     (project / name).write_text("SPDX-License-Identifier: AGPL-3.0-or-later\n")
     assert PREFLIGHT.check(project) == []
