@@ -58,8 +58,8 @@ report the conflict when those authorities disagree.
 
 ## Read the applicable detailed rules
 
-- [API design](references/api-design.md): public or cross-crate APIs, types,
-  constructors, traits, ownership, and documentation.
+- [API design](references/api-design.md): shared interface types, public or
+  cross-crate APIs, visibility, construction, and documentation.
 - [Implementation](references/implementation.md): modules, imports, naming,
   control flow, formatting, macros, requirement links, and ordinary Rust code.
 - [Safety and concurrency](references/safety-concurrency.md): panic paths,

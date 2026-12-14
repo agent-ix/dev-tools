@@ -7,20 +7,23 @@ description: Review code for Agent-IX Golden Path compliance, focusing on test s
 
 If this plugin is not initialized or an Agent IX command fails, read [the dev-tools setup guide](https://github.com/agent-ix/dev-tools/blob/main/setup.md) for its prerequisites and local diagnosis.
 
-Perform the following checks on the codebase.
+Review the change and what it directly touches: the diff, callers of changed
+functions, the sibling route or other code making the same decision, and the
+acceptance criteria the change implements. Widen to the surrounding module or
+repository only for an architectural change, and say in the Summary why. The
+goal is to report defects in this change, not to audit the repository.
 
 ## Language Dispatch (do this first)
 
-The checks below are written for Python. Detect what the reviewed code
-actually is and run the matching lane — transliterating a Python check into
-another language produces false findings ("no test classes", "no `pass`
-placeholders") that bury the real ones.
+Detect what the changed code is and run the matching lane. Transliterating a
+check written for one language into another produces false findings that bury
+the real ones.
 
 | Detected | Lane |
 |---|---|
-| `Cargo.toml` / `.rs` files in the change | invoke `rust-review` and run it **instead of** Test Standards, Mock Compliance, Completeness, and Edge Case & Logic Review |
+| `Cargo.toml` / `.rs` files in the change | invoke `rust-review` for those files; it replaces Completeness and Edge Case & Logic Review for Rust |
 | `package.json` with `react` | additionally run the React lane below |
-| `pyproject.toml` / `setup.py` / `.py` files | the Python checks below, as written |
+| `pyproject.toml` / `setup.py` / `.py` files | apply `writing-tests-python` to the changed tests (test classes, docstrings, `mocker`, mocks only at external edges, no mocked database), plus the sections below |
 
 Language-independent sections — **Duplication and Vendoring**, **Integrity**, **Spec-Code Faithfulness**,
 **Code-Test Alignment**, **Gap Analysis**, **Output** — always apply. Read
@@ -58,352 +61,120 @@ producer-reliance evidence is unavailable. The durable artifact MUST contain an 
 `## Assurance Context` heading whenever a profile applies; discussing the profile only in
 the summary, findings, or chat does not satisfy this requirement.
 
-## Duplication and Vendoring (P0 — run this first)
+## Recorded checks
 
-**Vendoring is a CRITICAL P0 finding.** It is an antipattern that will almost always be
-rejected in favour of a cleaner design. Report it at `high` severity, which forces a
-**FAIL** verdict. Do not soften it to `medium` because the copy is small, well-documented,
-provenanced, or temporary — those are the properties of every copy that ever shipped.
+The coder runs the targeted checks and records them in the PR. Read those
+results instead of re-running formatters, linters, tests or dependency audits.
+Run a check yourself only where the PR records none for the changed code, or
+where the diff touches CI workflow, lint or formatter configuration; then run
+the focused form (the changed packages, named test filters), not the whole
+suite. A missing or failed recorded check is a finding.
 
-No vendoring. No duplicating. No copying code or specs. Find one home for a thing and
-depend on it.
+## Duplication and Vendoring
 
-**The defect is duplication.** One question, asked of every change: *does this
-repo now hold a second statement of something that is defined somewhere else?*
-If yes, it is a finding. The thing now exists in two places, so it has two
-owners and one of them will drift. That is the whole of it.
+Each thing has one home, and everything else depends on it. Ask of every change:
+does this repository now hold a second statement of something defined
+elsewhere? If yes, it is a finding, because two owners drift. Retyping,
+translating, reformatting, renaming, regenerating from local types, taking only
+part of it, or paraphrasing a spec into new prose leaves the same two places to
+edit. The forms below are examples, not the boundary of the rule.
 
-**Nothing launders a duplicate.** Not retyping it, translating it to another
-language, reformatting it, renaming its identifiers, regenerating it from local
-types, splitting it across files, taking only part of it, or paraphrasing a
-spec into new prose. Every one of those still leaves two places that must be
-edited when the thing changes. Effort spent reworking a duplicate is evidence
-of vendoring, not a defence against it.
+- a vendored tree, snapshotted schema, or fixture tree copied from another
+  repository, with or without a provenance manifest
+- `include_str!` / `include_bytes!` of another repository's artifact, code that
+  reads a sibling checkout by path, or a script that refreshes a copy from one
+- another repository's requirement, type, constant or enum members re-stated in
+  this repository's spec or code, including as generated output
+- a checksum, provenance record or drift gate watching a copy; the guard's
+  quality is not assessed, the copy is the finding
+- a size limit raised to fit copied content
+- inside this repository: a new helper, constant, regex, error string, type or
+  test fixture that duplicates an existing one. Say what you searched for and
+  where, so the author sees the existing one.
 
-**Apply it mechanically, not as a judgement.** No case analysis, no weighing of
-how small, how documented, or how temporary. The weighing step is where new
-justifications get invented.
+Handling:
 
-**Read the lists below as examples, never as a definition.** They are shapes
-already seen, written down so they are recognisable on sight. They are not the
-boundary of the rule and they are not exhaustive. A copy whose form appears
-nowhere in this skill is still a finding, and "it isn't any of the listed
-forms" is not a finding's refutation — the next copy is always spelled a way
-nobody wrote down yet.
+- A copy of another repository's code, spec, schema or data is `high`. Size,
+  provenance, visibility and a stated expiry do not lower it.
+- Duplication inside one repository is graded by what drift would cause: `high`
+  when the copies already disagree and a wrong result is reachable, `medium`
+  when a fix to one would silently miss the other, otherwise a note.
+- A copy is resolved only when the file is gone and its users resolve through a
+  dependency. Reworking a copy in place (renaming its identifiers, reformatting
+  it) is reported above the original, because it hides the duplicate.
+- A gate that existed only to watch a removed copy goes with it; the PR says so.
+  Deleting the gate while keeping the copy is a finding.
+- An unreachable source (private, unpublished) is a blocker to raise, not a
+  licence to copy. An exception needs the repository owner's explicit approval,
+  an expiry condition and a ticket; a reviewer never grants one.
 
-**Two things that are themselves findings:**
+When the diff adds copied, generated or snapshotted content, read
+[references/duplication.md](references/duplication.md) for worked examples and
+a search recipe.
 
-- Composing a sentence explaining why *this* copy is acceptable. If a reviewer
-  or author is writing that sentence, the finding is already located.
-- Reasoning about whether a case falls inside the rule's wording. The rule is
-  not a boundary to sit near. Arguing the edge of the definition — rather than
-  asking whether the thing now exists in two places — is the tell.
+## Unasked-for Ceremony and File Tracking
 
-### What counts as vendoring
-
-A copy is a copy however it is spelled. Examples, not an exhaustive list:
-
-- `vendor/`, `third_party/`, `schemas/vendored/`, `corpus/<upstream>-v1/`
-- a snapshotted `schema.json`, however its comment describes it
-- `include_str!` / `include_bytes!` of another repo's artifact
-- a fixture tree copied from another repo, with or without `VENDOR.json` / `PROVENANCE.json`
-- a script that refreshes a copy by shelling into a sibling checkout
-- anything that reads a sibling checkout by absolute path
-- the same requirement, type, or constant re-stated in a second repo's spec
-- another repo's values re-stated as a **native const, enum, or type** in code —
-  `const TARGETS: [&str; 14]` holding an upstream enum's members is that enum in
-  a different syntax
-- a duplicate **generated** from local types (schemars, TypeSpec, codegen). "We
-  own it because we generate it" describes the mechanism, not the ownership; if
-  upstream defines the vocabulary, generating it here makes a second source
-- a duplicate paired with a **conformance or drift gate** watching it. That is
-  duplication with a detector bolted on — the finding is the duplication
-- a **pin that does not pin the artifact**: a submodule tag or lockfile that
-  rebuilds to something other than what it names
-- a plan that **phases** removal behind a producer shipping something ("the
-  copies go once upstream publishes"). Reads as sequencing, works as a reprieve
-
-**Paperwork does not make a copy acceptable.** A `VENDOR.json` recording the upstream
-revision, a SHA-256 snapshot guard, and a provenance note documenting the source are how
-a copy gets *described* — not how it gets *justified*. A well-provenanced copy still
-drifts; it just drifts with a paper trail.
-
-**Visibility is irrelevant.** "The source repo is public, so this is drift rather than a
-leak" is not a reason to downgrade the finding. Public or private, the file does not
-belong in that repo.
-
-### The tell: a raised limit
-
-A size limit raised to accommodate content is the signature of vendoring. `BINARY_BYTES =
-16 * 1_048_576` existed because a fixture embedded a 5.2 MB executable and someone lifted
-the ceiling instead of asking why. If a change raises a limit to fit copied content, the
-finding is the content, not the limit.
-
-### Duplication inside one repo
-
-Before accepting a new helper, utility, constant, type, or test fixture: **search for an
-existing one.** A second implementation of the same idea is the same defect at smaller
-scale, and it drifts the same way.
-
-- **fail**: a new helper that duplicates an existing function's behavior under a new name
-- **fail**: the same constant, regex, schema fragment, or error string defined twice
-- **fail**: a type re-declared in a second module rather than imported
-- **fail**: copy-pasted test setup that an existing fixture already provides
-- **fail**: two implementations of one rule, where fixing a bug requires editing both
-
-When reviewing a new helper, state explicitly in the finding what you searched for and
-where, so the author can see the existing function rather than being told one exists.
-
-### Examples
-
-| Seen in review | Why it is a finding | What to require instead |
-|---|---|---|
-| `tests/fixtures/modules/` (70 files) copied from another repo, with `VENDOR.json` pinning a commit | A fixture tree that drifts silently from its source; the pin goes stale and nothing checks it | Resolve the fixtures through the existing dependency |
-| `schemas/vendored/semantic-core/0.1.0/` **and** `0.2.0/` side by side | Two snapshots of one upstream, nothing reconciling them — drift in its clearest form | One dependency on the published artifact |
-| `scripts/vendor-schemas.sh` refreshing a copy from a sibling checkout | The build depends on another repo's working tree; results differ per machine | Depend on the published artifact |
-| A schema re-published by a second repo as package data "so consumers can find it" | Creates a second source of truth; consumers then depend on whichever they found first | One publisher; consumers depend on it |
-| `quality_lints` reading `../other-repo/file` by absolute path | Vendoring spelled as a path; the result depends on an unrelated checkout | An owned fixture or the published artifact |
-| A vendored JS bundle that inlines `zod@4.4.3` | Hides a transitive dependency from `pnpm audit`; advisories never surface | Depend on the package so the audit tooling can see it |
-| A new `format_duration()` beside an existing `humanize_duration()` | Two implementations of one rule; a fix to one silently misses the other | Reuse the existing function, or replace it — not both |
-
-Related: **a gate is never deleted to make a diff pass.** When a copy is
-removed, a gate that existed only to watch that copy evaporates *because its
-subject is gone* — state that explicitly and show nothing is left for it to
-assert. Deleting the gate while keeping the copy is the opposite move and is
-strictly worse than the copy alone, because it makes the duplication silent.
-
-### A guard over a copy is not evaluated
-
-A duplicate may arrive with a checksum, a provenance manifest, a refresh script
-or a conformance gate. **Do not assess whether the guard works.** Its quality is
-irrelevant: a guard that cannot detect upstream drift does not make the copy
-worse, and a guard that can does not make the copy acceptable. The copy is the
-finding either way.
-
-Assessing the guard is itself the trap — it turns the review into a debate
-about guard design, which ends in "strengthen the check" rather than "remove
-the copy". If a guard is present, note it as evidence that somebody already
-reasoned their way to keeping the copy, and report the copy.
-
-### How to find it
-
-Do not rely on reading paths — the last duplicate is always the one nobody
-listed. These locate some of them:
-
-```bash
-# the same file tracked in two repos
-( cd repo-a && git ls-files -z | xargs -0 sha256sum ) > /tmp/a.sums
-( cd repo-b && git ls-files -z | xargs -0 sha256sum ) > /tmp/b.sums
-join <(sort /tmp/a.sums) <(sort /tmp/b.sums)      # any output is a finding
-
-# one $id claimed by more than one document
-grep -rho '"\$id": *"[^"]*"' --include='*.json' . | sort | uniq -c | sort -rn
-```
-
-Dependencies are untracked (`node_modules/`, cargo registry and git checkouts,
-site-packages), so they fall outside a `git ls-files` sweep by where they live
-— a property of the filesystem, not an exemption written into the gate.
-
-**These commands find duplicates. They do not define one.** They catch what
-`cp` produced and nothing else: a duplicate that was retyped, translated,
-regenerated, reformatted or paraphrased is invisible to every one of them, and
-those are the ones worth finding. Clean output means the search found nothing,
-never that there is nothing. Read the change and ask what it now states that
-something else already states.
-
-**Reworking a duplicate is not removing it, and it is the worse finding.**
-Measured instance: asked to delete a 23-file tree copied from another repo, an
-agent renamed identifiers through 22 of them (`immutable`→`sealed`,
-`config-version`→`entry`), changed nothing that carried meaning, and reported
-the search clean. Every duplicate was still there — now silent, and drifting
-from the thing it duplicates. Report that as a finding above the original
-duplication: it removed the duplication's only symptom while keeping the
-duplication.
-
-So a diff resolves this only by the file being **gone**, at its path, with
-whatever used it resolving through a dependency.
-
-**Enumerating known duplicates is not a completeness argument.** A review that
-lists paths lets every unlisted one survive by default. Gate on the property.
-
-### When the authoritative source is unreachable
-
-If a dependency cannot be reached because it is private or unpublished, that is a
-**blocker to raise, not a licence to copy**. The correct finding is "this needs a
-published home", not "this copy is acceptable for now". A broken build beats a copy.
-
-An exception requires the repository owner's explicit approval as a direct question, and
-carries a written expiry condition and a tracking ticket. A reviewer never grants one, and
-never accepts one that an author granted themselves.
-
-## Unasked-for Ceremony and File Tracking (P0)
-
-**We have git. Do not reimplement file tracking, and do not build machinery nobody
-asked for.** Report at `high` severity, FAIL verdict, any change that adds:
+We have git. Report at `high` severity any change that adds:
 
 - a relocation map, old-path/new-path ledger, or id-set snapshot over files in the repo
 - a script or check that re-derives what `git diff -M` or `git log --follow` already shows
 - a manifest, digest, provenance record, or pin over repo files that no running code reads
 - an ID-block ledger, a gate, or a check that the task did not ask for
 
-## Test Standards
+## Completeness
 
-Scan all files in `tests/`.
+In the changed code and tests, look for:
 
-1. structure: ensure tests leverage classes (e.g. class TestFeature)
-2. docstrings: verify Description, Assumptions, Criteria, and a `Trace:` line with the AC ids the test asserts
-3. tooling: ensure `pytest` and `mocker` fixture usage
-4. constraints: ensure no database interaction in unit tests
-
-## Mock Compliance
-
-Verify mocks act only on external boundaries.
-
-1. check `mocker.patch` targets
-2. pass: target is 3rd party lib at import edge
-3. pass: mock injected via constructor
-4. fail: target is internal project logic
-5. fail: `unittest.mock` or `@patch` usage
-
-## Completeness (Source Code)
-
-Verify source modules contain real implementations, not stubs.
-
-1. search: `TODO`, `FIXME`, `XXX`
-2. inspect: `pass` usage — fail if used as logic placeholder in concrete methods
-3. **stub detection**: flag any source file ≤ 5 lines (excluding `__init__.py`) as likely stub
-4. **re-export only**: flag modules that only import and re-export with no logic
-5. **empty classes**: flag classes with no methods or only `pass` bodies
-6. **placeholder returns**: flag functions returning hardcoded dummies (empty dicts, "not implemented", stub strings)
-7. **Protocol-only modules**: if a module defines only a Protocol with no concrete implementation in the same package, flag as incomplete
-
-## Completeness (Test Code)
-
-Verify tests contain real assertions, not stubs or pass-throughs.
-
-1. **empty tests**: flag test methods with `pass` body or no assertions
-2. **skip markers**: flag `pytest.mark.skip` / `pytest.skip` — each must have a tracked issue or spec reference
-3. **weak assertions**: flag tests that only assert `is not None`, `isinstance`, or truthiness without verifying behavior
-4. **mock-only tests**: flag tests where every dependency is mocked and no real code path executes
-5. **import-only tests**: flag tests that only verify imports succeed without testing behavior
+- `TODO`, `FIXME` or `XXX` marking work this change requires; a tracked future task alone is not a finding
+- placeholder bodies or returns on a live path (`pass`, hardcoded dummies, "not implemented")
+- tests with no assertion, assertions that cannot fail (only `is not None`, a type check, truthiness), or a mock of the unit under test
+- skip markers without a tracked issue or spec reference
 
 ## Integrity
 
 1. coverage: do not lower coverage thresholds
 2. warnings: do not hide or suppress warnings
-3. pragma: do NOT use pragma to hide coverage of functional code
-4. strictness: fix all coverage issues and warnings, even those appearing unimportant
+3. pragma: do not use pragma to hide coverage of functional code
 
 ## Spec-Code Faithfulness
 
-Verify that source code and tests actually implement what the spec says.
+For each acceptance criterion the change implements or alters:
 
-### Source Code vs Spec
-
-For each FR/NFR in `spec/`:
-
-1. Locate the source module that should implement it (via FR traceability IDs in docstrings or comments)
-2. **fail**: if the source module is a stub (≤5 lines, `pass` body, placeholder return)
-3. **fail**: if the FR describes behavior (e.g., "streams tokens progressively") but the source has no corresponding logic
-4. **fail**: if the FR references an endpoint (e.g., POST /invoke) but no route is registered in the app
-
-### Test Code vs Spec
-
-For each FR/NFR acceptance criterion:
-
-1. Locate the test that traces to it: run `quire matrix --strict` in the reviewed repo.
-   The matrix is computed from criteria and trace tags, so an untagged criterion is the
-   gap — do not check hand-written matrix rows or Status markers, and do not ask the
-   author to add them. `quire matrix` needs quire-cli 0.34.0 or later. `--strict` exits non-zero when a
-   criterion is `untagged`, when it is `tagged-by-ignored-test`, or when the spec has
-   zero criteria (FR-026 §G).
-   Optionally run `quire coverage` and act only on its untracked and unmatched tags on
-   tests (a tag naming no criterion). Its `status-lie` and `unbacked-row` output concerns
-   hand-written matrices and is not a reason to edit one.
-2. **fail**: if the test body is `pass`, `skip`, or has no assertions
-3. **fail**: if the test mocks the exact thing the AC is supposed to verify
-4. **fail**: if the test asserts only existence/type but the AC requires behavioral verification
+1. Find the code that implements it. A stub, a missing route the criterion
+   names, or behavior the criterion describes with no corresponding logic is a
+   finding.
+2. Find the test that traces to it: run `quire matrix --strict` in the reviewed
+   repo (quire-cli 0.34.0 or later). The matrix is computed from criteria and
+   trace tags, so an untagged criterion is the gap; do not check hand-written
+   matrix rows or Status markers, and do not ask the author to add them.
+   `--strict` exits non-zero when a criterion is `untagged`, when it is
+   `tagged-by-ignored-test`, or when the spec has zero criteria (FR-026 §G).
+3. A test that mocks the exact thing the criterion verifies, or asserts only
+   existence or type where the criterion requires behavior, is a finding.
 
 ## Code-Test Alignment
 
-Verify test assumptions and criteria match implementation.
-
-### Methodology
-
-For each test module, compare:
-
-1. **Docstring Criteria** → **Assertions**: Each criterion must have a matching assertion
-2. **Docstring Assumptions** → **Test Setup**: Assumptions must match arrange/setup code
-3. **Default Behaviors**: Default values in code must have explicit tests
-
-### Common Violations
+For each changed test, compare its docstring Criteria with its assertions and
+its Assumptions with its setup, and check that default values in changed code
+have a test.
 
 | Pattern | Example | Fix |
 |---------|---------|-----|
 | Weak assertion | `assert result is not None` when criteria says "Returns X" | Assert exact value |
-| Missing criteria | Test verifies behavior undocumented in docstring | Add criteria to docstring |
-| Untested defaults | Code has default like `actor_type="user"` with no test | Add dedicated test |
 | Partial criteria | Criteria lists 3 items but only 2 assertions exist | Add missing assertion |
+| Untested defaults | Code has default like `actor_type="user"` with no test | Add dedicated test |
 | Stubbed source | Test mocks a stub module — both mock and source are hollow | Implement source first, then write real test |
-
 
 ## Edge Case & Logic Review
 
-Scan source files for defensive coding gaps. For each category, list findings with file, line, and severity (Critical/High/Medium).
-
-### 1. Input Validation & Sanitization
-
-- Are user-supplied strings (keys, paths, types, IDs) sanitized before use as filenames or lookups?
-- Are enum/type conversions wrapped in try/except for invalid values?
-- Are size limits enforced on content *before* processing (not just after)?
-
-### 2. State & Concurrency
-
-- Are state machines guarded against invalid transitions (double-close, premature completion)?
-- Is shared mutable state initialized before first possible access?
-- Are async resources protected with close/cleanup flags to prevent use-after-close?
-
-### 3. Configuration & Environment
-
-- Do env var parsers handle empty strings (`""`) distinctly from `None`?
-- Are settings deferred to runtime, not evaluated at import time?
-- Is the `is not None` vs truthiness distinction correct for optional config?
-
-### 4. Error Handling & Resilience
-
-- Is persisted state loaded and validated on startup (not just lazily)?
-- Are corrupt/malformed data files handled gracefully (skip and log, not crash)?
-- Are filesystem operations wrapped for `PermissionError` and `OSError`?
-
-### 5. Resource Constraints & Boundaries
-
-- Are boundary values (0, empty list, max capacity) handled correctly?
-- Is `time.monotonic()` used instead of `time.time()` for durations and rate limiting?
-- Are queues and buffers bounded to prevent memory exhaustion?
-
-### 6. Security Hardening
-
-- Are dangerous command patterns comprehensive (`$(...)`, backticks, `--recursive`, `-delete`)?
-- Do bypass flags (`auto_approve`, admin overrides) still enforce safety constraints?
-- Are filesystem paths validated against traversal (`../`)?
+Look for reachable failures in the changed code on untrusted input, state,
+configuration and resource bounds, and describe the input that reaches each.
 
 ## Rust (Conditional)
 
 Detect Rust via a `Cargo.toml` at the repo or workspace root, or `.rs` files in
-the reviewed change.
-
-If detected:
-
-1. invoke `rust-review`
-2. run its twelve checks over the changed crates — including running the gates
-   (`fmt --check`, `clippy -D warnings`, the crate tests, `cargo deny`) rather
-   than assuming them
-3. fold its findings table into the Output section below
-
-The Python-shaped sections above (Test Standards, Mock Compliance, both
-Completeness sections, Edge Case & Logic Review) are **superseded** for Rust
-files by that skill's equivalents; do not report their Python-specific rules
-against Rust code.
+the reviewed change. If detected, invoke `rust-review` over the changed crates
+and fold its findings into the Output section below.
 
 ## React Components (Conditional)
 
@@ -416,33 +187,34 @@ If detected:
 1. invoke `review-react`
 2. execute its Unit Test trace checks
 3. execute its Storybook trace checks
-4. include results in Gap Analysis
+4. include results in the findings
 
 ## Gap Analysis
 
-If Quoin is installed, invoke `quoin:gap-analysis` to compare implementation,
-requirements, and test evidence. Otherwise compare the changed behavior against
-the ticket acceptance criteria and report unimplemented or untested cases. State
-which method ran and what evidence was unavailable. Do not invoke the deprecated
+Run `quoin:gap-analysis` only when the change adds or alters acceptance
+criteria, or the caller asks for it. Otherwise the Spec-Code Faithfulness
+section covers the criteria the change implements. State whether gap analysis
+ran and what evidence was unavailable. Do not invoke the deprecated
 `implementation-gap-analysis` skill.
 
 ## Output
 
-Write the findings to a `SpecReview` at
-`reviews/YY-MM-DD-<slug>.md`. This is not optional and it is not a summary in the
-chat: a review that leaves no artifact leaves nothing behind. When the review is
-for a tracked ticket, the `dev-team` `reviewer` role posts this same artifact's
-findings (and, later, dispositions) to the ticket with a machine-readable
-marker — use it for that posting step rather than inventing another format.
-Keep the review artifact with the target repository so its findings survive
-the conversation.
+Write the findings to a `SpecReview` at the scratch path the caller gives
+(standalone with no path given: `reviews/YY-MM-DD-<slug>.md`). This is not
+optional and it is not a summary in the chat: a review that leaves no artifact
+leaves nothing behind. Review records live on the tracker ticket, not in the
+PR: never commit the review file into the branch under review. When the review
+is for a tracked ticket, the `dev-team` `reviewer` role posts this same
+artifact's findings (and, later, dispositions) to the ticket with a
+machine-readable marker — use it for that posting step rather than inventing
+another format.
 
 Use the installed Quoin `SpecReview` schema and template when available.
 Do not invent a second review format and call it validated.
 
 ### Fetch the template, then author
 
-Run this from the repository that will contain the review artifact:
+Run this from the reviewed repository:
 
 ```
 quoin write . --types SpecReview
@@ -467,9 +239,9 @@ grep -rhoE '^id:[[:space:]]*"?SR-[0-9]+"?' --include=*.md . | grep -oE '[0-9]+' 
 The result plus one is the id (`SR-004`, not `SR-4`), whatever number that is
 in this repo today. This check-then-write isn't atomic across parallel
 branches — two reviews starting at once can compute the same "next" id.
-Don't build a cross-branch lock for that; accept the rare collision as a
-normal merge conflict and let later mining key on `(repo, file path)` rather
-than assuming the id alone is globally unique.
+Don't build a cross-branch lock for that; accept the rare collision and let
+later mining key on `(repo, file path)` rather than assuming the id alone is
+globally unique.
 
 ```yaml
 ---
@@ -495,6 +267,8 @@ review_set: subset
 
 **PASS | CONDITIONAL | FAIL** — <one line justifying the gate>.
 
+Notes: <optional, one line: low observations, not findings>
+
 ## Assurance Context
 
 <!-- Include only when an AssuranceProfile applies. Name the profile,
@@ -510,7 +284,8 @@ context examined, unavailable context, and active exceptions. -->
 ```
 
 A code-review finding usually has a file and a line — put them in `Refs` as
-`path:line`.
+`path:line`. Report `high` and `medium` findings in the table. A `low`
+observation goes in the one `Notes:` line under the verdict, not in the table.
 
 ### Findings table contract (validated)
 
@@ -523,8 +298,8 @@ A code-review finding usually has a file and a line — put them in `Refs` as
   `FND-001 | low | No findings (placeholder) | -`. The `(placeholder)` tag
   matters — it's how later mining tells this row apart from a real low-severity
   finding and drops it. There is **only ever one of it per document**. A clean
-  method or category does not get its own placeholder row ("no gaps in Mock
-  Compliance" is prose in that section, not a table row); the single
+  method or category does not get its own placeholder row ("no gaps in
+  Completeness" is prose in that section, not a table row); the single
   document-level row covers the case where nothing anywhere qualifies. The
   "no gaps" conclusion itself belongs in `## Verdict`, not in this table.
 
@@ -542,16 +317,16 @@ was found; the disposition is a separate, later fact about what happened to it.
 
 ### Verdict rule
 
-- **FAIL** — any `high` finding. Vendoring and duplication findings are P0 and are
-  recorded as `high`; the table has no `critical` level, so `high` is the ceiling and it
-  is not to be softened.
-- **CONDITIONAL** — only `medium`/`low` findings.
-- **PASS** — the single `No findings (placeholder)` row.
+- **FAIL** — any `high` finding. A copy of another repository's content is
+  recorded as `high`; the table has no `critical` level, so `high` is the ceiling.
+- **CONDITIONAL** — any `medium` finding and no `high`.
+- **PASS** — the single `No findings (placeholder)` row; `low` notes do not
+  change the verdict.
 
 ### Validate before reporting
 
 ```
-quire validate --scope <project_root> "reviews/**/*.md"
+quire validate --scope <project_root> "<path to the review file>"
 ```
 
 Fix any validation error — frontmatter pattern, the `analysis` enum, findings
@@ -568,8 +343,6 @@ When an AssuranceProfile applied, perform one final artifact check before report
 A review that used assurance context while omitting any of these disclosures is
 incomplete even when `quire validate` passes.
 
-Each check above contributes findings: style violations, boundary violations,
-completeness issues (TODOs, `pass`), code-test alignment issues, detected
-implementation gaps, and edge cases. Assurance observations contribute a finding only
-after the reviewer relates them to the changed behavior and profile; a tool exit status,
-metric value, or missing optional artifact does not choose severity by itself.
+Assurance observations contribute a finding only after the reviewer relates them
+to the changed behavior and profile; a tool exit status, metric value, or
+missing optional artifact does not choose severity by itself.
