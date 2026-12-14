@@ -19,7 +19,8 @@
       "version": "0.1.0",
       "files": [
         "SKILL.md",
-        "references/assurance-context.md"
+        "references/assurance-context.md",
+        "references/duplication.md"
       ]
     },
     {
@@ -120,8 +121,7 @@
       "name": "rust-review",
       "version": "0.1.0",
       "files": [
-        "SKILL.md",
-        "references/review-checks.md"
+        "SKILL.md"
       ]
     },
     {
