@@ -27,6 +27,9 @@ When reporting a deviation, cite the repository or Agent IX rule it breaks.
 2. Check alignment, then apply the core checks below, opening the linked
    `rust-style` references for the parts of the change they cover. Inspect
    callers and tests needed to establish behavior.
+   For changes to shared Rust interfaces, use
+   [semantic navigation](references/semantic-navigation.md) when it helps locate
+   consumers, implementations, and tests.
 3. Find concrete failure scenarios: malformed or untrusted input reaching a
    panic; a new enum variant silently mapped to a wrong value; a duplicate
    source of truth drifting; a test whose assertion cannot fail or execute;
