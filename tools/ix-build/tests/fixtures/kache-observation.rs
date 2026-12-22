@@ -9,7 +9,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = match std::env::args().nth(1).as_deref() {
         Some("config") => include_str!("../../src/sample/fixtures/host_b-config.json"),
         Some("stats") => include_str!("../../src/sample/fixtures/host_b-stats.json"),
-        Some("explain") => include_str!("../../src/sample/fixtures/host_b-explain.json"),
         _ => return Err("unexpected observation command".into()),
     };
     if binary.with_extension("down").exists() {

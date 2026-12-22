@@ -25,7 +25,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::sleep(std::time::Duration::from_secs(30));
             include_str!("../src/sample/fixtures/host_b-stats.json")
         }
-        "explain" => include_str!("../src/sample/fixtures/host_b-explain.json"),
         _ => return Err("unsupported fixture command".into()),
     };
     print!("{document}");

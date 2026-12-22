@@ -13,7 +13,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const LIMIT: u64 = 1_048_576;
-const EXPLAIN_OUTPUT_LIMIT: u64 = 8 * 1_048_576;
 const FULL_OUTPUT_LIMIT: u64 = 8 * LIMIT;
 #[cfg(test)]
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -247,9 +246,7 @@ fn append_for(
 }
 
 fn output_limit(args: &[&str]) -> u64 {
-    if args.first() == Some(&"explain") && args.contains(&"--all") {
-        EXPLAIN_OUTPUT_LIMIT
-    } else if args.contains(&"--full") {
+    if args.contains(&"--full") {
         FULL_OUTPUT_LIMIT
     } else {
         LIMIT
@@ -404,8 +401,7 @@ fn observe(
         *daemon_seen = true;
         crate::metrics::write_atomic(path, &serde_json::to_string(&ledger)?)?;
     }
-    let explain = command(binary, &["explain", "--all", "--json"], deadline)?;
-    render(&stats, &config, &explain, host, &mut ledger, text)?;
+    render(&stats, &config, host, &mut ledger, text)?;
     remote::observe(
         binary,
         &stats,
@@ -477,15 +473,11 @@ fn read_ledger(path: &Path) -> Result<(std::fs::File, Ledger)> {
 fn render(
     stats: &Value,
     config: &Value,
-    explain: &Value,
     host: &str,
     ledger: &mut Ledger,
     text: &mut String,
 ) -> Result<()> {
-    if stats["command"] != "stats"
-        || config["command"] != "config"
-        || explain["command"] != "explain"
-    {
+    if stats["command"] != "stats" || config["command"] != "config" {
         return Err(unavailable());
     }
     let store = "local";
@@ -627,33 +619,6 @@ fn render(
             "",
             ledger.totals.get(name).copied().unwrap_or(0),
         );
-    }
-    let mut reasons: BTreeMap<&str, u64> = ["not_a_compile", "unsupported", "other"]
-        .into_iter()
-        .map(|r| (r, 0))
-        .collect();
-    for reason in explain["reasons"].as_array().ok_or_else(unavailable)? {
-        if reason["result"] != "passthrough" {
-            continue;
-        }
-        let raw = string(reason, "reason")?;
-        let bucket = if raw.starts_with("not-a-compile|") {
-            "not_a_compile"
-        } else if raw.starts_with("unsupported|") {
-            "unsupported"
-        } else {
-            "other"
-        };
-        let count = reasons.get_mut(bucket).ok_or_else(unavailable)?;
-        *count = count
-            .checked_add(number(reason, "count")?)
-            .ok_or_else(unavailable)?;
-    }
-    // One family header regardless of reason count (Prometheus parser requirement).
-    text.push_str("# HELP ix_kache_passthrough_total Observed retained-history passthroughs by bounded reason.\n# TYPE ix_kache_passthrough_total counter\n");
-    for (reason, raw) in reasons {
-        let count = ledger.advance(&format!("passthrough_{reason}"), raw, new_epoch)?;
-        text.push_str(&format!("ix_kache_passthrough_total{{host=\"{}\",store=\"{store}\",reason=\"{reason}\"}} {count}\n", crate::metrics::escape_label(host)));
     }
     let local_hits = number(stats, "local_hits")?
         .checked_add(number(stats, "prefetch_hits")?)

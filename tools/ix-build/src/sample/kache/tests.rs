@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 
-fn fixtures() -> Result<(Value, Value, Value)> {
+fn fixtures() -> Result<(Value, Value)> {
     Ok((
         serde_json::from_str(include_str!("../fixtures/host_b-stats.json"))?,
         serde_json::from_str(include_str!("../fixtures/host_b-config.json"))?,
-        serde_json::from_str(include_str!("../fixtures/host_b-explain.json"))?,
     ))
 }
 fn value(text: &str, name: &str) -> Result<f64> {
@@ -16,88 +15,13 @@ fn value(text: &str, name: &str) -> Result<f64> {
         .ok_or_else(unavailable)
 }
 
-/// Provenance: SWM-442; raw explain output can exceed 1 MiB on a healthy daemon.
-#[test]
-fn kache_large_explain_preserves_up_storage_and_passthrough_series() -> Result<()> {
-    let (stats, config, mut explain) = fixtures()?;
-    explain["reasons"][0]["reason"] = format!("not-a-compile|{}", "x".repeat(1_200_000)).into();
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("explain.json");
-    let payload = serde_json::to_vec(&explain)?;
-    assert!(payload.len() > 1_048_576);
-    std::fs::write(&path, payload)?;
-    let limit = output_limit(&["explain", "--all", "--json"]);
-    assert_eq!(limit, 8_388_608);
-    let parsed = command_with_limit(
-        Path::new("/bin/cat"),
-        &[path.to_str().ok_or_else(unavailable)?],
-        Instant::now() + TIMEOUT,
-        limit,
-    )?;
-    let mut text = String::new();
-    let result = render(
-        &stats,
-        &config,
-        &parsed,
-        "host_d",
-        &mut Ledger::default(),
-        &mut text,
-    );
-    settle_observation(&mut text, result, "host_d", "local");
-    assert_eq!(value(&text, "up")?, 1.);
-    assert_eq!(value(&text, "scrape_error")?, 0.);
-    assert_eq!(value(&text, "store_bytes")?, 76316814781.);
-    assert_eq!(value(&text, "hits_total")?, 473.);
-    assert!(text.contains("reason=\"not_a_compile\"} 12"));
-    assert!(text.contains("reason=\"unsupported\"} 8"));
-    assert_eq!(
-        text.lines().filter(|line| !line.starts_with('#')).count(),
-        24
-    );
-    Ok(())
-}
-
-/// Provenance: SWM-442; excessive raw output is rejected before JSON parsing.
-#[test]
-fn kache_explain_above_eight_mib_fails_closed_with_size_diagnostic() -> Result<()> {
-    let (_, _, explain) = fixtures()?;
-    let mut payload = serde_json::to_vec(&explain)?;
-    payload.resize(8_388_609, b' ');
-    let root = tempfile::tempdir()?;
-    let path = root.path().join("explain.json");
-    std::fs::write(&path, payload)?;
-    let error = command_with_limit(
-        Path::new("/bin/cat"),
-        &[path.to_str().ok_or_else(unavailable)?],
-        Instant::now() + TIMEOUT,
-        output_limit(&["explain", "--all", "--json"]),
-    )
-    .err()
-    .ok_or_else(unavailable)?;
-    assert_eq!(error.code, ErrorCode::State);
-    assert_eq!(
-        error.message.as_ref(),
-        "kache output exceeds bound of 8388608 bytes; observed 8388609 bytes"
-    );
-    let mut text = "partial telemetry\n".to_owned();
-    settle_observation(&mut text, Err(error), "host_d", "local");
-    assert!(!text.contains("ix_kache_up{"));
-    assert_eq!(value(&text, "scrape_error")?, 1.);
-    assert!(!text.contains("partial telemetry"));
-    assert!(!text.contains("store_bytes"));
-    assert_eq!(output_limit(&["stats", "--full", "--json"]), 8_388_608);
-    assert_eq!(output_limit(&["stats", "--json"]), 1_048_576);
-    assert_eq!(output_limit(&["explain", "--json"]), 1_048_576);
-    Ok(())
-}
-
 /// Provenance: SWM-416, real host_b 2.4.0 output; independent numeric oracles.
 #[test]
 fn kache_real_local_fixture_has_hand_written_values_and_bounded_series() -> Result<()> {
-    let (stats, config, explain) = fixtures()?;
+    let (stats, config) = fixtures()?;
     let mut ledger = Ledger::default();
     let mut text = String::new();
-    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
+    render(&stats, &config, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "store_bytes")?, 76316814781.);
     assert_eq!(value(&text, "store_limit_bytes")?, 85899345920.);
     assert_eq!(value(&text, "entries")?, 498.);
@@ -112,35 +36,22 @@ fn kache_real_local_fixture_has_hand_written_values_and_bounded_series() -> Resu
     assert_eq!(value(&text, "counter_epoch")?, 1795809140.);
     assert_eq!(value(&text, "gc_last_run_timestamp")?, 1795811493.);
     assert!(text.contains("store=\"local\",version=\"2.4.0\""));
-    assert!(text.contains("reason=\"not_a_compile\"} 12"));
-    assert!(text.contains("reason=\"unsupported\"} 8"));
     let series = text.lines().filter(|s| !s.starts_with('#')).count();
-    assert_eq!(series, 24);
+    assert_eq!(series, 21);
     assert!(series <= 60);
     Ok(())
 }
 
 /// Provenance: SWM-416; synthetic remote variant of the redacted real fixture.
 #[test]
-fn kache_shared_fixture_remote_hits_and_unbounded_reasons_stay_within_budget() -> Result<()> {
-    let (_, _, mut explain) = fixtures()?;
+fn kache_shared_fixture_remote_hits_stay_within_series_budget() -> Result<()> {
     let stats: Value = serde_json::from_str(include_str!("../fixtures/shared-stats.json"))?;
     let mut config: Value = serde_json::from_str(include_str!("../fixtures/shared-config.json"))?;
-    explain["reasons"] = (0..1000).map(|i| serde_json::json!({"result":"passthrough","reason":format!("unbounded-{i}"),"count":1})).collect();
     let mut text = String::new();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut Ledger::default(),
-        &mut text,
-    )?;
+    render(&stats, &config, "host_b", &mut Ledger::default(), &mut text)?;
     assert_eq!(value(&text, "remote_hits_total")?, 25.);
     assert_eq!(value(&text, "hits_total")?, 498.);
     assert!(text.contains("ix_kache_remote_hits_total{host=\"host_b\",store=\"shared\"}"));
-    assert!(text.contains("reason=\"other\"} 1000"));
-    assert!(!text.contains("unbounded"));
     assert!(text.lines().filter(|s| !s.starts_with('#')).count() <= 60);
     config["values"]["cache"]["local_only"] = true.into();
     assert_eq!(store_label(&config["values"])?, "local");
@@ -151,26 +62,12 @@ fn kache_shared_fixture_remote_hits_and_unbounded_reasons_stay_within_budget() -
 #[test]
 fn kache_counters_survive_serialization_and_source_resets_without_gc_double_counting() -> Result<()>
 {
-    let (mut stats, config, explain) = fixtures()?;
+    let (mut stats, config) = fixtures()?;
     let mut ledger = Ledger::default();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut ledger,
-        &mut String::new(),
-    )?;
+    render(&stats, &config, "host_b", &mut ledger, &mut String::new())?;
     let mut restored: Ledger = serde_json::from_str(&serde_json::to_string(&ledger)?)?;
     let mut text = String::new();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut restored,
-        &mut text,
-    )?;
+    render(&stats, &config, "host_b", &mut restored, &mut text)?;
     assert_eq!(value(&text, "hits_total")?, 473.);
     assert_eq!(value(&text, "gc_evicted_entries_total")?, 47.);
     stats["lifetime"]["since"] = "2026-11-27T21:00:00Z".into();
@@ -180,14 +77,7 @@ fn kache_counters_survive_serialization_and_source_resets_without_gc_double_coun
     stats["gc"]["entries_evicted"] = 3.into();
     stats["gc"]["bytes_freed"] = 100.into();
     text.clear();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut restored,
-        &mut text,
-    )?;
+    render(&stats, &config, "host_b", &mut restored, &mut text)?;
     assert_eq!(value(&text, "hits_total")?, 473.);
     assert_eq!(value(&text, "misses_total")?, 543.);
     assert_eq!(value(&text, "gc_evicted_entries_total")?, 50.);
@@ -199,7 +89,7 @@ fn kache_counters_survive_serialization_and_source_resets_without_gc_double_coun
 /// Provenance: SWM-416; malformed inputs must not publish partial metric families.
 #[test]
 fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
-    let (stats, config, explain) = fixtures()?;
+    let (stats, config) = fixtures()?;
     for pointer in [
         "/disk/store_bytes",
         "/disk/store_limit_bytes",
@@ -214,7 +104,6 @@ fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
             render(
                 &bad,
                 &config,
-                &explain,
                 "host_b",
                 &mut Ledger::default(),
                 &mut String::new()
@@ -229,7 +118,6 @@ fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
         render(
             &bad,
             &config,
-            &explain,
             "host_b",
             &mut Ledger::default(),
             &mut String::new()
@@ -239,14 +127,7 @@ fn kache_rejects_missing_malformed_and_failed_source_fields() -> Result<()> {
     let mut no_gc = stats;
     no_gc["gc"] = Value::Null;
     let mut text = String::new();
-    render(
-        &no_gc,
-        &config,
-        &explain,
-        "host_b",
-        &mut Ledger::default(),
-        &mut text,
-    )?;
+    render(&no_gc, &config, "host_b", &mut Ledger::default(), &mut text)?;
     assert_eq!(value(&text, "gc_evicted_bytes_total")?, 0.);
     Ok(())
 }
@@ -355,43 +236,22 @@ fn kache_process_boundary_validates_schema_and_success() {
 /// Provenance: SWM-416 review; daemon restarts retain history already counted.
 #[test]
 fn kache_restart_same_history_does_not_replay_counters() -> Result<()> {
-    let (stats, config, explain) = fixtures()?;
+    let (stats, config) = fixtures()?;
     let mut ledger = Ledger::default();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut ledger,
-        &mut String::new(),
-    )?;
+    render(&stats, &config, "host_b", &mut ledger, &mut String::new())?;
     let totals = ledger.totals.clone();
     let mut restart: Value = serde_json::from_str(include_str!("../fixtures/restart-stats.json"))?;
     // Daemon lifetime savings may change independently of retained event history.
     restart["lifetime"]["hit_compile_time_ms"] = 9999999.into();
     let mut text = String::new();
-    render(
-        &restart,
-        &config,
-        &explain,
-        "host_b",
-        &mut ledger,
-        &mut text,
-    )?;
+    render(&restart, &config, "host_b", &mut ledger, &mut text)?;
     assert_eq!(ledger.totals, totals);
     assert_eq!(value(&text, "misses_total")?, 543.);
     assert_eq!(value(&text, "hit_compile_seconds_total")?, 2858.574);
     assert_eq!(value(&text, "counter_epoch")?, 1795813200.);
     restart["misses"] = 544.into();
     text.clear();
-    render(
-        &restart,
-        &config,
-        &explain,
-        "host_b",
-        &mut ledger,
-        &mut text,
-    )?;
+    render(&restart, &config, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "misses_total")?, 544.);
     Ok(())
 }
@@ -399,27 +259,20 @@ fn kache_restart_same_history_does_not_replay_counters() -> Result<()> {
 /// Provenance: SWM-416 review; upstream v2.4.0 persists the latest GC run.
 #[test]
 fn kache_second_gc_run_counts_only_that_run_and_null_last_run_is_available() -> Result<()> {
-    let (mut stats, config, explain) = fixtures()?;
+    let (mut stats, config) = fixtures()?;
     let mut ledger = Ledger::default();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut ledger,
-        &mut String::new(),
-    )?;
+    render(&stats, &config, "host_b", &mut ledger, &mut String::new())?;
     stats["gc"]["last_run"] = "2026-11-27T22:00:00Z".into();
     stats["gc"]["entries_evicted"] = 3.into();
     stats["gc"]["bytes_freed"] = 100.into();
     let mut text = String::new();
-    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
+    render(&stats, &config, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "gc_evicted_entries_total")?, 50.);
     assert_eq!(value(&text, "gc_evicted_bytes_total")?, 93358089830.);
     let totals = ledger.totals.clone();
     stats["gc"]["last_run"] = Value::Null;
     text.clear();
-    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
+    render(&stats, &config, "host_b", &mut ledger, &mut text)?;
     assert_eq!(value(&text, "up")?, 1.);
     assert_eq!(value(&text, "scrape_error")?, 0.);
     assert_eq!(value(&text, "gc_last_run_timestamp")?, 0.);
@@ -430,19 +283,12 @@ fn kache_second_gc_run_counts_only_that_run_and_null_last_run_is_available() -> 
 /// Provenance: SWM-416 review; readonly hits are a subset, remote hits are distinct.
 #[test]
 fn kache_readonly_hits_are_not_double_counted_and_remote_key_is_nested() -> Result<()> {
-    let (mut stats, mut config, explain) = fixtures()?;
+    let (mut stats, mut config) = fixtures()?;
     stats["readonly_hits"] = 100.into();
     stats["prefetch_hits"] = 2.into();
     stats["remote_hits"] = 25.into();
     let mut text = String::new();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut Ledger::default(),
-        &mut text,
-    )?;
+    render(&stats, &config, "host_b", &mut Ledger::default(), &mut text)?;
     assert_eq!(value(&text, "hits_total")?, 500.);
     config["values"]["cache"]["local_only"] = false.into();
     config["values"]["remote"] = serde_json::json!({"type":"filesystem","path":"redacted"});
@@ -482,16 +328,9 @@ fn kache_daemon_expectation_requires_history_or_explicit_override() -> Result<()
         assert_eq!(value(&text, "observation_age_seconds")?, -1.);
         assert_eq!(value(&text, "daemon_expected")?, expected);
     }
-    let (stats, config, explain) = fixtures()?;
+    let (stats, config) = fixtures()?;
     let mut ledger = Ledger::default();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut ledger,
-        &mut String::new(),
-    )?;
+    render(&stats, &config, "host_b", &mut ledger, &mut String::new())?;
     assert!(ledger.daemon_seen);
     let restored: Ledger = serde_json::from_str(&serde_json::to_string(&ledger)?)?;
     assert!(restored.daemon_seen);
@@ -518,18 +357,11 @@ fn kache_expired_collection_budget_does_not_start_another_process() -> Result<()
 /// Provenance: SWM-416 review; real short-window output has lifetime savings but no events.
 #[test]
 fn kache_counter_fields_share_the_same_event_history_window() -> Result<()> {
-    let (_, config, explain) = fixtures()?;
+    let (_, config) = fixtures()?;
     let stats: Value =
         serde_json::from_str(include_str!("../fixtures/host_b-short-window-stats.json"))?;
     let mut text = String::new();
-    render(
-        &stats,
-        &config,
-        &explain,
-        "host_b",
-        &mut Ledger::default(),
-        &mut text,
-    )?;
+    render(&stats, &config, "host_b", &mut Ledger::default(), &mut text)?;
     assert_eq!(value(&text, "hits_total")?, 0.);
     assert_eq!(value(&text, "misses_total")?, 0.);
     assert_eq!(value(&text, "hit_compile_seconds_total")?, 0.);
@@ -553,7 +385,7 @@ fn kache_verified_remote_kinds_and_outage_leave_local_observations_available() -
         assert_eq!(remote::backend(&config), Some(kind));
         assert_eq!(store_label(&config["values"])?, "shared");
     }
-    let (stats, _, explain) = fixtures()?;
+    let (stats, _) = fixtures()?;
     let config: Value = serde_json::from_str(include_str!("../fixtures/filesystem-config.json"))?;
     let root = tempfile::tempdir()?;
     let report = root.path().join("report.json");
@@ -568,7 +400,7 @@ fn kache_verified_remote_kinds_and_outage_leave_local_observations_available() -
     };
     let mut text = String::new();
     let mut ledger = Ledger::default();
-    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
+    render(&stats, &config, "host_b", &mut ledger, &mut text)?;
     remote::observe(
         Path::new("/missing/kache"),
         &stats,
@@ -624,7 +456,7 @@ fn kache_policy_defaults_local_and_does_not_enable_a_wrapper() -> Result<()> {
 /// Provenance: SWM-416 addition; remote errors and a maximum inventory stay within the host budget.
 #[test]
 fn kache_shared_maximum_inventory_budget_and_missing_remote_data_are_fail_open() -> Result<()> {
-    let (mut stats, _, explain) = fixtures()?;
+    let (mut stats, _) = fixtures()?;
     stats["stores"] = (0..8)
         .map(|i| {
             let mut store = stats["stores"][0].clone();
@@ -639,7 +471,7 @@ fn kache_shared_maximum_inventory_budget_and_missing_remote_data_are_fail_open()
     };
     let mut text = String::new();
     let mut ledger = Ledger::default();
-    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
+    render(&stats, &config, "host_b", &mut ledger, &mut text)?;
     remote::observe(
         Path::new("/missing/kache"),
         &stats,
@@ -672,7 +504,7 @@ fn kache_role_label_preserves_host_braces() {
 /// Provenance: SWM-416 shared addition; backend switches and subsecond epochs do not replay transfers.
 #[test]
 fn kache_remote_epoch_is_exact_and_report_backend_must_match() -> Result<()> {
-    let (mut stats, _, _) = fixtures()?;
+    let (mut stats, _) = fixtures()?;
     let report: Value = serde_json::from_str(include_str!("../fixtures/remote-report.json"))?;
     let mut ledger = Ledger::default();
     remote::render(
@@ -904,7 +736,7 @@ fn kache_backend_type_normalization_alias_and_inference() -> Result<()> {
 /// Provenance: SWM-409 delta review; full remote observations plus four stores retain the <=60 budget.
 #[test]
 fn kache_four_stores_and_inferred_remote_emit_metrics_within_budget() -> Result<()> {
-    let (mut stats, mut config, explain) = fixtures()?;
+    let (mut stats, mut config) = fixtures()?;
     let store = stats["stores"][0].clone();
     stats["stores"] = (0..4)
         .map(|index| {
@@ -927,7 +759,7 @@ fn kache_four_stores_and_inferred_remote_emit_metrics_within_budget() -> Result<
     };
     let mut text = String::new();
     let mut ledger = Ledger::default();
-    render(&stats, &config, &explain, "host_b", &mut ledger, &mut text)?;
+    render(&stats, &config, "host_b", &mut ledger, &mut text)?;
     remote::observe(
         Path::new("/missing/kache"),
         &stats,

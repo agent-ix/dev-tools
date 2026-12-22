@@ -148,8 +148,8 @@ Set `IX_BUILD_KACHE` to an absolute executable path when the scheduled service h
 The scheduled service needs the same `HOME` and configuration location as its kache daemon.
 The probe preserves only home, XDG location variables, `KACHE_CONFIG`, and `KACHE_DIR` in its child environment.
 
-Collection runs `config list --json`, `stats --json --since 1000000h`, and `explain --all --json` directly.
-The subprocesses run sequentially. Output is limited to one MiB, or eight MiB for full stats and explain output.
+Collection runs `config list --json` and `stats --json --since 1000000h` directly.
+The subprocesses run sequentially. Output is limited to one MiB, or eight MiB for full stats output.
 In scheduled metrics, their shared deadline starts when metrics collection begins; earlier scheduler observations consume that budget.
 The collector allows the observation budget plus one second. The publisher group has a 64-second bound covering publication and fallback I/O.
 Probe children inherit the publisher group. Standalone `sample` starts its cache observation budget after its other host observations.
@@ -187,7 +187,6 @@ These metric families describe the observed data:
 | `gc_evicted_entries_total`, `gc_evicted_bytes_total` | Counter | Accumulated observed GC runs |
 | `gc_last_run_timestamp` | Gauge | Last observed GC Unix timestamp |
 | `counter_epoch` | Gauge | Unix timestamp of `lifetime.since` |
-| `passthrough_total{reason}` | Counter | Retained-history reason counts |
 
 The ledger `kache-metrics.json` lives beside scheduler state. `sample` uses a `.kache.json` sibling of its output file.
 Each ledger has a nonblocking lock and atomic publication. A malformed ledger fails the probe and remains available for diagnosis.
@@ -202,8 +201,7 @@ GC reports describe the latest run, as confirmed by the upstream [snapshot write
 Each newer `last_run` contributes its per-run counts once, even across exporter restarts.
 A null `last_run` contributes nothing and leaves scrape availability unchanged.
 Multiple GC runs between observations cannot be recovered from that snapshot.
-Passthrough reasons use three bounded buckets: `not_a_compile`, `unsupported`, and `other`.
-A single local store renders 24 cache series, with one host daemon-expectation series added by the complete probe: 25 cache series.
+A single local store renders 21 cache series, with one host daemon-expectation series added by the complete probe: 22 cache series.
 Policy metadata adds one separate build-family series. All configurations stay within the tested budget of 60 cache series.
 
 The dashboard adds cache hit ratio, store fill, hourly evictions, permit wait share, and scrape availability.
