@@ -783,3 +783,26 @@ fn kache_four_stores_and_inferred_remote_emit_metrics_within_budget() -> Result<
     assert!(text.lines().filter(|line| !line.starts_with('#')).count() <= 60);
     Ok(())
 }
+
+/// Provenance: SWM-442; excessive raw output is rejected before JSON parsing.
+#[test]
+fn kache_output_above_the_full_stats_bound_is_rejected_with_a_size_diagnostic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("stats.json");
+    std::fs::write(&path, vec![b' '; 8_388_609])?;
+    let error = command_with_limit(
+        Path::new("/bin/cat"),
+        &[path.to_str().ok_or_else(unavailable)?],
+        Instant::now() + TIMEOUT,
+        output_limit(&["stats", "--full", "--json"]),
+    )
+    .err()
+    .ok_or_else(unavailable)?;
+    assert_eq!(error.code, ErrorCode::State);
+    assert_eq!(
+        error.message.as_ref(),
+        "kache output exceeds bound of 8388608 bytes; observed 8388609 bytes"
+    );
+    assert_eq!(output_limit(&["stats", "--json"]), 1_048_576);
+    Ok(())
+}

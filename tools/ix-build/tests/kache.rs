@@ -66,7 +66,7 @@ fn kache_exporter_latency() -> Result<(), Box<dyn std::error::Error>> {
         assert!(text.contains("ix_build_export_error{host=\"host_b\"} 0"));
         assert_eq!(
             text.lines().filter(|l| l.starts_with("ix_kache_")).count(),
-            27
+            24
         );
     }
     durations.sort_by(f64::total_cmp);

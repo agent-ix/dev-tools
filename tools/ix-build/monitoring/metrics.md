@@ -201,7 +201,7 @@ GC reports describe the latest run, as confirmed by the upstream [snapshot write
 Each newer `last_run` contributes its per-run counts once, even across exporter restarts.
 A null `last_run` contributes nothing and leaves scrape availability unchanged.
 Multiple GC runs between observations cannot be recovered from that snapshot.
-A single local store renders 21 cache series, with one host daemon-expectation series added by the complete probe: 22 cache series.
+A single local store renders 23 cache series, with one host daemon-expectation series added by the complete probe: 24 cache series.
 Policy metadata adds one separate build-family series. All configurations stay within the tested budget of 60 cache series.
 
 The dashboard adds cache hit ratio, store fill, hourly evictions, permit wait share, and scrape availability.
