@@ -7,7 +7,7 @@ description: Run or inspect shared-host build leases with ix-build. Use when coo
 
 Environment settings use `IX_BUILD_*`. The queue store is `~/.ix/ix-build/state/`
 and the policy is `~/.ix/ix-build/policy.json`. See
-[store location and recovery](../../tools/ix-build/README.md#store-location-and-recovery).
+[store location and recovery](https://github.com/agent-ix/ix-build/blob/main/README.md#store-location-and-recovery).
 
 Use the installed `ix-build` command to submit and inspect builds. Do not write a private wrapper around it.
 
@@ -26,7 +26,7 @@ and overrides history; use it only when a run needs a known size.
 When it finishes, `run` prints one `result request=...` line that gives the waits by reason and
 `size_asked`, `size_granted`, `size_reserved`, `size_peak` and `size_basis`.
 `status` reports the same decision in each request's `size` object. See
-[sizes from measured history](../../tools/ix-build/reference.md#sizes-from-measured-history).
+[sizes from measured history](https://github.com/agent-ix/ix-build/blob/main/reference.md#sizes-from-measured-history).
 
 Every lane of a user shares `~/.ix/ix-build/state` (owned, mode `0700`), regardless of lane `IX_HOME`. A `--state` or `IX_BUILD_STATE` path under the system temporary directory is refused. Policy is an editable file at `~/.ix/ix-build/policy.json`. Installation preserves existing operator edits. Edit JSON directly: each admission pass rereads and validates it, queued workers use new values, and running leases retain their grants. `policy set KEY VALUE` optionally validates and atomically writes one change with a backup and before/after output. Explicit state/config overrides remain available for isolated fixtures. `status` reports `state_path`; `policy show` prints effective paths to stderr. Nested Cargo calls pass directly to real Cargo without state access when `IX_BUILD_LEASE=1`.
 
@@ -114,7 +114,7 @@ ix-build status | jq -r '.requests[] | select(.lifecycle_state == "queued") | [.
 
 The observed queue was empty, so the second command printed no rows while the
 owner count included one running request. `current_blocked_reasons` is `[]` when no
-block is active. See [status JSON](../../tools/ix-build/reference.md#status-json)
+block is active. See [status JSON](https://github.com/agent-ix/ix-build/blob/main/reference.md#status-json)
 for the captured object shape and field meanings.
 
 One elected scheduler batches admissions every 250 ms and recovery every two
@@ -143,7 +143,7 @@ not cancel work or require an idle queue. It leaves the scheduler in charge.
 Publication locks join the kernel wait queue with a 30-second deadline.
 Never remove lock files or cancel callers to force installation.
 A store the new binary cannot read is refused before publication.
-See the [queue reference](../../tools/ix-build/reference.md#queue-coordination).
+See the [queue reference](https://github.com/agent-ix/ix-build/blob/main/reference.md#queue-coordination).
 
 Nested Cargo inherits `IX_BUILD_REAL_CARGO` from the admitted outer runner.
 Its success or failure passes directly to that command without state access,
@@ -269,7 +269,7 @@ Warnings stay separate from request `current_blocked_reasons` and blocked-time m
 Set any threshold or window in `~/.ix/ix-build/policy.json` or with
 `policy set`; each admission rereads the file. `policy show` includes each
 effective value and its default/configured provenance. Existing policy
-values are preserved. See [memory pressure](../../tools/ix-build/reference.md#memory-pressure-and-measured-reservations)
+values are preserved. See [memory pressure](https://github.com/agent-ix/ix-build/blob/main/reference.md#memory-pressure-and-measured-reservations)
 for window recovery and external sample fields.
 
 Tool manifest versions are minimums: an installed version at or above the pin passes, with SemVer prerelease ordering and build metadata ignored. Entries without `version` require only an executable on PATH; `check-install` never runs their help/version commands. Missing executables fail.
@@ -311,7 +311,7 @@ refuses admission; it is rebaselined and counted in
 and the `ix_build_store_available` and `ix_build_admission_refusals_total{code}`
 metrics report store health.
 
-From the dev-tools repository root, install the binary, measured policy, and
+From the ix-build repository root, install the binary, measured policy, and
 Cargo shim with `make install-tools ROLLOUT_OWNER=<stable-rollout-owner>`. The command puts the
 shim ahead of real Cargo in the supported shell startup files. Start a new
 shell after the first install. npm packages are installed with both
@@ -319,7 +319,7 @@ shell after the first install. npm packages are installed with both
 `--@agent-ix:registry=https://registry.npmjs.org/`, so a user or scope registry
 setting cannot route Agent IX package installs through a different registry.
 Run `ix-build check-install` to compare installed CLI pins against
-`tools/ix-build/tool-versions.json`; its one-line `ok`/`mismatch` output
+`tool-versions.json` in the ix-build repository; its one-line `ok`/`mismatch` output
 and exit status are suitable for ix-board cadence checks. This host manifest
 does not pin Cargo or rustc; each repository owns its toolchain selection,
 using `rust-toolchain` where configured. A `rust-version` value sets an MSRV

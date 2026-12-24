@@ -50,7 +50,7 @@ Claude uses `.claude-plugin/plugin.json`, Codex and Copilot use the root portabl
 
 ## Shared build tool
 
-[ix-build](tools/ix-build/README.md) provides a persistent FIFO and priority
+[ix-build](https://github.com/agent-ix/ix-build/blob/main/README.md) (its own repository, agent-ix/ix-build) provides a persistent FIFO and priority
 queue, host resource admission, process supervision, and JSON lease telemetry.
 Install its executable separately from the plugin skills. Rust commands in this
 repository use the exact toolchain pin in the root `rust-toolchain.toml`.
