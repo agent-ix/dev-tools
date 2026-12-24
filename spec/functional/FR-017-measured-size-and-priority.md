@@ -52,25 +52,38 @@ its ticket.
   reservation headroom. If the largest retained peak exceeds that percentile by
   more than the policy spread limit, then ix-build SHALL reserve from the
   largest peak instead.
-- Until the policy's minimum number of runs used at least the requested jobs,
+- Until the policy's minimum number of runs finished with at least the requested jobs,
   ix-build SHALL scale the peaks of runs with fewer jobs by the ratio of the
   job counts, and SHALL use the larger of the scaled and the direct values.
 - When ix-build sets a command's job count, it SHALL NOT grant a job count
   whose measured size exceeds the maximum size, unless the minimum number of
   runs has finished under that maximum with at least that many jobs. It SHALL
   grant the largest smaller count that fits, and at least one job.
-- If a run is killed by its own memory cap, then the next cap of that kind SHALL
-  be at least the killed run's cap plus the policy raise and at least the policy
-  default for the class. If a second run is killed before one finishes with a
-  peak at or above the killed cap, then the next cap SHALL be the maximum size.
-- While such a kill counts, ix-build SHALL reserve the whole hard cap.
-- A kill SHALL stop counting when a later run finishes with a peak at or above
-  the killed cap, or when the policy's minimum number of runs has finished since
-  the kind's last kill by its own cap. Those runs count when they used at least
-  the requested jobs, or the smaller job count that ix-build grants while the
-  kill counts. A kill SHALL also stop counting once it leaves the recent runs.
-- After a kill stops counting, ix-build SHALL size the kind from its finished
-  runs only. A kill record SHALL NOT remove a finished run's peak from history.
+- A kill by a run's own memory cap SHALL be recorded in the history of its kind as
+  a peak equal to the killed cap. That peak SHALL be retained and dropped by the
+  same rules as a measured peak. Smaller runs that finish later SHALL NOT remove it
+  earlier.
+- For the peak of a killed run, ix-build SHALL use the policy raise in place of the
+  headroom when the raise is larger. The next hard cap of the kind is then above the
+  killed cap, unless that cap was already the maximum size. The default raise is 100
+  percent, because a kill shows only that the run needed more than its cap, and
+  doubling reaches any size in few reruns. A further kill at the raised cap records
+  that higher peak, so the size steps up again until it reaches the maximum size.
+- A kind with a kill by its own cap SHALL be sized from history even when it has
+  fewer than the minimum number of runs. Its hard cap is then at least the policy
+  default for the class.
+- The raised size of a killed run is its cap plus the raise, bounded by the maximum
+  size. Until a run of the kind that started after the kill finishes at the raised
+  size, ix-build SHALL reserve the whole hard cap, and SHALL grant fewer jobs when
+  the raised size in proportion to the job count exceeds the maximum size.
+- Once such a run finishes, the killed peak SHALL no longer reduce the job count, and
+  the reservation SHALL follow the percentile and the spread limit, with the killed
+  peak counted as a peak. A run that started before the kill, or that ran with a
+  smaller named size, SHALL change neither.
+- A history record holds no start time and no cap, and ix-build 0.2.0 refuses unknown
+  record fields. The `phase` of a killed run's record, whose `reason` is `rss_cap`,
+  SHALL therefore state whether the raised size has been proven: `failed` until such
+  a run finishes, `succeeded` afterwards. It SHALL NOT change the hard cap.
 - A kill SHALL count as a kill by the run's own cap only when the measured peak
   is within one percent of that cap or above it. A kill inside a nested scope, a
   kill by the limit shared by all leases, and a kill whose cause is not known
@@ -112,7 +125,7 @@ its ticket.
 | ID | Criteria | Verification |
 |----|----------|--------------|
 | FR-017-AC-1 | A request without a named size whose kind has enough measured runs is granted a cap and reservation computed from those runs and the policy headroom, bounded by the policy maximum and the class cap, and live admission charges that reservation for the request and for running leases | Test |
-| FR-017-AC-2 | After one kill by its own cap, the next unnamed request of that kind receives at least the raised cap and the class default, and after a second kill the maximum, with the whole cap reserved; a kill by a nested scope, by the shared limit or of unknown cause changes neither the cap nor the reservation and is named in the final result | Test |
+| FR-017-AC-2 | After a kill by its own cap, the next unnamed request of that kind receives a cap raised above the killed cap by the policy raise, with the whole cap reserved, also when smaller runs of the kind finished in between; repeated kills step the cap up to the maximum and no further; a kill by a nested scope, by the shared limit or of unknown cause changes neither the cap nor the reservation and is named in the final result | Test |
 | FR-017-AC-3 | A request whose kind has no usable history receives the host policy default | Test |
 | FR-017-AC-4 | A named size is applied unchanged, and a named size above the policy maximum is refused | Test |
 | FR-017-AC-5 | Waiting requests are admitted by class priority, then first project, then owner turn, then arrival | Test |
@@ -126,7 +139,7 @@ its ticket.
 | FR-017-AC-13 | Fewer than the minimum number of runs at the requested jobs do not replace the scaled estimate | Test |
 | FR-017-AC-14 | `policy set` adds no key other than the one named | Test |
 | FR-017-AC-15 | A request without history whose class default exceeds a policy maximum is sized at that maximum, admitted or queued like any other, and reported as capped | Test |
-| FR-017-AC-16 | After two kills by its own cap, a kind keeps the maximum size through two finished small runs and is sized from history again, with its jobs restored, after the third; a large peak among those runs keeps the cap and reservation large | Test |
+| FR-017-AC-16 | A killed cap stays in history as a peak: after two kills and 100 small runs the kind is still sized one step above the last killed cap, and the raise ends when retention drops that peak. A job count reduced after a kill is restored once a run that started after the kill finishes at the raised size, and not by a run that started before the kill or ran with a smaller named size | Test |
 
 ## Dependencies
 
