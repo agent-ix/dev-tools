@@ -63,10 +63,19 @@ its ticket.
   be at least the killed run's cap plus the policy raise and at least the policy
   default for the class. If a second run is killed before one finishes with a
   peak at or above the killed cap, then the next cap SHALL be the maximum size.
+- While such a kill counts, ix-build SHALL reserve the whole hard cap.
+- A kill SHALL stop counting when a later run finishes with a peak at or above
+  the killed cap, or when the policy's minimum number of runs has finished since
+  the kind's last kill by its own cap. Those runs count when they used at least
+  the requested jobs, or the smaller job count that ix-build grants while the
+  kill counts. A kill SHALL also stop counting once it leaves the recent runs.
+- After a kill stops counting, ix-build SHALL size the kind from its finished
+  runs only. A kill record SHALL NOT remove a finished run's peak from history.
 - A kill SHALL count as a kill by the run's own cap only when the measured peak
   is within one percent of that cap or above it. A kill inside a nested scope, a
   kill by the limit shared by all leases, and a kill whose cause is not known
-  SHALL raise nothing, and the final result SHALL name that cause.
+  SHALL raise nothing and SHALL NOT change the reservation, and the final result
+  SHALL name that cause.
 - If a request's kind has no usable history, then ix-build SHALL apply the
   host policy's default size for its class.
 - If that default exceeds the request maximum or the class cap, then ix-build
@@ -103,7 +112,7 @@ its ticket.
 | ID | Criteria | Verification |
 |----|----------|--------------|
 | FR-017-AC-1 | A request without a named size whose kind has enough measured runs is granted a cap and reservation computed from those runs and the policy headroom, bounded by the policy maximum and the class cap, and live admission charges that reservation for the request and for running leases | Test |
-| FR-017-AC-2 | After one kill by its own cap, the next unnamed request of that kind receives at least the raised cap and the class default, and after a second kill the maximum; a kill by a nested scope, by the shared limit or of unknown cause raises nothing and is named in the final result | Test |
+| FR-017-AC-2 | After one kill by its own cap, the next unnamed request of that kind receives at least the raised cap and the class default, and after a second kill the maximum, with the whole cap reserved; a kill by a nested scope, by the shared limit or of unknown cause changes neither the cap nor the reservation and is named in the final result | Test |
 | FR-017-AC-3 | A request whose kind has no usable history receives the host policy default | Test |
 | FR-017-AC-4 | A named size is applied unchanged, and a named size above the policy maximum is refused | Test |
 | FR-017-AC-5 | Waiting requests are admitted by class priority, then first project, then owner turn, then arrival | Test |
@@ -117,6 +126,7 @@ its ticket.
 | FR-017-AC-13 | Fewer than the minimum number of runs at the requested jobs do not replace the scaled estimate | Test |
 | FR-017-AC-14 | `policy set` adds no key other than the one named | Test |
 | FR-017-AC-15 | A request without history whose class default exceeds a policy maximum is sized at that maximum, admitted or queued like any other, and reported as capped | Test |
+| FR-017-AC-16 | After two kills by its own cap, a kind keeps the maximum size through two finished small runs and is sized from history again, with its jobs restored, after the third; a large peak among those runs keeps the cap and reservation large | Test |
 
 ## Dependencies
 
