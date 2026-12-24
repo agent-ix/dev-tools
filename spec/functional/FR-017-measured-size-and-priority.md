@@ -69,6 +69,11 @@ its ticket.
   SHALL raise nothing, and the final result SHALL name that cause.
 - If a request's kind has no usable history, then ix-build SHALL apply the
   host policy's default size for its class.
+- If that default exceeds the request maximum or the class cap, then ix-build
+  SHALL apply the smaller of those two limits as the hard cap, and SHALL NOT
+  refuse the request for its default size. In `lease_accounted` mode, the
+  default reservation SHALL NOT exceed that hard cap or the memory budget.
+  Status and the final result SHALL state that the default was capped.
 - A derived size SHALL NOT exceed the request maximum, the class cap or, in
   `lease_accounted` mode, the memory budget.
 - When a request names a memory size, ix-build SHALL use that size unchanged
@@ -111,6 +116,7 @@ its ticket.
 | FR-017-AC-12 | A large peak still sets the cap after smaller runs fill the window, until its retention period ends | Test |
 | FR-017-AC-13 | Fewer than the minimum number of runs at the requested jobs do not replace the scaled estimate | Test |
 | FR-017-AC-14 | `policy set` adds no key other than the one named | Test |
+| FR-017-AC-15 | A request without history whose class default exceeds a policy maximum is sized at that maximum, admitted or queued like any other, and reported as capped | Test |
 
 ## Dependencies
 
