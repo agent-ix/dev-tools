@@ -607,7 +607,7 @@ fn deliberate_scope_oom_reports_limit_and_measured_memory() -> TestResult {
     policy["on_missing_cgroup"] = json!("refuse");
     fs::write(&harness.config, serde_json::to_vec(&policy)?)?;
     let stderr = harness.root.path().join("caller.stderr");
-    let child = harness.command_with_stderr(
+    let mut child = harness.command_with_stderr(
         "oom",
         &harness.root.path().join("oom"),
         &harness.root.path().join("unused"),
