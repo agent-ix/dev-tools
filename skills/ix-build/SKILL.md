@@ -33,11 +33,12 @@ and `IX_BUILD_*` settings go, without host paths.
 
 By default `cargo test`, `check`, `clippy`, `nextest` and `kani` are queued (also
 behind `env NAME=value`), and so is every `run --interactive` session. These run on
-your own host:
+your own host while `IX_BUILD_QUEUE` is unset. Setting it, to any address, queues
+every run and ignores this list:
 
 - every other command (`cargo build`, `fmt`, `install`, `run`, `doc`, other
   programs). A plain `cargo build` stays local because it leaves its artifacts on
-  the host that ran it; set `IX_BUILD_QUEUE` explicitly to queue it
+  the host that ran it
 - `--fix`, `--no-run`, `--message-format`, `--timings`, `nextest archive` and
   other flags that write files for you
 - `DATABASE_URL`, `INSTA_UPDATE`, `INSTA_FORCE_PASS`, `TRYBUILD`,
