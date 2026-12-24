@@ -24,6 +24,7 @@ use crate::model::{
 };
 use crate::process::{IdentityState, Processes, group_absent};
 use crate::scope_properties::ScopeProperties;
+use crate::sizing::{Kind, Source};
 use crate::store::Store;
 
 pub(crate) fn now_ms() -> Result<u64> {
@@ -352,6 +353,24 @@ pub(crate) fn enqueue_with_memory_and_notification(
                     "retained requests",
                 )));
             }
+            let measured = (memory.is_none()
+                && config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted)
+                .then(|| {
+                    measured_allocation(
+                        &state.memory_history,
+                        config,
+                        class_name,
+                        &telemetry.repo,
+                        &WorkerInputs {
+                            command,
+                            jobs: caller_cargo_build_jobs.as_deref(),
+                            threads: caller_rust_test_threads.as_deref(),
+                            units,
+                        },
+                        state.used().saturating_add(units),
+                    )
+                })
+                .flatten();
             let (memory_cargo_jobs, memory_rust_test_threads, memory_parallelism) =
                 resolve_memory_parallelism(
                     config,
@@ -365,6 +384,8 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 );
             let memory_cap_bytes = if memory.is_some() {
                 memory
+            } else if let Some(measured) = &measured {
+                Some(measured.cap)
             } else {
                 if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted {
                     Some(estimate_memory_lease(
@@ -378,9 +399,14 @@ pub(crate) fn enqueue_with_memory_and_notification(
             };
             let memory_reservation_bytes = if memory.is_some() {
                 memory
+            } else if let Some(measured) = &measured {
+                measured.reservation
             } else {
                 memory_cap_bytes
-                    .map(|_| estimate_memory_reservation(config, class_name, memory_parallelism))
+                    .map(|cap| {
+                        estimate_memory_reservation(config, class_name, memory_parallelism)
+                            .map(|bytes| bounded_reservation(config, bytes, cap))
+                    })
                     .transpose()?
             };
             if memory.is_none()
@@ -431,11 +457,11 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 memory_reservation_bytes,
                 memory_limit_key: memory_cap_bytes.map(|_| {
                     if memory.is_some() {
-                        "request.memory_bytes".to_owned()
-                    } else if config.memory_per_job_by_class.contains_key(class_name) {
-                        format!("policy.memory_per_job_by_class.{class_name}*parallelism")
+                        Source::Named.to_string()
+                    } else if let Some(measured) = &measured {
+                        measured.source.to_string()
                     } else {
-                        "policy.memory_limit_per_job_bytes*parallelism".to_owned()
+                        default_source(config, class_name, memory_parallelism).to_string()
                     }
                 }),
                 memory_cargo_jobs,
@@ -578,51 +604,49 @@ fn requested_trace(
     }
 }
 
-fn estimate_memory_lease(
-    config: &crate::config::Config,
-    class: &str,
-    parallelism: u32,
-) -> Result<u64> {
+/// Largest hard cap policy grants one request of a class, and the key that sets it.
+fn maximum_request(config: &Config, class: &str) -> (u64, String) {
+    let request = config.request_memory_cap().unwrap_or(0);
+    match config.memory_cap_by_class.get(class) {
+        Some(cap) if *cap < request => (*cap, format!("policy.memory_cap_by_class.{class}")),
+        _ => (request, "policy.max_request_memory".to_owned()),
+    }
+}
+
+/// Class default for `parallelism` jobs, before any maximum applies.
+fn default_memory(config: &Config, class: &str, parallelism: u32) -> u64 {
     let per_job = config
         .memory_per_job_by_class
         .get(class)
         .copied()
         .unwrap_or(config.memory_limit_per_job_bytes);
-    let lease_bytes = u64::from(parallelism).checked_mul(per_job).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Request,
-            "requested memory lease size overflows the supported range",
-        )
-    })?;
-    validate_request_memory_cap(config, class, lease_bytes)?;
-    if config
-        .memory_cap_by_class
-        .get(class)
-        .is_some_and(|cap| lease_bytes > *cap)
-    {
+    per_job.saturating_mul(u64::from(parallelism))
+}
+
+/// Hard cap of a request that names no size: the class default, capped at the maximum.
+/// Refused only when policy or the host leaves no memory for any request.
+#[implements("FR-017-AC-15")]
+fn estimate_memory_lease(config: &Config, class: &str, parallelism: u32) -> Result<u64> {
+    let bytes = default_memory(config, class, parallelism);
+    let (maximum, key) = maximum_request(config, class);
+    if maximum == 0 {
         return Err(Error::new(
             ErrorCode::Request,
-            format!("requested memory lease {lease_bytes} exceeds class `{class}` memory cap"),
+            format!("no request memory is available for class `{class}`"),
         )
         .with_failure(crate::diagnostics::Failure::refused(
             ix_build::wire::Code::RefusedClassCap,
             class,
-            &format!("policy.memory_cap_by_class.{class}"),
-            config
-                .memory_cap_by_class
-                .get(class)
-                .copied()
-                .unwrap_or(0)
-                .into(),
-            lease_bytes.into(),
-            "requested memory bytes",
+            &key,
+            maximum.into(),
+            bytes.into(),
+            "default hard cap bytes; policy or the host leaves no memory for a request",
         )));
     }
-    estimate_memory_reservation(config, class, parallelism)?;
-    Ok(lease_bytes)
+    Ok(bytes.min(maximum))
 }
 
-/// Apply the same per-request ceiling to explicit and automatic allocations.
+/// Refuse a named size above the per-request ceiling.
 /// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-559.
 fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Result<()> {
     let cap = config.request_memory_cap().unwrap_or(0);
@@ -651,20 +675,7 @@ pub(crate) fn admission_memory_cap(
     config: &Config,
     active_units: u32,
 ) -> Result<u64> {
-    if config.memory_admission == crate::config::MemoryAdmissionMode::LiveAvailable {
-        let needed = u64::from(request.units)
-            .saturating_mul(config.memory_per_unit_bytes)
-            .saturating_add(config.memory_reserve_bytes);
-        if needed > config.total_memory_bytes {
-            return Err(Error::new(ErrorCode::Request,
-                format!("idle-host memory reserve needs {needed} bytes, host has {}; reduce request units to fit", config.total_memory_bytes))
-                .with_failure(crate::diagnostics::Failure::refused(
-                    ix_build::wire::Code::RefusedMemoryBudget,
-                    &request.class, "host.total_memory_bytes", config.total_memory_bytes.into(),
-                    needed.into(), "idle-host memory reserve bytes; reduce request units to fit",
-                )));
-        }
-    }
+    validate_idle_reserve(request, config)?;
     if request.memory_limit_key.as_deref() == Some("request.memory_bytes") {
         let cap = request.memory_cap_bytes.unwrap_or(0);
         validate_request_memory_cap(config, &request.class, cap)?;
@@ -681,6 +692,26 @@ pub(crate) fn admission_memory_cap(
         active_units,
     );
     estimate_memory_lease(config, &request.class, jobs)
+}
+
+/// Refuse units whose live reserve could not fit even an idle host.
+/// Implements: FR-015-AC-8. Provenance: SWM-572.
+fn validate_idle_reserve(request: &Request, config: &Config) -> Result<()> {
+    if config.memory_admission == crate::config::MemoryAdmissionMode::LiveAvailable {
+        let needed = u64::from(request.units)
+            .saturating_mul(config.memory_per_unit_bytes)
+            .saturating_add(config.memory_reserve_bytes);
+        if needed > config.total_memory_bytes {
+            return Err(Error::new(ErrorCode::Request,
+                format!("idle-host memory reserve needs {needed} bytes, host has {}; reduce request units to fit", config.total_memory_bytes))
+                .with_failure(crate::diagnostics::Failure::refused(
+                    ix_build::wire::Code::RefusedMemoryBudget,
+                    &request.class, "host.total_memory_bytes", config.total_memory_bytes.into(),
+                    needed.into(), "idle-host memory reserve bytes; reduce request units to fit",
+                )));
+        }
+    }
+    Ok(())
 }
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
@@ -720,6 +751,150 @@ fn validate_memory_reservation(
         )));
     }
     Ok(())
+}
+
+/// Number of leading `env` arguments before the command it runs.
+pub(crate) fn env_prefix_length(command: &[String]) -> Option<usize> {
+    command_invocation(command, None, None).map(|invocation| invocation.index)
+}
+
+/// Memory and workers one request would be granted now, with the source of its size.
+pub(crate) struct Allocation {
+    pub jobs: Option<u32>,
+    pub threads: Option<u32>,
+    pub parallelism: u32,
+    pub cap: u64,
+    pub reservation: Option<u64>,
+    pub source: Source,
+}
+
+/// The policy key behind a default hard cap, and the maximum that capped it, if any.
+#[implements("FR-017-AC-15")]
+fn default_source(config: &Config, class: &str, parallelism: u32) -> Source {
+    let default = if config.memory_per_job_by_class.contains_key(class) {
+        format!("policy.memory_per_job_by_class.{class}*parallelism")
+    } else {
+        "policy.memory_limit_per_job_bytes*parallelism".to_owned()
+    };
+    let (maximum, limit) = maximum_request(config, class);
+    if default_memory(config, class, parallelism) > maximum {
+        Source::Capped { limit, default }
+    } else {
+        Source::Policy(default)
+    }
+}
+
+/// The caller inputs that decide how many workers a command runs.
+struct WorkerInputs<'a> {
+    command: &'a [String],
+    jobs: Option<&'a str>,
+    threads: Option<&'a str>,
+    units: u32,
+}
+
+/// Size a request that names no memory from its kind's history, keeping the workers
+/// it asked for unless their measured size cannot fit. `None` means the policy default applies.
+#[implements("FR-017-AC-1", "FR-017-AC-3", "FR-017-AC-10")]
+fn measured_allocation(
+    history: &crate::memory_history::MemoryHistory,
+    config: &Config,
+    class: &str,
+    repo: &str,
+    inputs: &WorkerInputs<'_>,
+    active_units: u32,
+) -> Option<Allocation> {
+    let (jobs, threads, parallelism) = resolve_build_parallelism(
+        config,
+        inputs.command,
+        inputs.jobs,
+        inputs.threads,
+        inputs.units,
+        active_units,
+    );
+    let measured = crate::sizing::measure(
+        history,
+        config,
+        &crate::sizing::Demand {
+            class,
+            kind: Kind::new(class, repo, inputs.command),
+            jobs: parallelism,
+            adjustable: jobs.is_some(),
+            default_cap: estimate_memory_lease(config, class, parallelism).ok(),
+        },
+    )?;
+    let fewer = measured.jobs < parallelism;
+    Some(Allocation {
+        jobs: jobs.map(|jobs| if fewer { measured.jobs } else { jobs }),
+        threads: threads.map(|n| if fewer { n.min(measured.jobs) } else { n }),
+        parallelism: measured.jobs,
+        cap: measured.cap,
+        reservation: Some(measured.reservation),
+        source: measured.source(),
+    })
+}
+
+/// Decide the memory and workers of a request under the current policy and history.
+/// Implements: FR-005-AC-4, FR-015-AC-8.
+#[implements("FR-017-AC-1", "FR-017-AC-3", "FR-017-AC-4")]
+pub(crate) fn allocation(
+    state: &crate::model::State,
+    request: &Request,
+    config: &Config,
+    active_units: u32,
+) -> Result<Allocation> {
+    let named = request.memory_limit_key.as_deref() == Some("request.memory_bytes");
+    let inputs = WorkerInputs {
+        command: &request.command,
+        jobs: request.caller_cargo_build_jobs.as_deref(),
+        threads: request.caller_rust_test_threads.as_deref(),
+        units: request.units,
+    };
+    if !named {
+        validate_idle_reserve(request, config)?;
+        if let Some(allocation) = measured_allocation(
+            &state.memory_history,
+            config,
+            &request.class,
+            &request.telemetry.repo,
+            &inputs,
+            active_units,
+        ) {
+            return Ok(allocation);
+        }
+    }
+    let cap = admission_memory_cap(request, config, active_units)?;
+    let (jobs, threads, parallelism) = resolve_memory_parallelism(
+        config,
+        &request.class,
+        named,
+        inputs.command,
+        inputs.jobs,
+        inputs.threads,
+        inputs.units,
+        active_units,
+    );
+    let accounted = config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted;
+    Ok(Allocation {
+        jobs,
+        threads,
+        parallelism,
+        cap,
+        reservation: if !named && accounted {
+            Some(measured_reservation(
+                state,
+                config,
+                &request.class,
+                parallelism,
+            )?)
+        } else {
+            request.memory_reservation_bytes
+        },
+        source: if named {
+            Source::Named
+        } else {
+            default_source(config, &request.class, parallelism)
+        },
+    })
 }
 
 /// Child command behind an optional env prefix, retaining effective worker inputs.
@@ -870,14 +1045,8 @@ fn resolve_memory_parallelism(
         .get(class)
         .copied()
         .unwrap_or(config.memory_limit_per_job_bytes);
-    let ceiling = config.request_memory_cap().unwrap_or(0).min(
-        config
-            .memory_cap_by_class
-            .get(class)
-            .copied()
-            .unwrap_or(u64::MAX),
-    );
-    // Keep one worker so the normal validator reports the precise impossible limit.
+    let (ceiling, _) = maximum_request(config, class);
+    // Keep one worker; its default is then capped at the ceiling.
     let maximum = u32::try_from(ceiling / per_job.max(1))
         .unwrap_or(u32::MAX)
         .max(1);
@@ -894,19 +1063,38 @@ pub(crate) fn admission_reservation(
     config: &Config,
     active_units: u32,
 ) -> Result<u64> {
-    if request.memory_limit_key.as_deref() == Some("request.memory_bytes")
-        || config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted
+    if request.memory_limit_key.as_deref() == Some("request.memory_bytes") {
+        return Ok(request.reservation_bytes());
+    }
+    let inputs = WorkerInputs {
+        command: &request.command,
+        jobs: request.caller_cargo_build_jobs.as_deref(),
+        threads: request.caller_rust_test_threads.as_deref(),
+        units: request.units,
+    };
+    if let Some(reservation) = measured_allocation(
+        &state.memory_history,
+        config,
+        &request.class,
+        &request.telemetry.repo,
+        &inputs,
+        active_units,
+    )
+    .and_then(|allocation| allocation.reservation)
     {
+        return Ok(reservation);
+    }
+    if config.memory_admission != crate::config::MemoryAdmissionMode::LeaseAccounted {
         return Ok(request.reservation_bytes());
     }
     let (_, _, jobs) = resolve_memory_parallelism(
         config,
         &request.class,
-        request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
-        &request.command,
-        request.caller_cargo_build_jobs.as_deref(),
-        request.caller_rust_test_threads.as_deref(),
-        request.units,
+        false,
+        inputs.command,
+        inputs.jobs,
+        inputs.threads,
+        inputs.units,
         active_units,
     );
     measured_reservation(state, config, &request.class, jobs)
@@ -919,11 +1107,20 @@ fn measured_reservation(
     class: &str,
     jobs: u32,
 ) -> Result<u64> {
-    state
+    let bytes = state
         .memory_history
         .per_job(class, config)
-        .checked_mul(u64::from(jobs))
-        .ok_or_else(|| Error::new(ErrorCode::Request, "measured reservation overflows"))
+        .saturating_mul(u64::from(jobs));
+    let cap = estimate_memory_lease(config, class, jobs)?;
+    Ok(bounded_reservation(config, bytes, cap))
+}
+
+/// A default reservation never exceeds its hard cap or the whole budget.
+#[implements("FR-017-AC-15")]
+fn bounded_reservation(config: &Config, bytes: u64, cap: u64) -> u64 {
+    bytes
+        .min(cap)
+        .min(config.memory_budget_bytes.unwrap_or(u64::MAX))
 }
 
 fn validate_parallelism_input(
@@ -1445,6 +1642,8 @@ pub struct RequestReport {
     /// Shared diagnostic and queue analysis fields.
     #[serde(flatten, serialize_with = "without_blocked_reasons")]
     pub trace: ix_build::wire::RequestTrace,
+    /// Memory size asked, granted and reserved, with the reason for it.
+    pub size: Option<ix_build::wire::SizeDecision>,
     /// Memory needed by this queued request.
     pub memory_needed_bytes: Option<u64>,
     /// Currently unreserved host memory budget.
@@ -1821,6 +2020,8 @@ fn status_with_clock(
                     trace
                 },
                 current_blocked_reasons,
+                // An impossible size has no decision; its refusal names the limit.
+                size: crate::sizing::decision(&state, request, &config).unwrap_or(None),
                 memory_needed_bytes: if request.phase == Phase::Queued
                     && config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted
                 {
@@ -2782,7 +2983,12 @@ fn refuse_impossible_request(
             Ok(())
         };
     let allocation = reservation.and_then(|()| {
-        admission_memory_cap(request, config, state.used().saturating_add(request.units))
+        allocation(
+            state,
+            request,
+            config,
+            state.used().saturating_add(request.units),
+        )
     });
     let Err(error) = allocation else {
         return Ok(false);
@@ -2821,44 +3027,16 @@ fn allocate_request_memory(
     id: &RequestId,
     active_units: u32,
 ) -> Result<()> {
-    let measured_per_job = state.memory_history.per_job(&state.find(id)?.class, config);
+    let granted = allocation(state, state.find(id)?, config, active_units)?;
     let request = state.find_mut(id)?;
-    let (jobs, threads, parallelism) = resolve_memory_parallelism(
-        config,
-        &request.class,
-        request.memory_limit_key.as_deref() == Some("request.memory_bytes"),
-        &request.command,
-        request.caller_cargo_build_jobs.as_deref(),
-        request.caller_rust_test_threads.as_deref(),
-        request.units,
-        active_units,
-    );
-    if request.memory_limit_key.as_deref() != Some("request.memory_bytes") {
-        request.memory_cap_bytes =
-            Some(estimate_memory_lease(config, &request.class, parallelism)?);
-        if config.memory_admission == crate::config::MemoryAdmissionMode::LeaseAccounted {
-            request.memory_reservation_bytes = Some(
-                measured_per_job
-                    .checked_mul(u64::from(parallelism))
-                    .ok_or_else(|| {
-                        Error::new(ErrorCode::Request, "measured reservation overflows")
-                    })?,
-            );
-        }
-        request.memory_limit_key = Some(
-            if config.memory_per_job_by_class.contains_key(&request.class) {
-                format!(
-                    "policy.memory_per_job_by_class.{}*parallelism",
-                    request.class
-                )
-            } else {
-                "policy.memory_limit_per_job_bytes*parallelism".into()
-            },
-        );
+    if granted.source != Source::Named {
+        request.memory_cap_bytes = Some(granted.cap);
+        request.memory_reservation_bytes = granted.reservation;
+        request.memory_limit_key = Some(granted.source.to_string());
     }
-    request.memory_cargo_jobs = jobs;
-    request.memory_rust_test_threads = threads;
-    request.memory_parallelism = parallelism;
+    request.memory_cargo_jobs = granted.jobs;
+    request.memory_rust_test_threads = granted.threads;
+    request.memory_parallelism = granted.parallelism;
     let mut arguments = request.command.get(1..).unwrap_or_default().to_vec();
     request.lease_record =
         Some(prepare_request_environment(config, request, &mut arguments).record);
@@ -5373,3 +5551,6 @@ mod tests;
 
 #[cfg(test)]
 mod memory_tests;
+
+#[cfg(test)]
+mod sizing_tests;

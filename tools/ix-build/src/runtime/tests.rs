@@ -489,6 +489,15 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
         ("memory_available_floor_bytes", "1000000000"),
         ("memory_rss_window_requests", "8"),
         ("memory_sample_failure_limit", "3"),
+        ("memory_history_headroom_percent", "25"),
+        ("memory_history_reserve_percentile", "75"),
+        ("memory_history_reserve_headroom_percent", "20"),
+        ("memory_history_spread_limit", "5"),
+        ("memory_history_peak_days", "14"),
+        ("memory_history_min_runs", "4"),
+        ("memory_history_min_bytes", "1500000000"),
+        ("memory_history_kinds", "128"),
+        ("memory_kill_raise_percent", "60"),
         ("memory_expected_peak_percent", "75"),
         ("memory_cap_overcommit_percent", "150"),
         ("memory_budget_bytes", "60000000000"),
@@ -563,7 +572,7 @@ fn all_memory_policy_keys_are_live_from_file_and_policy_set() -> Result<()> {
                 6_000_000_000
             );
             assert_eq!(estimate_memory_lease(config, "point", 4)?, 16_000_000_000);
-            assert!(estimate_memory_lease(config, "point", 7).is_err());
+            assert_eq!(estimate_memory_lease(config, "point", 7)?, 24_000_000_000);
             assert_eq!(config.request_memory_cap(), Some(42_000_000_000));
             let sample = HostSample {
                 host: config.host.clone(),
@@ -1536,7 +1545,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
     );
     policy.memory_budget_bytes = Some(11_000_000_000);
     std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
-    let error = enqueue(
+    let error = enqueue_with_memory(
         &store,
         "host_c-fixture",
         "SWM-379",
@@ -1544,6 +1553,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
         0,
         None,
         &["cargo".into(), "build".into(), "-j8".into()],
+        Some(12_000_000_000),
     )
     .err()
     .ok_or_else(|| Error::new(ErrorCode::State, "fixture refusal missing"))?;
@@ -1553,7 +1563,7 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
     assert_eq!(
         failure.diagnostic.message,
         Some(format!(
-            "ix-build: IB_REFUSED_MEMORY_BUDGET request={} limit=policy.memory_budget_bytes=11000000000 measured=12000000000 (memory reservation bytes; per_job_bytes=3000000000; effective_jobs=4) killed=not-started/command",
+            "ix-build: IB_REFUSED_MEMORY_BUDGET request={} limit=policy.memory_budget_bytes=11000000000 measured=12000000000 (requested memory reservation bytes) killed=not-started/command",
             failure.request_id
         ))
     );
@@ -1562,10 +1572,10 @@ fn jobs_four_records_twelve_gb_reservation_and_thirty_two_gb_limit_and_refusals_
         .pop()
         .ok_or_else(|| Error::new(ErrorCode::State, "fixture event missing"))?;
     assert_eq!(event.trace.requested_jobs, Some(8));
-    assert_eq!(event.trace.requested_memory_bytes, Some(64_000_000_000));
+    assert_eq!(event.trace.requested_memory_bytes, Some(12_000_000_000));
     assert_eq!(
         event.trace.requested_memory_reservation_bytes,
-        Some(24_000_000_000)
+        Some(12_000_000_000)
     );
     assert_eq!(event.trace.granted_memory_bytes, None);
     assert_eq!(event.trace.granted_memory_reservation_bytes, None);
@@ -3061,7 +3071,7 @@ fn new_requests_use_per_class_memory_cap_overrides_and_default_cap() -> Result<(
 
 /// Trace: FR-015-AC-8
 #[test]
-fn lease_accounting_charges_effective_jobs_and_rejects_a_lease_larger_than_budget() -> Result<()> {
+fn lease_accounting_charges_effective_jobs_and_bounds_a_default_larger_than_budget() -> Result<()> {
     const GIB: u64 = 1_000_000_000;
     let root = tempfile::tempdir()?;
     let store = lease_accounted_store(root.path(), 33, 54 * GIB, 8 * GIB)?;
@@ -3113,8 +3123,15 @@ fn lease_accounting_charges_effective_jobs_and_rejects_a_lease_larger_than_budge
         0,
         None,
         &["cargo".into(), "build".into(), "-j30".into()],
+    )?;
+    assert_eq!(
+        store
+            .snapshot()?
+            .0
+            .find(&too_large)?
+            .memory_reservation_bytes,
+        Some(54 * GIB)
     );
-    assert!(too_large.is_err_and(|error| error.to_string().contains("exceeds memory budget")));
     Ok(())
 }
 
@@ -3702,7 +3719,8 @@ fn default_memory_reservation_and_hard_limit_are_separate() -> Result<()> {
     let mut policy: Config = serde_json::from_str(
         r#"{"host":"fixture","capacity_units":4,"maximum_units":4,"memory_budget_bytes":50000000000}"#,
     )?;
-    assert!(estimate_memory_lease(&policy, "point", 4).is_err());
+    policy.max_request_memory = Some(20_000_000_000);
+    assert_eq!(estimate_memory_lease(&policy, "point", 4)?, 20_000_000_000);
     policy.max_request_memory = Some(32_000_000_000);
     assert_eq!(estimate_memory_lease(&policy, "point", 4)?, 32_000_000_000);
     assert_eq!(
@@ -5428,11 +5446,8 @@ fn grant_recomputes_class_reservations_and_explicit_jobs_keep_four() -> Result<(
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 #[test]
-fn oversized_effective_reservation_is_refused_before_enqueue_with_values() -> Result<()> {
-    for (jobs, per_job, reservation) in [
-        (4, 3_000_000_000, 12_000_000_000_u64),
-        (1, 11_000_000_000, 11_000_000_000),
-    ] {
+fn oversized_default_reservation_is_bounded_and_a_named_one_refused_before_enqueue() -> Result<()> {
+    for (jobs, per_job) in [(4, 3_000_000_000), (1, 11_000_000_000)] {
         let root = tempfile::tempdir()?;
         let store = lease_accounted_store(root.path(), 8, 10_000_000_000, 0)?;
         let mut policy = store.snapshot()?.1;
@@ -5442,17 +5457,21 @@ fn oversized_effective_reservation_is_refused_before_enqueue_with_values() -> Re
             .memory_reserve_per_job_by_class
             .insert("block".into(), per_job);
         std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
-        let error = enqueue(
-            &store,
-            "block",
-            "SWM-437",
-            1,
-            1,
-            Some("block"),
-            &["cargo".into(), "build".into()],
-        )
-        .err()
-        .ok_or_else(|| Error::new(ErrorCode::State, "oversized request queued"))?;
+        let submit = |memory| {
+            enqueue_with_memory(
+                &store,
+                "block",
+                "SWM-437",
+                1,
+                1,
+                Some("block"),
+                &["cargo".into(), "build".into()],
+                memory,
+            )
+        };
+        let error = submit(Some(11_000_000_000))
+            .err()
+            .ok_or_else(|| Error::new(ErrorCode::State, "oversized request queued"))?;
         let failure = error
             .failure
             .ok_or_else(|| Error::new(ErrorCode::State, "missing refusal"))?;
@@ -5464,17 +5483,26 @@ fn oversized_effective_reservation_is_refused_before_enqueue_with_values() -> Re
             failure.diagnostic.limit_value,
             Some(10_000_000_000_u64.into())
         );
-        assert_eq!(failure.diagnostic.measured_value, Some(reservation.into()));
         assert_eq!(
-            failure.diagnostic.measured_what,
-            Some(format!(
-                "memory reservation bytes; per_job_bytes={per_job}; effective_jobs={jobs}"
-            ))
+            failure.diagnostic.measured_value,
+            Some(11_000_000_000_u64.into())
+        );
+        assert_eq!(
+            failure.diagnostic.measured_what.as_deref(),
+            Some("requested memory reservation bytes")
         );
         let (state, _) = store.snapshot()?;
         assert!(state.requests.is_empty());
         assert_eq!(state.events.len(), 1);
         assert_eq!(state.events[0].kind, "refused");
+        // The class default needs more than the budget, so it reserves the whole budget.
+        let id = submit(None)?;
+        let (state, _) = store.snapshot()?;
+        assert_eq!(state.find(&id)?.phase, Phase::Queued);
+        assert_eq!(
+            state.find(&id)?.memory_reservation_bytes,
+            Some(10_000_000_000)
+        );
     }
     Ok(())
 }
@@ -5620,32 +5648,29 @@ fn grant_memory_fixture(
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 #[test]
-fn newly_impossible_head_is_terminally_refused_when_pressure_falls() -> Result<()> {
-    for (budget, class_cap, expected) in [
+fn named_head_is_terminally_refused_when_policy_falls_below_it() -> Result<()> {
+    for (budget, maximum, expected) in [
         (
             10_000_000_000,
             None,
             ix_build::wire::Code::RefusedMemoryBudget,
         ),
         (
-            49_399_452_672,
-            Some(16_000_000_000),
+            40_000_000_000,
+            Some(10_000_000_000),
             ix_build::wire::Code::RefusedClassCap,
         ),
     ] {
         let root = tempfile::tempdir()?;
-        let store = lease_accounted_store(root.path(), 8, budget, 0)?;
+        let store = lease_accounted_store(root.path(), 8, 40_000_000_000, 0)?;
         let mut policy = store.snapshot()?.1;
         policy.cargo_build_jobs = Some(4);
         policy.memory_reserve_per_job_bytes = 3_000_000_000;
         policy.memory_limit_per_job_bytes = 8_000_000_000;
-        if let Some(cap) = class_cap {
-            policy.memory_cap_by_class.insert("block".into(), cap);
-        }
         std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
         let prior = enqueue(&store, "prior", "SWM-437", 3, 0, None, &["true".into()])?;
         store.transaction(|state, config| grant_memory_fixture(state, config, &prior, 100, 100))?;
-        let head = enqueue(
+        let head = enqueue_with_memory(
             &store,
             "head",
             "SWM-437",
@@ -5653,6 +5678,7 @@ fn newly_impossible_head_is_terminally_refused_when_pressure_falls() -> Result<(
             1,
             Some("block"),
             &["cargo".into(), "build".into()],
+            Some(12_000_000_000),
         )?;
         let next = enqueue(
             &store,
@@ -5664,7 +5690,6 @@ fn newly_impossible_head_is_terminally_refused_when_pressure_falls() -> Result<(
             &["cargo".into(), "build".into(), "-j1".into()],
         )?;
         store.transaction(|state, config| {
-            assert_eq!(state.find(&head)?.memory_cargo_jobs, Some(1));
             state.finish(
                 &prior,
                 Completion {
@@ -5676,13 +5701,9 @@ fn newly_impossible_head_is_terminally_refused_when_pressure_falls() -> Result<(
                 200,
             )
         })?;
-        if class_cap.is_some() {
-            // Lower policy below ONE job; larger counts now fit by reduction.
-            policy
-                .memory_cap_by_class
-                .insert("block".into(), 7_000_000_000);
-            std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
-        }
+        policy.memory_budget_bytes = Some(budget);
+        policy.max_request_memory = maximum.or(policy.max_request_memory);
+        std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
         schedule_queue(&store)?;
         let report = status(&store)?;
         let head = report
@@ -5840,7 +5861,7 @@ fn bounded_memory_backfill_admits_granted_jobs_without_overcommitting() -> Resul
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
 #[test]
-fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue() -> Result<()> {
+fn backfill_candidate_that_outgrows_class_cap_is_capped_without_poisoning_queue() -> Result<()> {
     let root = tempfile::tempdir()?;
     let store = lease_accounted_store(root.path(), 8, 15_000_000_000, 0)?;
     let mut policy = store.snapshot()?.1;
@@ -5874,9 +5895,9 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
         Some("block"),
         &["cargo".into(), "build".into(), "-j4".into()],
     )?;
-    let impossible = enqueue(
+    let oversized = enqueue(
         &store,
-        "impossible",
+        "oversized",
         "SWM-437",
         1,
         0,
@@ -5894,7 +5915,7 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
     )?;
     let identity = Processes::self_identity()?;
     let mut leases = Vec::new();
-    for id in [&impossible, &small] {
+    for id in [&oversized, &small] {
         let (generation, lease) =
             spawn_worker_with(&store, id, |claim, lease| Ok((claim.generation, lease)))?
                 .ok_or_else(|| Error::new(ErrorCode::State, "missing backfill claim"))?;
@@ -5902,7 +5923,7 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
         leases.push(lease);
     }
     store.transaction(|state, config| {
-        assert_eq!(state.find(&impossible)?.memory_cargo_jobs, Some(1));
+        assert_eq!(state.find(&oversized)?.memory_cargo_jobs, Some(1));
         state.finish(
             &filler,
             Completion {
@@ -5914,7 +5935,7 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
             clock_ms()?,
         )
     })?;
-    // A class ceiling that fits even one job is reduced rather than refused.
+    // A class ceiling below one job caps that job.
     policy
         .memory_cap_by_class
         .insert("point".into(), 7_000_000_000);
@@ -5922,17 +5943,12 @@ fn backfill_candidate_that_outgrows_class_cap_is_refused_without_poisoning_queue
     schedule_queue(&store)?;
     let (state, config) = store.snapshot()?;
     assert_eq!(state.find(&head)?.phase, Phase::Queued);
-    let refused = state.find(&impossible)?;
-    assert_eq!(refused.phase, Phase::Failed);
-    assert_eq!(refused.trace.lifecycle_state, "refused");
-    assert_eq!(
-        refused.trace.diagnostic.code,
-        Some(ix_build::wire::Code::RefusedClassCap)
-    );
-    assert!(refused.started_at_ms.is_none());
+    let capped = state.find(&oversized)?;
+    assert_eq!(capped.phase, Phase::Running);
+    assert_eq!(capped.memory_cap_bytes, Some(7_000_000_000));
     assert_eq!(state.find(&small)?.phase, Phase::Running);
     assert_eq!(state.find(&small)?.memory_cargo_jobs, Some(1));
-    assert_eq!(state.memory_used(&config), 9_000_000_000);
+    assert_eq!(state.memory_used(&config), 12_000_000_000);
     assert_eq!(config.memory_budget_bytes, Some(15_000_000_000));
     Ok(())
 }
@@ -5966,13 +5982,13 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
             request.memory_cap_bytes = stored_cap;
             assert_eq!(
                 admission_reservation(state, state.find(&id)?, config, 1)?,
-                u64::MAX
+                49_399_452_672
             );
             Ok(())
         })?;
         let report = status(&store)?;
         assert_eq!(report.requests.len(), 1);
-        assert_eq!(report.requests[0].memory_needed_bytes, Some(u64::MAX));
+        assert_eq!(report.requests[0].memory_needed_bytes, Some(49_399_452_672));
         let text = metrics(&store)?;
         assert!(text.contains("ix_build_head_queued_seconds{"));
         assert!(text.contains("ix_build_memory_budget_total_bytes{"));
@@ -5983,7 +5999,7 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
         .ok_or_else(|| Error::new(ErrorCode::State, "missing fitted reservation"))?
         .parse::<f64>()
         .map_err(|e| Error::new(ErrorCode::State, e.to_string()))?;
-        assert_eq!(measured, u64::MAX as f64);
+        assert_eq!(measured, 49_399_452_672.0);
     }
     policy.memory_reserve_per_job_bytes = 4_000_000_000;
     policy.memory_limit_per_job_bytes = 8_000_000_000;
@@ -5991,7 +6007,10 @@ fn status_and_scrape_survive_overflowing_and_over_cap_queued_reservations() -> R
         .memory_cap_by_class
         .insert("periodic".into(), 8_000_000_000);
     std::fs::write(&store.config_path, serde_json::to_vec(&policy)?)?;
-    assert!(estimate_memory_lease(&policy, "periodic", 4).is_err());
+    assert_eq!(
+        estimate_memory_lease(&policy, "periodic", 4)?,
+        8_000_000_000
+    );
     assert_eq!(
         status(&store)?.requests[0].memory_needed_bytes,
         Some(4_000_000_000)
@@ -6332,7 +6351,8 @@ fn owner_status_and_metrics_expose_counts_ages_and_zero_samples() -> Result<()> 
 
 /// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-559.
 #[test]
-fn automatic_and_fixed_caps_obey_the_default_request_bound_with_numeric_refusals() -> Result<()> {
+fn automatic_caps_shrink_to_the_request_bound_and_fixed_caps_are_refused_with_numbers() -> Result<()>
+{
     let root = tempfile::tempdir()?;
     let store = store(root.path())?;
     let id = queued(&store)?;
@@ -6343,7 +6363,16 @@ fn automatic_and_fixed_caps_obey_the_default_request_bound_with_numeric_refusals
         config.memory_budget_bytes = Some(52_000_000_000);
         config.max_request_memory = None;
         config.memory_limit_per_job_bytes = 52_000_000_000;
-        let error = estimate_memory_lease(&config, "periodic", 1)
+        assert_eq!(
+            estimate_memory_lease(&config, "periodic", 1)?,
+            26_000_000_000
+        );
+        assert!(!refuse_impossible_request(state, &config, &id, 100, 100)?);
+        let request = state.find_mut(&id)?;
+        request.memory_cap_bytes = Some(52_000_000_000);
+        request.memory_limit_key = Some("request.memory_bytes".into());
+        let fixed = request.clone();
+        let error = admission_memory_cap(&fixed, &config, 1)
             .err()
             .ok_or_else(|| Error::new(ErrorCode::State, "oversized cap accepted"))?;
         let failure = crate::diagnostics::unscoped(&error, id.0.clone());
@@ -6358,10 +6387,6 @@ fn automatic_and_fixed_caps_obey_the_default_request_bound_with_numeric_refusals
         assert!(refuse_impossible_request(state, &config, &id, 100, 100)?);
         assert!(state.find(&id)?.phase.terminal());
         assert_eq!(state.find(&id)?.trace.lifecycle_state, "refused");
-        let mut fixed = state.find(&id)?.clone();
-        fixed.memory_cap_bytes = Some(52_000_000_000);
-        fixed.memory_limit_key = Some("request.memory_bytes".into());
-        assert!(admission_memory_cap(&fixed, &config, 1).is_err());
         config.max_request_memory = Some(52_000_000_000);
         assert_eq!(admission_memory_cap(&fixed, &config, 1)?, 52_000_000_000);
         Ok(())
@@ -6439,12 +6464,9 @@ fn oversized_nonhead_requests_cannot_abort_queue_observation_transactions() -> R
     config.max_request_memory = Some(26_000_000_000);
     config.memory_limit_per_job_bytes = 2_000_000_000;
     config.memory_reserve_per_job_bytes = 1_000_000_000;
-    config
-        .memory_per_job_by_class
-        .insert("point".into(), 52_000_000_000);
     std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
     let head = queued(&store)?;
-    let later = enqueue(
+    let later = enqueue_with_memory(
         &store,
         "later",
         "SWM-559",
@@ -6452,7 +6474,10 @@ fn oversized_nonhead_requests_cannot_abort_queue_observation_transactions() -> R
         0,
         Some("point"),
         &["true".into()],
+        Some(26_000_000_000),
     )?;
+    config.max_request_memory = Some(20_000_000_000);
+    std::fs::write(&store.config_path, serde_json::to_vec(&config)?)?;
     let sample_path = config
         .sample_file
         .as_ref()
@@ -6476,7 +6501,7 @@ fn oversized_nonhead_requests_cannot_abort_queue_observation_transactions() -> R
         })?;
     assert_eq!(
         (invalid.value, invalid.limit),
-        (52_000_000_000.0, 26_000_000_000.0)
+        (26_000_000_000.0, 20_000_000_000.0)
     );
     assert!(state.events.iter().any(|event| event.kind == "blocked"));
     Ok(())
@@ -6774,7 +6799,7 @@ fn env_prefix_validation_stops_at_the_child_and_honors_worker_inputs() {
 
 /// Trace: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-564.
 #[test]
-fn class_ceiling_reduces_jobs_but_one_impossible_job_still_refuses() -> Result<()> {
+fn class_ceiling_reduces_jobs_and_then_caps_one_oversized_job() -> Result<()> {
     let command = vec!["cargo".into(), "build".into(), "-j4".into()];
     let mut config = Config {
         max_request_memory: Some(26_000_000_000),
@@ -6798,10 +6823,16 @@ fn class_ceiling_reduces_jobs_but_one_impossible_job_still_refuses() -> Result<(
     let (_, _, parallelism) =
         resolve_memory_parallelism(&config, "block", false, &command, None, None, 1, 1);
     assert_eq!(parallelism, 1);
-    assert!(estimate_memory_lease(&config, "block", parallelism).is_err());
+    assert_eq!(
+        estimate_memory_lease(&config, "block", parallelism)?,
+        7_000_000_000
+    );
     config.memory_cap_by_class.clear();
     config.max_request_memory = Some(7_000_000_000);
-    assert!(estimate_memory_lease(&config, "block", parallelism).is_err());
+    assert_eq!(
+        estimate_memory_lease(&config, "block", parallelism)?,
+        7_000_000_000
+    );
     // Explicit total memory remains independent of automatic per-job sizes.
     let (jobs, _, parallelism) =
         resolve_memory_parallelism(&config, "block", true, &command, None, None, 1, 1);

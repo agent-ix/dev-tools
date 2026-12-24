@@ -153,6 +153,10 @@ pub(crate) fn for_request(request: &Request, config: &Config, clock: u64) -> Dia
                 "cap source=nested scope MemoryMax; remove the nested cap and use ix-build run --memory within policy ceilings"
             } else if key == "request.memory_bytes" {
                 "cap source=--memory; increase run --memory within policy.max_request_memory and the class cap"
+            } else if key.starts_with("history.") {
+                "cap source=measured history; rerun the command, which raises the cap after a kill by its own cap, or use run --memory within policy ceilings"
+            } else if key.contains("[caps=") {
+                "cap source=policy maximum, below the class default; raise the named maximum or reduce jobs"
             } else {
                 "cap source=per-job policy; increase the named per-job limit or request run --memory within the request and class ceilings"
             };

@@ -17,6 +17,17 @@ Use the installed `ix-build` command to submit and inspect builds. Do not write 
 ix-build run -- cargo test -p package-name
 ```
 
+Name only the command, its class and its ticket. Do not choose a memory size:
+ix-build sizes the request from the measured peaks of earlier runs of the same
+class, repository and command, and raises the next run after a memory-cap kill.
+Cargo's package and target selection is part of the kind.
+A command without history gets the host policy default. `--memory` is optional
+and overrides history; use it only when a run needs a known size.
+When it finishes, `run` prints one `result request=...` line that gives the waits by reason and
+`size_asked`, `size_granted`, `size_reserved`, `size_peak` and `size_basis`.
+`status` reports the same decision in each request's `size` object. See
+[sizes from measured history](../../tools/ix-build/reference.md#sizes-from-measured-history).
+
 Every lane of a user shares `~/.ix/ix-build/state` (owned, mode `0700`), regardless of lane `IX_HOME`. A `--state` or `IX_BUILD_STATE` path under the system temporary directory is refused. Policy is an editable file at `~/.ix/ix-build/policy.json`. Installation preserves existing operator edits. Edit JSON directly: each admission pass rereads and validates it, queued workers use new values, and running leases retain their grants. `policy set KEY VALUE` optionally validates and atomically writes one change with a backup and before/after output. Explicit state/config overrides remain available for isolated fixtures. `status` reports `state_path`; `policy show` prints effective paths to stderr. Nested Cargo calls pass directly to real Cargo without state access when `IX_BUILD_LEASE=1`.
 
 New policy init ranks eligible writable local disks by device class: NVMe,
@@ -41,13 +52,14 @@ Choose `--class must-fix`, `--class point`, `--class block`, or `--class periodi
 
 Policy `owner_running_share` bounds concurrent units while another owner waits.
 The default is `ceil(capacity_units/active_owners)`; an owner's first request can exceed its share.
-A large waiting request reserves capacity as leases finish. Nonurgent owners take turns by their last grant.
+A large waiting request reserves capacity as leases finish. Waiting requests go by class priority, then the policy `first_project`, then the owner least recently granted, then arrival.
+A request that waits long enough takes its turn whatever its class.
 One owner can fill the host when nobody else waits.
 Status exposes `running_by_owner`, `queued_by_owner`, `oldest_queued_seconds_by_owner`, and per-request `owner_share` blockers.
 Metrics `ix_build_owner_running` and `ix_build_owner_queued` include both counts, including zero, for active owners.
 
 For more memory, configure `memory_per_job_by_class.<class>` and its absolute `memory_cap_by_class.<class>` ceiling.
-Explicit `run --memory 16GiB` requires `memory_admission=lease_accounted` and respects `max_request_memory` and the total budget.
+Explicit `run --memory 16GiB` works in both admission modes and respects `max_request_memory` and the class cap; `lease_accounted` also counts it against the total budget.
 
 Cargo commands check `CARGO_HOME`, `git/`, and `registry/` for write access before launch.
 `IB_CARGO_HOME_NOT_WRITABLE` identifies the cache path and failed resource.
@@ -75,7 +87,11 @@ counting active work. Include `admitted`, which owns a lease before command star
 Each request has string `owner`, `request_id` and
 `lifecycle_state`, numeric `queued_seconds`, and an array `current_blocked_reasons`.
 Each blocked reason is an object with `reason`, `value`, `limit` and `seconds`;
-extract `.reason` before joining text. Status `current_blocked_reasons` is empty after admission. `historical_blocked_reasons` retains
+extract `.reason` before joining text. `size` is an object with `kind`, `basis`
+(`request`, `history`, `raised_after_kill`, `policy_default` or `policy_default_capped`), `source`, `runs`,
+`asked_memory_bytes`, `granted_memory_bytes`, `reserved_memory_bytes` and
+`peak_memory_bytes`. Status
+ `current_blocked_reasons` is empty after admission. `historical_blocked_reasons` retains
 accumulated queue evidence.
 
 Count queued, admitted and running requests by owner:

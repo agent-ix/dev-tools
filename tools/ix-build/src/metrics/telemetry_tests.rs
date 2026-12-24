@@ -179,7 +179,7 @@ fn telemetry_wait_uses_saved_age_once_across_admission_start_and_terminal() -> R
 
 /// Trace: FR-015-AC-1, FR-015-AC-3
 #[test]
-fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
+fn telemetry_generated_full_budget_stays_within_its_series_limit() -> Result<()> {
     let mut metrics = MetricsState::default();
     let mut sequence = 0;
     for repo in 0..30 {
@@ -251,6 +251,19 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
             active.push(row);
         }
     }
+    // More finished kinds than are exported one by one, so the folded kind appears too.
+    for repo in 0..30 {
+        let mut row = request(
+            u64::try_from(active.len()).unwrap_or(0) + 1,
+            "host_a:tooling:finished".into(),
+            Phase::Succeeded,
+        );
+        row.telemetry.repo = format!("repo-{repo}");
+        row.command = vec!["cargo".into(), "test".into()];
+        row.memory_reservation_bytes = Some(42);
+        row.peak_rss_bytes = Some(21);
+        active.push(row);
+    }
     let text = metrics.exposition(&state(active), &policy()?, 0, 0)?;
     for class in PriorityClass::ALL {
         for phase in ["queued", "running"] {
@@ -277,7 +290,8 @@ fn telemetry_generated_full_budget_is_below_1500_series() -> Result<()> {
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .count();
     eprintln!("SWM-417 generated series={series} (+6 runtime/exporter gauges)");
-    assert!(series + 9 <= 1500, "series budget exceeded: {}", series + 9);
+    // Eleven kinds with three gauges each account for 33 series.
+    assert!(series + 9 <= 1533, "series budget exceeded: {}", series + 9);
     assert_eq!(
         text.lines()
             .filter(|l| l.starts_with("ix_build_identity_total{"))

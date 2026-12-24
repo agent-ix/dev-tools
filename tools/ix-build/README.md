@@ -33,7 +33,7 @@ file, `~/.ix/ix-build/policy.json`. Environment variables use `IX_BUILD_*`;
 diagnostics use `IB_*` codes. `--state` and `IX_BUILD_STATE` select another
 store, but a path under the system temporary directory is refused: temporary
 cleaners delete files that are read often and written rarely, which loses the
-queue. The store has schema 3. Any other schema stops with `IB_STORE_VERSION`
+queue. The store has schema 4. Any other schema stops with `IB_STORE_VERSION`
 and names the file.
 
 Admission depends only on `state.json`. A missing, corrupt or gapped metrics
@@ -94,11 +94,40 @@ the effective `max_queued_per_owner`.
 Admission shares concurrent units across owners with waiting work.
 Policy `owner_running_share` sets a positive share; the default is `ceil(capacity_units/active_owners)`.
 An owner's first request can exceed its share. A waiting large request reserves space as running leases finish.
-Among eligible owners, the least recently granted owner gets the next turn; must-fix work retains priority.
+Among eligible owners, the least recently granted owner gets the next turn within a class.
+Waiting requests are ordered by class priority, then the host's `first_project`, then owner turn, then arrival.
+A request that waits long enough takes its turn whatever its class, so nothing starves.
 One owner can use all available capacity when others have no queued work.
 Status adds `running_by_owner` and `oldest_queued_seconds_by_owner`; request blockers include `owner_share`.
 Metrics `ix_build_owner_running` and `ix_build_owner_queued` include zero values for active owners.
 
+### Memory sizes
+
+A caller names only the command and its ticket:
+
+```sh
+ix-build run --class point --ticket ABC-123 -- cargo test
+```
+
+ix-build sizes the request from the measured peaks of earlier runs of the same
+kind: the same class, repository and command shape.
+The shape includes Cargo's package and target selection, so `cargo test --workspace` and `cargo test -p parser` are different kinds.
+The hard cap is the largest retained peak plus headroom. The reservation is a typical peak plus headroom.
+After a kill by its own cap, the next run of the kind gets twice that cap, up to the maximum.
+The killed cap stays in history as a peak, so small runs in between do not shrink the next size.
+A kind with fewer than `memory_history_min_runs` runs gets the policy default for its class, capped at the maximum size.
+
+The run's final result states the decision, and `status` reports the same facts in each request's `size`:
+
+```text
+result request=store-a:r42 state=succeeded class=point waited=4.0s waited_for=memory_budget:4.0s size_asked=none size_granted=3000000000 size_reserved=3000000000 size_peak=1000000000 size_basis=history size_runs=3 kind=point/sample/check
+```
+
+A memory kill adds `killed_by`: `own_cap`, `nested_scope`, `shared_limit` or `unknown`.
+`size_basis` is `history`, `raised_after_kill`, `policy_default`, `policy_default_capped` or `request`.
+The [size and order reference](reference.md#sizes-from-measured-history) lists the rules and policy keys.
+
+A named size is optional and overrides history.
 Use `ix-build run --memory 16GiB ... -- cargo test ...` for a total
 per-request reservation and hard cap. `max_request_memory` defaults to half the
 smaller of the configured budget and measured RAM minus `memory_reserve_bytes`.

@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::error::{Error, ErrorCode, Result};
 use crate::store::Store;
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -183,6 +184,7 @@ pub(crate) fn baseline(store: &Store, reason: &str) -> Result<()> {
 }
 
 /// Trace: FR-011-AC-7. Provenance: SWM-444.
+#[implements("FR-017-AC-14")]
 pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
     let wait = WriterWait::new(store)?;
     let lock = wait.lock(store, "lock")?;
@@ -205,9 +207,11 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
         });
     }
     let current = Config::from_slice(&store.config_path, &before)?;
-    let mut encoded = serde_json::to_value(current)?;
+    // Older ix-build processes refuse unknown keys, so the file gains only `key`.
+    let mut written: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&before)?;
+    let encoded = serde_json::to_value(current)?;
     let fields = encoded
-        .as_object_mut()
+        .as_object()
         .ok_or_else(|| Error::new(ErrorCode::Configuration, "policy must be an object"))?;
     if !fields.contains_key(key) || key == "host" {
         return Err(Error::new(
@@ -220,10 +224,10 @@ pub(crate) fn set(store: &Store, key: &str, value: &str) -> Result<()> {
         .cloned()
         .ok_or_else(|| Error::new(ErrorCode::Configuration, "unknown policy key"))?;
     let value: serde_json::Value = serde_json::from_str(value).unwrap_or_else(|_| value.into());
-    fields.insert(key.into(), value.clone());
-    let next: Config = serde_json::from_value(encoded)?;
+    written.insert(key.into(), value.clone());
+    let next: Config = serde_json::from_value(serde_json::Value::Object(written.clone()))?;
     next.validate()?;
-    let after = serde_json::to_vec_pretty(&next)?;
+    let after = serde_json::to_vec_pretty(&written)?;
     let backup = store.path.join(format!("policy-backup-{before_hash}.json"));
     crate::writable::publish_file(&backup, &before, false)?;
     std::fs::File::open(&backup)?.sync_all()?;

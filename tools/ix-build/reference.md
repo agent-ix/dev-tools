@@ -93,6 +93,7 @@ These fields select and explain individual requests:
 | `current_blocked_reasons` | array of objects | Constraints under the current policy and host sample |
 | `historical_blocked_reasons` | array of objects | Accumulated constraints and blocked durations |
 | `queue_hold` | object or null | Queued request's hold: holder, reason, deadline |
+| `size` | object or null | Memory size asked, granted and reserved, with its reason; null when policy cannot grant the size |
 | `supervision_warning` | string or null | Supervision problem independent of the command result |
 
 Each blocked-reason object has a string `reason` and numeric `seconds`,
@@ -104,6 +105,13 @@ and the hold's holder, reason and deadline in `queue_hold`.
 An observed successful exit has no failure code or claimed kill, even when
 `supervision_warning` records a supervision problem.
 
+`size` has `kind` (`class/repository/command`), `basis`, `source`, `runs`,
+`asked_memory_bytes`, `granted_memory_bytes`, `reserved_memory_bytes` and `peak_memory_bytes`.
+A queued request reports the size it would be granted now; admission freezes it.
+`source` is the policy key, `request.memory_bytes`, or the history used, such as `history.measured_peak[runs=12]`.
+
+Waiting requests are ordered by class priority, first project, owner turn and arrival.
+See [admission order](#admission-order).
 Owner-share-blocked requests cannot reserve capacity against other owners.
 After `(maximum priority + 1) * aging_ms`, eligible requests reserve capacity
 in enqueue order before normal owner turns. Must-fix retains precedence until
@@ -304,7 +312,17 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `disk_reserve_bytes` | Minimum free bytes for admission. |
 | `disk_path` | Directory selecting the measured filesystem. |
 | `maximum_load` | New admission requires load strictly below this value. |
-| `aging_ms` | Positive priority aging interval. |
+| `aging_ms` | Positive aging step; a request reserves its turn after `(maximum priority + 1)` steps. |
+| `first_project` | Ticket team key or repository name whose requests go first within their class; absent/null ranks no project first. |
+| `memory_history_headroom_percent` | Percent added to the largest measured peak for the hard cap; 0–1000, default 50. |
+| `memory_history_reserve_headroom_percent` | Percent added to the measured peak that admission reserves; 0–1000, default 50. |
+| `memory_history_reserve_percentile` | Percentile of measured peaks reserved for admission, before headroom; 1–100, default 50. |
+| `memory_history_spread_limit` | Reserve from the largest peak when it exceeds this multiple of the percentile peak; 1–1000, default 3. |
+| `memory_history_peak_days` | Days a peak larger than every later one stays retained after the window has passed it; 0–365, default 7. |
+| `memory_history_min_runs` | Measured runs a kind needs before history sizes it; default 3. A value above `memory_rss_window_requests` turns history sizing off. |
+| `memory_history_min_bytes` | Smallest cap and reservation computed from history; default 2 GB. |
+| `memory_history_kinds` | Kinds retained, counted once per job count; 1–4096, default 256. |
+| `memory_kill_raise_percent` | Percent added to a killed run's cap for the next run of its kind; 1–1000, default 100. |
 | `max_wait_ms` | Positive cross-class reservation threshold; default 1,200,000 milliseconds. |
 | `hold_ms` | Positive output or CPU inactivity interval. At its deadline, new captured stdout or stderr, or CPU time of at least 1% of the interval (10 ms minimum) in the command process group, warns and extends the interval by this value; without either kind of progress the command is terminated. It does not cap total duration. |
 | `termination_grace_ms` | SIGTERM grace before forced cleanup. |
@@ -779,6 +797,76 @@ preserved; new keys use defaults when omitted.
 shows the resulting class reservations. Learning changes admission reservations;
 per-job hard limits keep their configured values.
 
+## Sizes from measured history
+
+A request without `--memory` is sized from finished runs of its kind.
+A kind is the priority class, the repository, and the command shape.
+`env`, `timeout` and `nice` prefixes are skipped.
+
+- A Cargo shape is the subcommand and its selection flags: `--workspace`, `-p`, `--exclude`, `--all-targets`, `--lib`, `--bins`, `--bin`, `--tests`, `--test`, `--examples`, `--example`, `--benches`, `--bench` and `--doc`. Their order is ignored. `cargo test -p parser --lib` has the shape `test+lib+p:parser`.
+- Any other shape is the program name, such as `exec:bash`. All scripts started through one shell share a kind.
+
+| Case | Hard cap | Reservation |
+|---|---|---|
+| At least `memory_history_min_runs` runs | Largest peak plus `memory_history_headroom_percent` | `memory_history_reserve_percentile` peak plus `memory_history_reserve_headroom_percent` |
+| The largest retained peak exceeds `memory_history_spread_limit` times the percentile peak | Largest peak plus headroom | Largest peak plus headroom |
+| A run was killed by its own cap | At least that cap plus `memory_kill_raise_percent`, up to the maximum size | The whole cap, until a later run finishes at the raised size |
+| As above, with too few runs | Also at least the policy default | As above |
+| Too few runs, none killed | Policy default for the class | Policy default |
+| The policy default exceeds `max_request_memory` or the class cap | The smaller of those limits | Policy default, at most the hard cap |
+| `--memory` given | The named size; refused above a maximum | The named size |
+
+A kill by the run's own cap is recorded as a peak equal to that cap, because the run needed at least that much.
+The kind's next size is therefore above the killed cap: twice it with the default raise of 100 percent.
+Another kill at the raised cap raises the size again, until it reaches the maximum.
+Small runs do not end the raise. It ends when the killed peak leaves history, by the same rules as any other peak.
+
+If the raised size exceeds the maximum, a Cargo command also gets fewer jobs.
+The job count returns, and the reservation follows the percentile and the spread limit again, once a run that started after the kill finishes at the raised size.
+A run that started before the kill, or that named a smaller size, does not count.
+
+History covers the last `memory_rss_window_requests` runs of the kind.
+A larger peak that has left this window still sets the cap for `memory_history_peak_days`.
+Cancelled, timed-out and otherwise stopped runs are not recorded, because their peaks are incomplete.
+
+A kill counts against the run's own cap only when the measured peak is within 1% of that cap or above it.
+Kills by a nested scope, by the limit all leases share, or without that evidence change neither the cap nor the reservation.
+The final result names the cause in `killed_by`.
+
+Peaks from runs with fewer jobs scale with the job count.
+Until `memory_history_min_runs` runs finished with at least the requested jobs, the larger of the scaled and direct values applies.
+A Cargo command whose measured size does not fit below the maximum gets fewer jobs, down to one.
+It keeps its job count when enough runs already finished below the maximum with those jobs.
+
+A derived size never exceeds `max_request_memory`, the class cap or, in `lease_accounted` mode, `memory_budget_bytes`.
+
+In `live_available` mode a measured request is charged its reservation as expected growth.
+The `memory_per_unit_bytes` estimate applies only to requests without history.
+A request with a named size is charged `memory_expected_peak_percent` of that size instead.
+With a low percentage, a small named size can therefore be admitted sooner than a measured one, because admission counts less memory than the run is likely to use.
+
+History is part of the admission store and survives request pruning, restarts and `ix-build` upgrades.
+
+### Hosts with mixed versions
+
+An `ix-build` process refuses a policy file with a key it does not know.
+`policy set` writes only the named key and the keys already in the file, so changing an older key is safe while older processes still run.
+Set a `memory_history_*` key, `memory_kill_raise_percent` or `first_project` only after every running process on the host has the version that added it.
+Remove those keys before going back to an older binary.
+An older scheduler that is still running keeps refusing defaults above the maximum until it exits.
+
+## Admission order
+
+Waiting requests are ordered as follows:
+
+1. Requests that waited `max_wait_ms`, oldest first.
+2. `must-fix` requests, first project ahead of others.
+3. Requests that waited `(maximum priority + 1) * aging_ms`, oldest first.
+4. All others by `priority_classes` value, then `first_project`, then least recently granted owner, then arrival.
+
+`first_project` matches the team key of the ticket (`ABC` in `ABC-123`) or the repository name, ignoring case.
+Class order is strict until the aging reservation is due.
+
 ## Aggregate build memory confinement
 
 Linux leases use a common user systemd slice for their durable state store.
@@ -818,7 +906,7 @@ the enforced slice ceiling then provides the final aggregate limit.
 
 The effective request ceiling also fits the cap-sum and growth gates on an idle host.
 Automatic Cargo jobs shrink to fit that ceiling before admission.
-Fixed caps and explicit total-memory requests above it are refused with requested and permitted bytes.
+Explicit total-memory requests above it are refused with requested and permitted bytes.
 An impossible head is removed before selecting the next request.
 Smaller requests can backfill behind memory-blocked heads in both admission modes.
 Lease-accounted backfill continues through the aging reservation until `max_wait_ms`.
@@ -857,7 +945,8 @@ are reduced to fit the effective per-request and class hard-cap ceilings.
 The fitted count is frozen at grant and applied to Cargo arguments and its
 worker environment, including nextest and test-thread limits. The caller sees
 `jobs requested=N granted=M` with the effective ceiling when jobs are reduced.
-Only a ceiling smaller than one automatic job causes a hard-cap refusal.
+A default that still exceeds the ceiling is capped at it, and `size_basis` reports `policy_default_capped`.
+In `lease_accounted` mode its reservation is also at most `memory_budget_bytes`.
 An explicit `--memory` remains a total reservation and cap independent of
 per-job estimates. It is accepted in both admission modes. In
 `live_available`, it is bounded by `max_request_memory`, class caps, aggregate

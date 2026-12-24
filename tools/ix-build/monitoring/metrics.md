@@ -94,11 +94,21 @@ Process observations are read-only. Their gauges remain absent when the process 
 `ix_build_oldest_queued_seconds{class}` measures the oldest current queue age, including saved reboot age.
 `ix_build_queue_depth_by_reason{class,reason}` counts queued requests by their last observed blockers.
 Simultaneous blockers overlap; Their sum indicates queue presence.
+`memory_growth_headroom` and `memory_cap_sum` count as `memory_reserve`.
 An empty blocker list is `ready`. Priority reservation becomes `fifo_or_priority_reservation`.
 
 `ix_build_admission_blocked_seconds_total{reason}` measures host blocked time once per resource interval.
 Reasons are `memory`, `target_disk`, `host_load`, and `probe`. Scheduler writes checkpoint and close these intervals.
 Scrapes project an open interval without changing persisted state.
+
+### Sizes
+
+These gauges cover retained finished leases with a measured peak, labelled by class, repository and command shape, such as `test+lib+p:parser`.
+The 10 kinds with the most leases are exported; the rest share the `other` kind.
+
+- `ix_build_kind_finished_leases{class,repo,command}`: leases measured.
+- `ix_build_kind_reserved_bytes{class,repo,command}`: mean admission reservation.
+- `ix_build_kind_peak_bytes{class,repo,command}`: mean measured peak resident memory.
 
 ### Host and exporter
 

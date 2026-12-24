@@ -28,7 +28,7 @@ host build admission and process supervision CLI.
 
 ### 2.2 Out of Scope
 
-- Host admission policy values and priority changes.
+- The policy values each host chooses for admission and priority.
 - A cluster broker or distributed scheduler.
 - The measurement protocol or acceptance criteria of individual benchmark
   requests.
@@ -49,6 +49,7 @@ acceptance criteria define observable behavior and link to focused tests.
 | ID | Title |
 |----|-------|
 | [FR-016](./functional/FR-016-sequential-probe-batches.md) | Run sequential fresh-process probe batches under one admission |
+| [FR-017](./functional/FR-017-measured-size-and-priority.md) | Size requests from measured peaks and order them by priority class |
 
 ## 6. References
 

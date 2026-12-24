@@ -5,7 +5,9 @@ use crate::config::Config;
 use crate::error::{Error, ErrorCode, Result};
 use crate::metrics::{BUCKETS_SECONDS, PriorityClass};
 use crate::model::{Event, MemorySample, Phase, Request, State};
+use crate::sizing::Kind;
 use ix_build::wire::{Code, MetricFamily, MetricKind, MetricSample, MetricValue};
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,6 +20,8 @@ const BYTES: &[f64] = &[
 ];
 const MAX_REPOS: usize = 30;
 const MAX_LANES: usize = 64;
+/// Kinds exported one by one; the rest share the `other` kind.
+const MAX_KINDS: usize = 10;
 const REASONS: &[&str] = &[
     "memory_budget",
     "fifo_or_priority_reservation",
@@ -683,6 +687,33 @@ impl Ledger {
                 );
             }
         }
+        for (kind, sizes) in kind_sizes(state) {
+            let [class, repo, command] = kind.parts();
+            for (name, help, value) in [
+                (
+                    "ix_build_kind_finished_leases",
+                    "Retained finished leases with a measured peak, by kind.",
+                    sizes.leases as f64,
+                ),
+                (
+                    "ix_build_kind_reserved_bytes",
+                    "Mean admission reservation of those leases.",
+                    sizes.reserved / sizes.leases as f64,
+                ),
+                (
+                    "ix_build_kind_peak_bytes",
+                    "Mean measured peak resident memory of those leases.",
+                    sizes.peak / sizes.leases as f64,
+                ),
+            ] {
+                gauge(
+                    name,
+                    help,
+                    labels(&[("class", class), ("repo", repo), ("command", command)]),
+                    value,
+                );
+            }
+        }
         let policy_hash = policy_hash(config);
         gauge(
             "ix_build_info",
@@ -703,10 +734,47 @@ impl Ledger {
         Ok(families)
     }
 }
+/// Reservation and measured peak of the retained finished leases of one kind.
+#[derive(Clone, Copy, Default)]
+struct KindSizes {
+    leases: u64,
+    reserved: f64,
+    peak: f64,
+}
+
+/// The kinds with the most finished leases, with the remainder folded into one.
+#[implements("FR-017-AC-8")]
+fn kind_sizes(state: &State) -> Vec<(Kind, KindSizes)> {
+    let mut kinds = BTreeMap::<Kind, KindSizes>::new();
+    for request in state.requests.iter().filter(|r| r.phase.terminal()) {
+        let Some(peak) = request.peak_rss_bytes.filter(|peak| *peak > 0) else {
+            continue;
+        };
+        let sizes = kinds.entry(Kind::of(request)).or_default();
+        sizes.leases += 1;
+        sizes.reserved += request.reservation_bytes() as f64;
+        sizes.peak += peak as f64;
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by_key(|(_, sizes)| std::cmp::Reverse(sizes.leases));
+    let rest = kinds.split_off(kinds.len().min(MAX_KINDS));
+    if !rest.is_empty() {
+        let folded = rest
+            .iter()
+            .fold(KindSizes::default(), |sum, (_, sizes)| KindSizes {
+                leases: sum.leases + sizes.leases,
+                reserved: sum.reserved + sizes.reserved,
+                peak: sum.peak + sizes.peak,
+            });
+        kinds.push((Kind::folded(), folded));
+    }
+    kinds
+}
 fn queue_reason(value: &str) -> &str {
     match value {
         "priority_reservation" => "fifo_or_priority_reservation",
         "capacity_occupied" | "capacity_shrunk" => "units",
+        "memory_growth_headroom" | "memory_cap_sum" => "memory_reserve",
         v if REASONS.contains(&v) => v,
         _ => "telemetry_unavailable",
     }

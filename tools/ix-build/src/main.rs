@@ -36,6 +36,7 @@ mod sample;
 mod scheduler;
 mod scope_command;
 mod scope_properties;
+mod sizing;
 mod store;
 mod swap_io;
 mod telemetry;
@@ -750,8 +751,12 @@ fn wait_and_report(
     workers: Vec<std::process::Child>,
 ) -> Result<i32> {
     let (exit_code, _) = runtime::wait_with_output(store, id, workers)?;
-    let (state, _) = store.snapshot()?;
+    let (state, config) = store.snapshot()?;
     let request = state.find(id)?;
+    match sizing::result_line(&state, request, &config, runtime::clock_ms()?) {
+        Ok(line) => eprintln!("{line}"),
+        Err(error) => eprintln!("result unavailable request={}: {error}", id.0),
+    }
     let failure = diagnostics::Failure {
         request_id: id.0.clone(),
         class: request.class.clone(),
