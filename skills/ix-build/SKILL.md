@@ -31,10 +31,13 @@ and `IX_BUILD_*` settings go, without host paths.
 
 ## What stays on your host
 
-By default only `cargo test`, `check`, `clippy` and `nextest` are queued, with
-`cargo` as the first word of the command. These run on your own host:
+By default `cargo test`, `check`, `clippy`, `nextest` and `kani` are queued (also
+behind `env NAME=value`), and so is every `run --interactive` session. These run on
+your own host:
 
-- every other command (`cargo build`, `fmt`, `run`, `doc`, `env ... cargo test`)
+- every other command (`cargo build`, `fmt`, `install`, `run`, `doc`, other
+  programs). A plain `cargo build` stays local because it leaves its artifacts on
+  the host that ran it; set `IX_BUILD_QUEUE` explicitly to queue it
 - `--fix`, `--no-run`, `--message-format`, `--timings`, `nextest archive` and
   other flags that write files for you
 - `DATABASE_URL`, `INSTA_UPDATE`, `INSTA_FORCE_PASS`, `TRYBUILD`,
@@ -76,12 +79,13 @@ when it ends.
 
 ## Agent sessions
 
-A session is queued only when `IX_BUILD_QUEUE` names the queue address. A connected
-host reaches the queue at `127.0.0.1:7420`.
+On a host with a queue token a session is queued by default; `IX_BUILD_QUEUE=off`
+keeps it on your host, and `IX_BUILD_QUEUE=<address>` names another queue. A
+connected host reaches the queue at `127.0.0.1:7420`.
 
 ```sh
-IX_BUILD_QUEUE=127.0.0.1:7420 ix-build run --interactive --ticket ABC-123 -- claude
-IX_BUILD_QUEUE=127.0.0.1:7420 ix-build run --interactive --here --ticket ABC-123 -- claude
+ix-build run --interactive --ticket ABC-123 -- claude
+ix-build run --interactive --here --ticket ABC-123 -- claude
 ```
 
 The first is placed like a build and works in the placed host's checkout. What it
