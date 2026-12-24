@@ -374,3 +374,20 @@ request identity and verify their membership in its live command tree.
 They share its memory budget and process supervision. The outer hold deadline
 also bounds nested commands. Retained
 queued children linked to a parent are cancelled when that parent finishes.
+
+## Central queue
+
+One queue, a host agent on each machine, the caller unchanged (FR-018). Put a
+shared token in `~/.ix/ix-build/queue-token` on every machine, then:
+
+```sh
+ix-build queue-server --listen 10.0.0.1:7420 --data ~/.ix/ix-build/queue   # once
+ix-build host-agent --queue 10.0.0.1:7420 --host terra                      # on each host
+export IX_BUILD_QUEUE=10.0.0.1:7420                                         # on callers
+ix-build run --class point -- cargo test        # runs on whichever host has room
+ix-build queue-status                           # jobs and hosts
+ix-build queue-move 12                          # place a running job on another host
+```
+
+A job runs in the same directory path on its host and hosts without it decline.
+The server listens on a private network address; the token is its only check.

@@ -97,6 +97,18 @@ pub(crate) fn publish(state: &Path, config: &Path, output: Option<&Path>) -> Res
     Ok(text)
 }
 
+/// Replace the textfile with a lone export error when no export could run at all.
+pub(crate) fn write_failure(output: &Path) -> Result<()> {
+    let host = crate::metrics::escape_label(
+        &sysinfo::System::host_name()
+            .unwrap_or_else(|| "unknown".into())
+            .to_ascii_lowercase(),
+    );
+    let mut text = String::new();
+    crate::telemetry::append_gauge(&mut text, "ix_build_export_error", &host, 1.0);
+    crate::metrics::write_atomic(output, &text)
+}
+
 /// Report whether admission can use the store and how often it refused.
 fn append_store_health(text: &mut String, state: &Path, config: &Path, host: &str) {
     const NAMES: [&str; 2] = [

@@ -2834,7 +2834,16 @@ fn claim_spawned_worker(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
+    schedule_queue_sampled(store).map(|_| ())
+}
+
+/// Grant what fits. False when this process could not take a host sample, so
+/// that no request can be admitted by it (for example a mount namespace in
+/// which the policy's disk path is absent).
+pub(crate) fn schedule_queue_sampled(store: &Store) -> Result<bool> {
+    let mut sampled = true;
     // Keep the shared guard through the grant transaction: a drain hold cannot
     // start between checking admission and publishing a running lease.
     // Provenance: SWM-429. Trace: FR-005-AC-4, FR-011-AC-7
@@ -2861,7 +2870,14 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
     store.transaction_with_clock(
         || Ok((now_ms()?, clock_ms()?)),
         |state, config, now, clock| {
-            let sample = crate::swap_io::sample(store, config, now, clock, true).ok();
+            let sample = match crate::swap_io::sample(store, config, now, clock, true) {
+                Ok(sample) => Some(sample),
+                Err(error) => {
+                    sampled = false;
+                    eprintln!("ix-build: scheduler: host sample failed: {error}");
+                    None
+                }
+            };
             while admission.is_some() {
                 if refuse_impossible_head(state, config, now, clock)? {
                     continue;
@@ -2935,7 +2951,8 @@ pub(crate) fn schedule_queue(store: &Store) -> Result<()> {
             state.metrics.observe_block(blocked, now, clock)?;
             Ok(())
         },
-    )
+    )?;
+    Ok(sampled)
 }
 
 /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8

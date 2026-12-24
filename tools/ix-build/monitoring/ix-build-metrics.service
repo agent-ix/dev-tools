@@ -7,4 +7,4 @@ Nice=19
 IOSchedulingClass=idle
 CPUWeight=10
 TimeoutStartSec=70
-ExecStart=@BINARY@ --state @STATE@ --config @CONFIG@ metrics --output @OUTPUT@
+ExecStart=@BINARY@ metrics --output @OUTPUT@

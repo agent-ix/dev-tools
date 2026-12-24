@@ -81,6 +81,7 @@ pub(crate) fn run(store: &Store) -> Result<()> {
     lease.set_len(12)?;
     let mut children: Vec<Child> = Vec::new();
     let mut recovered = None;
+    let mut unsampled = 0_u32;
     loop {
         // A held admission makes queued work yield; running leases keep supervising.
         if store.try_admission_lock()?.is_none() {
@@ -101,7 +102,20 @@ pub(crate) fn run(store: &Store) -> Result<()> {
             }
             recovered = Some(Instant::now());
         }
-        runtime::schedule_queue(store)?;
+        // A scheduler that cannot sample this host admits nothing. After a few
+        // cycles it gives up the election so another caller's scheduler, in a
+        // working environment, takes over, and the cause is in scheduler.stderr.
+        if runtime::schedule_queue_sampled(store)? {
+            unsampled = 0;
+        } else {
+            unsampled += 1;
+            if unsampled >= 5 {
+                return Err(crate::error::Error::new(
+                    crate::error::ErrorCode::State,
+                    "scheduler cannot sample this host; yielding the election",
+                ));
+            }
+        }
         let (state, _) = store.snapshot()?;
         store.repair_notices(&state);
         if !state

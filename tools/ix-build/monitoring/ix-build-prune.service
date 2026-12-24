@@ -7,4 +7,4 @@ Nice=19
 IOSchedulingClass=idle
 CPUWeight=10
 TimeoutStartSec=60
-ExecStart=@BINARY@ --state @STATE@ --config @CONFIG@ prune --exported-only
+ExecStart=@BINARY@ prune --exported-only

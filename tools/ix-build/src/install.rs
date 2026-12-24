@@ -68,7 +68,6 @@ pub(crate) fn install_tools(
     let textfile_directory = std::cell::RefCell::new(None);
     let metrics_environment = std::cell::RefCell::new(String::new());
     let shared = crate::writable::default_state(Some(home))?;
-    let policy = crate::writable::policy_path(Some(home))?;
     install_tools_owned(
         home,
         current_exe,
@@ -93,8 +92,6 @@ pub(crate) fn install_tools(
             install_monitoring(
                 home,
                 &home.join(".local/bin/ix-build"),
-                &shared,
-                &policy,
                 textfile_directory.borrow().as_deref().ok_or_else(|| {
                     Error::new(ErrorCode::State, "monitoring preflight result missing")
                 })?,
@@ -1105,8 +1102,6 @@ fn detect_textfile_directory() -> Result<PathBuf> {
 fn install_monitoring(
     home: &Path,
     binary: &Path,
-    state: &Path,
-    config: &Path,
     textfile: &Path,
 ) -> Result<()> {
     let units = [
@@ -1148,8 +1143,6 @@ fn install_monitoring(
         let mut body = template.to_string();
         for (key, path) in [
             ("@BINARY@", binary),
-            ("@STATE@", state),
-            ("@CONFIG@", config),
             ("@OUTPUT@", &textfile.join("ix-build.prom")),
         ] {
             let value = path
@@ -1271,8 +1264,6 @@ mod monitoring_tests {
         install_monitoring(
             &home,
             &home.join("bin/ix-build"),
-            &home.join("state"),
-            &home.join("policy.json"),
             &textfile,
         )?;
         if cfg!(target_os = "macos") {
@@ -1302,6 +1293,7 @@ mod monitoring_tests {
             let metric = std::fs::read_to_string(
                 home.join(".config/systemd/user/ix-build-metrics.service"),
             )?;
+            assert!(!metric.contains("--state"), "unit must use the host's own state");
             assert!(metric.contains("Nice=19"));
             assert!(metric.contains("IOSchedulingClass=idle"));
             assert!(metric.contains("CPUWeight=10"));

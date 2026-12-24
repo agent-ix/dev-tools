@@ -2,12 +2,14 @@
 //! Shared persistent build admission and safe supervision (FR-005).
 #![forbid(unsafe_code)]
 
+mod agent;
 mod blocking_lock;
 mod build_disk;
 mod build_info;
 mod build_slice;
 mod cache_publish;
 mod cargo_home;
+mod central;
 mod config;
 mod diagnostics;
 mod error;
@@ -30,6 +32,7 @@ mod provenance;
 mod queue;
 mod record;
 mod recovery;
+mod remote;
 mod reset;
 mod runtime;
 mod sample;
@@ -238,6 +241,40 @@ enum Action {
         #[command(subcommand)]
         command: PolicyAction,
     },
+    /// Run the central build queue (SWM-1032). Bind to a private network address.
+    QueueServer {
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        listen: String,
+        /// Directory for the queue record.
+        #[arg(long)]
+        data: PathBuf,
+        /// File holding the shared token.
+        #[arg(long)]
+        token_file: PathBuf,
+    },
+    /// Claim central-queue jobs that fit this host and run them locally.
+    HostAgent {
+        /// Queue server address, `host:port`; default `IX_BUILD_QUEUE`.
+        #[arg(long)]
+        queue: Option<String>,
+        /// Host name shown in placement; default the machine's host name.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Stop a running central-queue job and place it on another host. A session
+    /// command must resume from state it keeps outside the host.
+    QueueMove {
+        id: u64,
+        /// Queue server address, `host:port`; default `IX_BUILD_QUEUE`.
+        #[arg(long)]
+        queue: Option<String>,
+    },
+    /// Print the central queue's jobs and hosts as JSON.
+    QueueStatus {
+        /// Queue server address, `host:port`; default `IX_BUILD_QUEUE`.
+        #[arg(long)]
+        queue: Option<String>,
+    },
     #[command(hide = true)]
     Worker {
         request: String,
@@ -347,14 +384,66 @@ fn execute(cli: Cli) -> Result<i32> {
     if let Action::ProbeBatch { manifest, output } = &cli.command {
         return probe_batch::run(manifest, output);
     }
+    match &cli.command {
+        Action::QueueServer {
+            listen,
+            data,
+            token_file,
+        } => return central::serve(listen, data, token_file).map(|()| 0),
+        Action::QueueStatus { queue } => {
+            let address = queue_address(queue.as_deref())?;
+            let token = central::load_token(&remote::token_file()?)?;
+            let reply = central::call(&address, &token, central::Request::Status)?;
+            println!("{}", serde_json::to_string_pretty(&reply.status)?);
+            return Ok(0);
+        }
+        Action::QueueMove { id, queue } => {
+            let address = queue_address(queue.as_deref())?;
+            let token = central::load_token(&remote::token_file()?)?;
+            central::call(&address, &token, central::Request::Move { id: *id })?;
+            println!("moving job {id}");
+            return Ok(0);
+        }
+        Action::HostAgent { queue, host } => {
+            let address = queue_address(queue.as_deref())?;
+            let (_, config) =
+                resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
+                    std::env::var_os(name).map(PathBuf::from)
+                })?;
+            ensure_policy(&config)?;
+            return agent::run(agent::Host {
+                name: host
+                    .clone()
+                    .or_else(sysinfo::System::host_name)
+                    .unwrap_or_else(|| "localhost".to_owned()),
+                address,
+                token: central::load_token(&remote::token_file()?)?,
+                executable: std::env::current_exe()?,
+                state: cli.state.clone(),
+                config,
+            })
+            .map(|()| 0);
+        }
+        _ => {}
+    }
     let read_existing = cli.command.reads_existing_state();
     if read_existing || matches!(&cli.command, Action::ErrorCodes { .. }) {
         let explicit = cli
             .state
             .clone()
             .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from));
-        if let Some(state) = explicit {
-            require_state_directory(&writable::state_path(Some(&state), None)?)?;
+        if let Some(state) = explicit
+            && let Err(error) = writable::state_path(Some(&state), None)
+                .and_then(|state| require_state_directory(&state))
+        {
+            // A dashboard must show a failing exporter, not only old data.
+            if let Action::Metrics {
+                output: Some(output),
+            } = &cli.command
+            {
+                let _ = exporter::write_failure(output);
+            }
+            return Err(error);
         }
     }
     if let Action::CacheProbe { plan } = &cli.command {
@@ -549,6 +638,12 @@ fn execute(cli: Cli) -> Result<i32> {
     };
     match cli.command {
         Action::ErrorCodes { .. } => Ok(0),
+        Action::QueueServer { .. }
+        | Action::QueueStatus { .. }
+        | Action::QueueMove { .. }
+        | Action::HostAgent { .. } => {
+            unreachable!("central queue commands handled before opening the store")
+        }
         Action::Reset => unreachable!("reset handled before opening the store"),
         Action::Parking | Action::BlockingLock => Ok(0),
         Action::ScopeCommand { .. }
@@ -570,6 +665,20 @@ fn execute(cli: Cli) -> Result<i32> {
             let owner = owner.unwrap_or_else(default_owner);
             let ticket = ticket.unwrap_or_else(default_ticket);
             let class_name = class.as_deref().unwrap_or("periodic");
+            if let Some(address) = remote::address() {
+                let spec = remote::spec(
+                    &config::Config::read(&store.config_path)?,
+                    &owner,
+                    &ticket,
+                    units,
+                    class_name,
+                    memory,
+                    &command,
+                    &std::env::current_dir()?,
+                    std::env::vars(),
+                )?;
+                return remote::run(&address, spec);
+            }
             let priority = runtime::priority_for_class(&store, class_name)?;
             let id = runtime::enqueue_with_memory(
                 &store,
@@ -732,6 +841,17 @@ fn execute(cli: Cli) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+fn queue_address(flag: Option<&str>) -> Result<String> {
+    flag.map(str::to_owned)
+        .or_else(remote::address)
+        .ok_or_else(|| {
+            error::Error::new(
+                error::ErrorCode::Configuration,
+                "queue address missing: pass --queue or set IX_BUILD_QUEUE",
+            )
+        })
 }
 
 /// A downstream reader ending its input is a successful end of a status stream.
