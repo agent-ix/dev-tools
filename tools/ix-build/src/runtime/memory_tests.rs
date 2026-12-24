@@ -432,6 +432,11 @@ fn unreadable_memory_status_is_explicit_and_admission_retains_other_gates() -> R
                 .block_observations(&id, config, Some(&observation), 100, 100)?
                 .is_empty()
         );
+        // A default reservation shrinks to the budget, so a named size tests the gate.
+        let request = state.find_mut(&id)?;
+        request.memory_cap_bytes = Some(2);
+        request.memory_reservation_bytes = Some(2);
+        request.memory_limit_key = Some("request.memory_bytes".into());
         let mut limited = config.clone();
         limited.memory_budget_bytes = Some(1);
         assert_eq!(

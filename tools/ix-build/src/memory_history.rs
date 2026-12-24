@@ -44,24 +44,22 @@ fn peak_period_ms(config: &Config) -> u64 {
     u64::from(config.memory_history_peak_days).saturating_mul(24 * 60 * 60 * 1000)
 }
 
-/// Keep the newest `window` runs, and older runs of the period that no later run outgrew.
-/// A finished run outgrows any smaller one; a kill, whose need is unknown, outgrows only
-/// finished runs. At most `window` older runs stay, the smallest going first.
+/// Keep the newest `window` runs, and older finished runs of the period that peaked above
+/// every later finished run. At most `window` older runs stay, the smallest going first.
 #[implements("FR-017-AC-12")]
 fn retain_peaks(samples: &mut Vec<Observation>, window: usize, period_ms: u64) {
     let newest = samples.last().map_or(0, |sample| sample.finished_at_ms);
-    let (mut finished, mut any) = (0, 0);
+    let mut largest_later = 0;
     let mut older = Vec::new();
     let mut recent = Vec::new();
     for (age, sample) in std::mem::take(samples).into_iter().rev().enumerate() {
-        let outgrown = sample.per_job <= if sample.killed() { finished } else { any };
-        any = any.max(sample.per_job);
-        if !sample.killed() {
-            finished = finished.max(sample.per_job);
+        let peak = !sample.killed() && sample.per_job > largest_later;
+        if peak {
+            largest_later = sample.per_job;
         }
         if age < window {
             recent.push(sample);
-        } else if !outgrown && newest.saturating_sub(sample.finished_at_ms) <= period_ms {
+        } else if peak && newest.saturating_sub(sample.finished_at_ms) <= period_ms {
             older.push(sample);
         }
     }
@@ -165,8 +163,8 @@ impl MemoryHistory {
         }
     }
 
-    /// Runs of a kind at any job count, newest first: the recent window, and older runs
-    /// inside the peak retention period.
+    /// Runs of a kind at any job count, newest first: the recent window, and older
+    /// finished runs inside the peak retention period.
     #[implements("FR-017-AC-1", "FR-017-AC-12")]
     pub(crate) fn runs(&self, kind: &Kind, config: &Config) -> Vec<Run> {
         let prefix = format!("{}{JOBS}", kind.as_str());
@@ -191,7 +189,10 @@ impl MemoryHistory {
             run.recent = true;
         }
         let period_ms = peak_period_ms(config);
-        runs.retain(|run| run.recent || newest.saturating_sub(run.finished_at_ms) <= period_ms);
+        runs.retain(|run| {
+            let retained = newest.saturating_sub(run.finished_at_ms) <= period_ms;
+            run.recent || (retained && !run.killed)
+        });
         runs
     }
 

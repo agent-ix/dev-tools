@@ -349,9 +349,11 @@ fn proportional(bytes: u64, from: u32, to: u32) -> u64 {
 
 /// Retained runs that decide a kind's size, with the policy percentages applied to them.
 struct Evidence {
-    /// Finished runs, and the kills no later run has answered.
+    /// Finished runs, and the kills no later run has answered, newest first.
     runs: Vec<Run>,
     unanswered_kills: usize,
+    /// Leading `runs` that finished after the kind's last kill.
+    since_kill: usize,
     min_runs: usize,
     headroom: u64,
     raise: u64,
@@ -362,6 +364,7 @@ impl Evidence {
     /// at or above the killed cap; that peak then speaks for the kind.
     #[implements("FR-017-AC-2")]
     fn new(runs: Vec<Run>, config: &Config) -> Self {
+        let since_kill = runs.iter().take_while(|run| !run.killed).count();
         let mut largest_later = 0;
         let runs: Vec<_> = runs
             .into_iter()
@@ -376,11 +379,36 @@ impl Evidence {
         let headroom = 100 + u64::from(config.memory_history_headroom_percent);
         Self {
             unanswered_kills: runs.iter().filter(|run| run.killed).count(),
+            since_kill,
             min_runs: config.memory_history_min_runs,
             headroom,
             raise: headroom.max(100 + u64::from(config.memory_kill_raise_percent)),
             runs,
         }
+    }
+
+    /// Enough runs with at least `jobs` finished since the last kill to size the kind
+    /// from finished runs again.
+    #[implements("FR-017-AC-16")]
+    fn recovered(&self, jobs: u32) -> bool {
+        let clean = self.runs.iter().take(self.since_kill);
+        clean.filter(|run| run.jobs >= jobs).count() >= self.min_runs
+    }
+
+    fn forget_kills(&mut self) {
+        self.runs.retain(|run| !run.killed);
+        self.unanswered_kills = 0;
+    }
+
+    /// Jobs to grant: the largest count up to the requested one that fits, if ix-build
+    /// sets the count, and at least one.
+    fn jobs(&self, demand: &Demand<'_>, ceiling: u64) -> u32 {
+        let requested = demand.jobs.max(1);
+        if !demand.adjustable {
+            return requested;
+        }
+        let mut counts = (1..=requested).rev();
+        counts.find(|n| self.fits(*n, ceiling)).unwrap_or(1)
     }
 
     /// Enough runs used at least `jobs` to bound that count directly.
@@ -479,7 +507,8 @@ pub(crate) struct Demand<'a> {
     "FR-017-AC-2",
     "FR-017-AC-3",
     "FR-017-AC-10",
-    "FR-017-AC-11"
+    "FR-017-AC-11",
+    "FR-017-AC-16"
 )]
 pub(crate) fn measure(
     history: &MemoryHistory,
@@ -491,19 +520,17 @@ pub(crate) fn measure(
     if ceiling == 0 || config.memory_history_min_runs > config.memory_rss_window_requests {
         return None;
     }
-    let evidence = Evidence::new(history.runs(&demand.kind, config), config);
+    let mut evidence = Evidence::new(history.runs(&demand.kind, config), config);
+    let mut jobs = evidence.jobs(demand, ceiling);
+    if evidence.unanswered_kills > 0 && evidence.recovered(jobs) {
+        evidence.forget_kills();
+        jobs = evidence.jobs(demand, ceiling);
+    }
     let recent = evidence.runs.iter().filter(|run| run.recent).count();
     let kills = evidence.unanswered_kills;
     if recent < config.memory_history_min_runs && kills == 0 {
         return None;
     }
-    let requested = demand.jobs.max(1);
-    let jobs = if demand.adjustable {
-        let mut counts = (1..=requested).rev();
-        counts.find(|n| evidence.fits(*n, ceiling)).unwrap_or(1)
-    } else {
-        requested
-    };
     let mut cap = evidence.cap(jobs).max(config.memory_history_min_bytes);
     if kills > 0 {
         cap = cap.max(demand.default_cap.unwrap_or(ceiling));

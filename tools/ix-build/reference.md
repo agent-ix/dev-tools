@@ -817,13 +817,16 @@ A kind is the priority class, the repository, and the command shape.
 | `--memory` given | The named size; refused above a maximum | The named size |
 
 A kill is answered when a later run finishes with a peak at or above the killed cap.
+It also stops counting after `memory_history_min_runs` runs of the kind have finished since its last such kill, or once it leaves the recent runs.
+Those runs must use the requested jobs, or the smaller count granted while the kill counts.
+The kind is then sized from its finished runs only.
 
 History covers the last `memory_rss_window_requests` runs of the kind.
 A larger peak that has left this window still sets the cap for `memory_history_peak_days`.
 Cancelled, timed-out and otherwise stopped runs are not recorded, because their peaks are incomplete.
 
 A kill counts against the run's own cap only when the measured peak is within 1% of that cap or above it.
-Kills by a nested scope, by the limit all leases share, or without that evidence raise nothing.
+Kills by a nested scope, by the limit all leases share, or without that evidence change neither the cap nor the reservation.
 The final result names the cause in `killed_by`.
 
 Peaks from runs with fewer jobs scale with the job count.
