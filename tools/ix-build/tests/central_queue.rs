@@ -36,7 +36,11 @@ fn host_home(root: &Path, name: &str) -> Result<PathBuf> {
     let home = root.join(name);
     std::fs::create_dir_all(&home)?;
     let init = base(&home).args(["policy", "init"]).output()?;
-    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
     let path = home.join(".ix/ix-build/policy.json");
     let mut policy: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     policy["maximum_units"] = 1.into();
@@ -65,7 +69,7 @@ fn finished(child: Child) -> Result<Output> {
     Ok(child.wait_with_output()?)
 }
 
-/// Trace: SWM-1032. Two one-unit hosts: two concurrent builds land on different
+/// Trace: FR-018-AC-1, FR-018-AC-2. Two one-unit hosts: two concurrent builds land on different
 /// hosts, the caller sees the output and exit code of its command, and a wrong
 /// token is refused.
 #[test]
@@ -73,6 +77,7 @@ fn builds_are_placed_on_whichever_host_has_room() -> Result {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let token = root.path().join("token");
     std::fs::write(&token, "queue-secret\n")?;
+    std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let work = root.path().join("work");
     std::fs::create_dir_all(&work)?;
     let address = free_address()?;
@@ -111,6 +116,7 @@ fn builds_are_placed_on_whichever_host_has_room() -> Result {
 
     let wrong = root.path().join("wrong-token");
     std::fs::write(&wrong, "nope")?;
+    std::fs::set_permissions(&wrong, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let refused = base(&terra)
         .env("IX_BUILD_QUEUE_TOKEN_FILE", &wrong)
         .args(["queue-status", "--queue", &address])

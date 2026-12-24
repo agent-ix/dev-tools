@@ -45,13 +45,17 @@ cloud machine is one more worker.
 - A host agent SHALL run a claimed job as a local `ix-build run`, so local
   admission, sizing and supervision apply, and SHALL send its output as it is
   produced.
-- A running job whose host stays silent for 60 seconds SHALL return to the queue.
+- A running job whose host stays silent for 60 seconds SHALL return to the queue, or end as cancelled if it was being cancelled. The queue SHALL accept output and the result of a job only from the host the job is placed on, and a host told so SHALL stop the job.
 - `cancel` (and an interrupt of the caller) SHALL stop the job on its host.
 - `queue-move <id>` SHALL stop a running job on its host and place it again on
   another host. A command that is to be moved MUST resume from state it keeps
-  outside the host. Agent sessions are placed and moved as such jobs.
-- The queue SHALL keep its jobs in a record in its data directory and keep the
+  outside the host. An agent session is a long-running command submitted like
+  any build; it is placed and moved by the same rules.
+- The queue SHALL keep its jobs, without their output, in a record in its data
+  directory, keep at most 16 MiB of output per job and keep the
   last 200 finished jobs.
+- The token file SHALL be readable only by its owner; otherwise it is refused.
+- A host agent that cannot read its policy SHALL keep the last one it read.
 - A scheduler that cannot take a host sample SHALL write the cause to its stderr
   and, after five cycles, give up the election, so a scheduler in a working
   environment takes over (SWM-1037).
@@ -80,7 +84,10 @@ cloud machine is one more worker.
 | FR-018-AC-6 | Cancelling a queued job ends it; cancelling a running job is delivered to its host | Test |
 | FR-018-AC-7 | A moved job is stopped, leaves its host and is placed on another host | Test |
 | FR-018-AC-8 | The metrics and prune units contain no state or policy path | Test |
-| FR-018-AC-9 | A missing state directory leaves an export error in the textfile in place of old data | Test |
+| FR-018-AC-9 | A missing state directory, explicit or the host default, leaves an export error in the textfile in place of old data | Test |
+| FR-018-AC-10 | Output and the result of a job are refused from a host the job is no longer placed on | Test |
+| FR-018-AC-11 | A token file readable by others is refused | Test |
+| FR-018-AC-12 | A scheduler that cannot take a host sample gives up its election after five cycles | Inspection |
 
 ## Dependencies
 

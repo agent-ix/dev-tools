@@ -75,8 +75,16 @@ pub(crate) fn run(host: Host) -> Result<()> {
     let host = Arc::new(host);
     let shared = Arc::new(Shared::default());
     eprintln!("ix-build: host-agent {} -> {}", host.name, host.address);
+    let mut config = Config::read(&host.config)?;
     loop {
-        let config = Config::read(&host.config)?;
+        // A policy that cannot be read for a moment must not end the agent
+        // and orphan its running jobs.
+        match Config::read(&host.config) {
+            Ok(read) => config = read,
+            Err(error) => {
+                eprintln!("ix-build: host-agent: policy unreadable, keeping last: {error}")
+            }
+        }
         match call(
             &host.address,
             &host.token,
@@ -146,7 +154,11 @@ fn start(host: &Arc<Host>, shared: &Arc<Shared>, job: Claimed) {
             finished = call(
                 &host.address,
                 &host.token,
-                Request::Finish { id, exit_code: code },
+                Request::Finish {
+                    id,
+                    host: host.name.clone(),
+                    exit_code: code,
+                },
             )
             .map(|_| ());
             if finished.is_ok() {
@@ -190,30 +202,81 @@ fn local_run(host: &Host, job: &Claimed) -> Command {
     command
 }
 
-fn forward(host: &Arc<Host>, id: u64, err: bool, mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<()> {
+/// Send what the command writes. A character split across two reads is held
+/// back until it is whole. A queue that no longer places the job here stops it.
+fn forward(
+    host: &Arc<Host>,
+    shared: &Arc<Shared>,
+    id: u64,
+    err: bool,
+    mut source: impl Read + Send + 'static,
+) -> std::thread::JoinHandle<()> {
     let host = Arc::clone(host);
+    let shared = Arc::clone(shared);
     std::thread::spawn(move || {
         let mut buffer = [0_u8; 8192];
+        let mut held: Vec<u8> = Vec::new();
         while let Ok(read) = source.read(&mut buffer) {
             if read == 0 {
                 break;
             }
-            let data = String::from_utf8_lossy(&buffer[..read]).into_owned();
-            let _ = call(&host.address, &host.token, Request::Output { id, err, data });
+            held.extend_from_slice(&buffer[..read]);
+            let whole = match std::str::from_utf8(&held) {
+                Ok(_) => held.len(),
+                Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                Err(_) => held.len(),
+            };
+            let data = String::from_utf8_lossy(&held[..whole]).into_owned();
+            held.drain(..whole);
+            if data.is_empty() {
+                continue;
+            }
+            let sent = call(
+                &host.address,
+                &host.token,
+                Request::Output {
+                    id,
+                    host: host.name.clone(),
+                    err,
+                    data,
+                },
+            );
+            if let Err(error) = sent
+                && error.message.contains("is not held by")
+            {
+                locked(&shared.cancel).insert(id);
+            }
+        }
+        if !held.is_empty() {
+            let data = String::from_utf8_lossy(&held).into_owned();
+            let _ = call(
+                &host.address,
+                &host.token,
+                Request::Output {
+                    id,
+                    host: host.name.clone(),
+                    err,
+                    data,
+                },
+            );
         }
     })
 }
 
-fn execute(host: &Arc<Host>, shared: &Shared, job: &Claimed) -> i32 {
+fn execute(host: &Arc<Host>, shared: &Arc<Shared>, job: &Claimed) -> i32 {
     let mut child: Child = match local_run(host, job).spawn() {
         Ok(child) => child,
         Err(error) => {
-            let data = format!("ix-build: host {} could not start the job: {error}\n", host.name);
+            let data = format!(
+                "ix-build: host {} could not start the job: {error}\n",
+                host.name
+            );
             let _ = call(
                 &host.address,
                 &host.token,
                 Request::Output {
                     id: job.id,
+                    host: host.name.clone(),
                     err: true,
                     data,
                 },
@@ -222,8 +285,14 @@ fn execute(host: &Arc<Host>, shared: &Shared, job: &Claimed) -> i32 {
         }
     };
     let readers: Vec<_> = [
-        child.stdout.take().map(|out| forward(host, job.id, false, out)),
-        child.stderr.take().map(|err| forward(host, job.id, true, err)),
+        child
+            .stdout
+            .take()
+            .map(|out| forward(host, shared, job.id, false, out)),
+        child
+            .stderr
+            .take()
+            .map(|err| forward(host, shared, job.id, true, err)),
     ]
     .into_iter()
     .flatten()

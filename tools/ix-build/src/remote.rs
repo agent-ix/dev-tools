@@ -34,11 +34,18 @@ pub(crate) fn token_file() -> Result<PathBuf> {
 /// target, and the queue and lease markers, stay behind.
 fn travelling_env(vars: impl Iterator<Item = (String, String)>) -> BTreeMap<String, String> {
     vars.filter(|(name, _)| {
-        let wanted = name.starts_with("CARGO_")
-            || name.starts_with("RUST")
-            || name.starts_with("IX_BUILD_");
-        let local = matches!(name.as_str(), "CARGO_HOME" | "CARGO_TARGET_DIR")
-            || name.starts_with("IX_BUILD_QUEUE")
+        let wanted =
+            name.starts_with("CARGO_") || name.starts_with("RUST") || name.starts_with("IX_BUILD_");
+        let local = matches!(
+            name.as_str(),
+            "CARGO_HOME"
+                | "CARGO_TARGET_DIR"
+                | "CARGO_BUILD_TARGET_DIR"
+                | "CARGO_INSTALL_ROOT"
+                | "RUSTUP_HOME"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+        ) || name.starts_with("IX_BUILD_QUEUE")
             || name.starts_with("IX_BUILD_LEASE")
             || matches!(
                 name.as_str(),
@@ -121,7 +128,7 @@ pub(crate) fn run(address: &str, spec: JobSpec) -> Result<i32> {
     loop {
         if interrupted.load(Ordering::Relaxed) && !cancelled {
             cancelled = true;
-            call(address, &token, Request::Cancel { id })?;
+            let _ = call(address, &token, Request::Cancel { id });
         }
         match call(address, &token, Request::Poll { id, from }) {
             Ok(reply) => {
@@ -144,6 +151,7 @@ pub(crate) fn run(address: &str, spec: JobSpec) -> Result<i32> {
             Err(error) => {
                 failures += 1;
                 if failures > 20 {
+                    let _ = call(address, &token, Request::Cancel { id });
                     return Err(error);
                 }
             }

@@ -1099,11 +1099,7 @@ fn detect_textfile_directory() -> Result<PathBuf> {
         )
     })
 }
-fn install_monitoring(
-    home: &Path,
-    binary: &Path,
-    textfile: &Path,
-) -> Result<()> {
+fn install_monitoring(home: &Path, binary: &Path, textfile: &Path) -> Result<()> {
     let units = [
         (
             "ix-build-metrics.service",
@@ -1234,6 +1230,7 @@ mod monitoring_tests {
     use super::*;
     /// Trace: FR-015-AC-5, FR-015-AC-10
     #[test]
+    /// Trace: FR-018-AC-8.
     fn telemetry_install_uses_detected_exporter_path_and_safe_schedules() -> Result<()> {
         assert_eq!(
             textfile_from_arguments(&[
@@ -1261,11 +1258,7 @@ mod monitoring_tests {
         let root = tempfile::tempdir()?;
         let home = root.path().join("home & space");
         let textfile = root.path().join("canonical textfile");
-        install_monitoring(
-            &home,
-            &home.join("bin/ix-build"),
-            &textfile,
-        )?;
+        install_monitoring(&home, &home.join("bin/ix-build"), &textfile)?;
         if cfg!(target_os = "macos") {
             for file in [
                 "com.agent-ix.ix-build-metrics.plist",
@@ -1293,7 +1286,13 @@ mod monitoring_tests {
             let metric = std::fs::read_to_string(
                 home.join(".config/systemd/user/ix-build-metrics.service"),
             )?;
-            assert!(!metric.contains("--state"), "unit must use the host's own state");
+            for unit in ["ix-build-metrics.service", "ix-build-prune.service"] {
+                let text = std::fs::read_to_string(home.join(".config/systemd/user").join(unit))?;
+                assert!(
+                    !text.contains("--state") && !text.contains("--config"),
+                    "{unit} must use the host's own state and policy"
+                );
+            }
             assert!(metric.contains("Nice=19"));
             assert!(metric.contains("IOSchedulingClass=idle"));
             assert!(metric.contains("CPUWeight=10"));

@@ -22,6 +22,13 @@ const LEASE_MS: u64 = 60_000;
 /// Finished jobs kept for late pollers.
 const KEEP_TERMINAL: usize = 200;
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Output the queue keeps for one job; the rest is dropped with a note.
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Only the host a job is placed on may report on it.
+fn holds(job: &Job, host: &str) -> bool {
+    job.host.as_deref() == Some(host)
+}
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a caller asked for, with the placement facts resolved from its policy.
@@ -72,7 +79,11 @@ struct Job {
     state: JobState,
     host: Option<String>,
     declined: Vec<String>,
+    /// Output is transient: it is not part of the durable record.
+    #[serde(skip)]
     chunks: Vec<Chunk>,
+    #[serde(skip)]
+    output_bytes: usize,
     exit_code: Option<i32>,
     cancel: bool,
     moving: bool,
@@ -116,9 +127,18 @@ pub(crate) enum Request {
     /// A host cannot run a claimed job (for example its directory is absent).
     Decline { id: u64, host: String },
     /// Append output of a running job.
-    Output { id: u64, err: bool, data: String },
+    Output {
+        id: u64,
+        host: String,
+        err: bool,
+        data: String,
+    },
     /// A host finished a job.
-    Finish { id: u64, exit_code: i32 },
+    Finish {
+        id: u64,
+        host: String,
+        exit_code: i32,
+    },
     /// A host is alive and runs these jobs.
     Beat { host: String, ids: Vec<u64> },
     /// All jobs and the hosts seen.
@@ -186,6 +206,7 @@ impl Queue {
                 host: None,
                 declined: Vec::new(),
                 chunks: Vec::new(),
+                output_bytes: 0,
                 exit_code: None,
                 cancel: false,
                 moving: false,
@@ -198,7 +219,10 @@ impl Queue {
             .filter(|job| job.state.is_terminal())
             .map(|job| job.id)
             .collect();
-        for old in terminal.iter().take(terminal.len().saturating_sub(KEEP_TERMINAL)) {
+        for old in terminal
+            .iter()
+            .take(terminal.len().saturating_sub(KEEP_TERMINAL))
+        {
             self.jobs.remove(old);
         }
         id
@@ -210,11 +234,17 @@ impl Queue {
         for job in self.jobs.values_mut() {
             if job.state == JobState::Running && now.saturating_sub(job.touched_ms) > LEASE_MS {
                 let host = job.host.take().unwrap_or_default();
-                job.state = JobState::Queued;
-                job.chunks.push(Chunk {
-                    err: true,
-                    data: format!("ix-build: host {host} stopped answering; job requeued\n"),
-                });
+                if job.cancel {
+                    job.state = JobState::Cancelled;
+                    job.exit_code = Some(130);
+                } else {
+                    job.state = JobState::Queued;
+                    job.moving = false;
+                    job.chunks.push(Chunk {
+                        err: true,
+                        data: format!("ix-build: host {host} stopped answering; job requeued\n"),
+                    });
+                }
                 changed = true;
             }
         }
@@ -223,7 +253,13 @@ impl Queue {
 
     /// Hand the best waiting job that fits this host: highest priority first,
     /// then oldest. A job that does not fit is skipped, so smaller work fills gaps.
-    fn claim(&mut self, host: &str, free_memory: u64, free_units: u32, now: u64) -> Option<Claimed> {
+    fn claim(
+        &mut self,
+        host: &str,
+        free_memory: u64,
+        free_units: u32,
+        now: u64,
+    ) -> Option<Claimed> {
         self.hosts.insert(
             host.to_owned(),
             HostSeen {
@@ -280,7 +316,11 @@ impl Queue {
     fn cancelled(&self, ids: &[u64]) -> Vec<u64> {
         ids.iter()
             .copied()
-            .filter(|id| self.jobs.get(id).is_some_and(|job| job.cancel || job.moving))
+            .filter(|id| {
+                self.jobs
+                    .get(id)
+                    .is_some_and(|job| job.cancel || job.moving)
+            })
             .collect()
     }
 
@@ -357,22 +397,30 @@ impl Queue {
             } => {
                 let job = self.claim(&host, free_memory, free_units, now);
                 let changed = job.is_some();
-                (
-                    Reply {
-                        job,
-                        ..Reply::ok()
-                    },
-                    changed,
-                )
+                (Reply { job, ..Reply::ok() }, changed)
             }
             Request::Decline { id, host } => {
                 self.decline(id, &host);
                 (Reply::ok(), true)
             }
-            Request::Output { id, err, data } => match self.jobs.get_mut(&id) {
-                Some(job) if job.state == JobState::Running => {
+            Request::Output {
+                id,
+                host,
+                err,
+                data,
+            } => match self.jobs.get_mut(&id) {
+                Some(job) if job.state == JobState::Running && holds(job, &host) => {
                     job.touched_ms = now;
-                    job.chunks.push(Chunk { err, data });
+                    if job.output_bytes < MAX_OUTPUT_BYTES {
+                        job.output_bytes += data.len();
+                        job.chunks.push(Chunk { err, data });
+                        if job.output_bytes >= MAX_OUTPUT_BYTES {
+                            job.chunks.push(Chunk {
+                                err: true,
+                                data: "ix-build: output truncated by the queue\n".into(),
+                            });
+                        }
+                    }
                     let cancel = self.cancelled(&[id]);
                     (
                         Reply {
@@ -382,10 +430,22 @@ impl Queue {
                         false,
                     )
                 }
-                _ => (Reply::failed(format!("job {id} is not running")), false),
+                _ => (
+                    Reply::failed(format!("job {id} is not held by {host}")),
+                    false,
+                ),
             },
-            Request::Finish { id, exit_code } => match self.jobs.get_mut(&id) {
-                Some(job) if job.state == JobState::Running && job.moving && !job.cancel => {
+            Request::Finish {
+                id,
+                host,
+                exit_code,
+            } => match self.jobs.get_mut(&id) {
+                Some(job)
+                    if job.state == JobState::Running
+                        && holds(job, &host)
+                        && job.moving
+                        && !job.cancel =>
+                {
                     let host = job.host.take().unwrap_or_default();
                     job.chunks.push(Chunk {
                         err: true,
@@ -396,7 +456,7 @@ impl Queue {
                     job.state = JobState::Queued;
                     (Reply::ok(), true)
                 }
-                Some(job) if job.state == JobState::Running => {
+                Some(job) if job.state == JobState::Running && holds(job, &host) => {
                     job.state = if job.cancel {
                         JobState::Cancelled
                     } else if exit_code == 0 {
@@ -407,7 +467,10 @@ impl Queue {
                     job.exit_code = Some(exit_code);
                     (Reply::ok(), true)
                 }
-                _ => (Reply::failed(format!("job {id} is not running")), false),
+                _ => (
+                    Reply::failed(format!("job {id} is not held by {host}")),
+                    false,
+                ),
             },
             Request::Beat { host, ids } => {
                 for id in &ids {
@@ -442,17 +505,34 @@ impl Queue {
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// The shared token, one line in a file readable only by its owner.
 pub(crate) fn load_token(path: &Path) -> Result<String> {
-    let token = std::fs::read_to_string(path).map_err(|error| {
+    use std::os::unix::fs::PermissionsExt;
+    let unreadable = |error: std::io::Error| {
         Error::new(
             ErrorCode::Configuration,
             format!("queue token file {}: {error}", path.display()),
         )
-    })?;
+    };
+    let mode = std::fs::metadata(path)
+        .map_err(unreadable)?
+        .permissions()
+        .mode();
+    if mode & 0o077 != 0 {
+        return Err(Error::new(
+            ErrorCode::Configuration,
+            format!(
+                "queue token file {} must be readable only by its owner (chmod 600)",
+                path.display()
+            ),
+        ));
+    }
+    let token = std::fs::read_to_string(path).map_err(unreadable)?;
     let token = token.trim().to_owned();
     if token.is_empty() {
         return Err(Error::new(
@@ -487,10 +567,11 @@ impl Server {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (reply, changed) = queue.apply(envelope.request, now_ms());
-        if changed && let Some(path) = &self.path {
-            if let Err(error) = save(&queue, path) {
-                eprintln!("ix-build: queue snapshot failed: {error}");
-            }
+        if changed
+            && let Some(path) = &self.path
+            && let Err(error) = save(&queue, path)
+        {
+            eprintln!("ix-build: queue snapshot failed: {error}");
         }
         reply
     }
@@ -548,7 +629,10 @@ pub(crate) fn serve(listen: &str, data: &Path, token_file: &Path) -> Result<()> 
     let path = data.join("queue.json");
     let queue = load(&path, now_ms())?;
     let listener = TcpListener::bind(listen)?;
-    eprintln!("ix-build: queue-server listening on {}", listener.local_addr()?);
+    eprintln!(
+        "ix-build: queue-server listening on {}",
+        listener.local_addr()?
+    );
     serve_on(
         listener,
         Server {
@@ -585,7 +669,9 @@ pub(crate) fn call(address: &str, token: &str, request: Request) -> Result<Reply
     } else {
         Err(Error::new(
             ErrorCode::Request,
-            reply.error.unwrap_or_else(|| "queue refused the request".into()),
+            reply
+                .error
+                .unwrap_or_else(|| "queue refused the request".into()),
         ))
     }
 }
@@ -621,8 +707,14 @@ mod tests {
         let first = queue.claim("terra", 4 * GIB, 4, 10).map(|c| c.id);
         assert_eq!(first, Some(small_high));
         // A host with room takes the highest priority first.
-        assert_eq!(queue.claim("titan", 32 * GIB, 4, 11).map(|c| c.id), Some(big_high));
-        assert_eq!(queue.claim("titan", 32 * GIB, 4, 12).map(|c| c.id), Some(small_old));
+        assert_eq!(
+            queue.claim("titan", 32 * GIB, 4, 11).map(|c| c.id),
+            Some(big_high)
+        );
+        assert_eq!(
+            queue.claim("titan", 32 * GIB, 4, 12).map(|c| c.id),
+            Some(small_old)
+        );
         assert!(queue.claim("titan", 32 * GIB, 4, 13).is_none());
     }
 
@@ -645,7 +737,10 @@ mod tests {
         let (_, changed) = queue.apply(Request::Status, LEASE_MS + 2);
         assert!(changed);
         assert_eq!(queue.jobs[&id].state, JobState::Queued);
-        assert_eq!(queue.claim("titan", 8 * GIB, 4, LEASE_MS + 3).map(|c| c.id), Some(id));
+        assert_eq!(
+            queue.claim("titan", 8 * GIB, 4, LEASE_MS + 3).map(|c| c.id),
+            Some(id)
+        );
     }
 
     #[test]
@@ -668,6 +763,7 @@ mod tests {
         let (_, _) = queue.apply(
             Request::Finish {
                 id: running,
+                host: "terra".into(),
                 exit_code: 143,
             },
             4,
@@ -690,7 +786,14 @@ mod tests {
             3,
         );
         assert_eq!(beat.cancel, vec![id]);
-        queue.apply(Request::Finish { id, exit_code: 143 }, 4);
+        queue.apply(
+            Request::Finish {
+                id,
+                host: "terra".into(),
+                exit_code: 143,
+            },
+            4,
+        );
         assert_eq!(queue.jobs[&id].state, JobState::Queued);
         assert!(queue.claim("terra", 8 * GIB, 4, 5).is_none());
         assert_eq!(queue.claim("titan", 8 * GIB, 4, 6).map(|c| c.id), Some(id));
@@ -698,9 +801,61 @@ mod tests {
         assert!(!queued_move.ok);
     }
 
+    /// Trace: FR-018-AC-5, FR-018-AC-10.
     #[test]
-    fn the_server_checks_the_token_and_routes_a_job_from_caller_to_host_and_back()
-    -> Result<()> {
+    fn a_host_that_lost_its_job_cannot_report_on_it() {
+        let mut queue = Queue::default();
+        let id = queue.submit(spec("point", 2, 1, GIB), 0);
+        assert!(queue.claim("terra", 8 * GIB, 4, 1).is_some());
+        // terra goes silent, titan takes the job over.
+        assert!(queue.claim("titan", 8 * GIB, 4, LEASE_MS + 2).map(|c| c.id) == Some(id));
+        let report = |host: &str| Request::Output {
+            id,
+            host: host.into(),
+            err: false,
+            data: "x".into(),
+        };
+        assert!(!queue.apply(report("terra"), LEASE_MS + 3).0.ok);
+        assert!(queue.apply(report("titan"), LEASE_MS + 3).0.ok);
+        let finish = |host: &str| Request::Finish {
+            id,
+            host: host.into(),
+            exit_code: 1,
+        };
+        assert!(!queue.apply(finish("terra"), LEASE_MS + 4).0.ok);
+        assert_eq!(queue.jobs[&id].state, JobState::Running);
+        assert!(queue.apply(finish("titan"), LEASE_MS + 5).0.ok);
+        assert_eq!(queue.jobs[&id].state, JobState::Failed);
+    }
+
+    /// Trace: FR-018-AC-6.
+    #[test]
+    fn a_cancelled_job_whose_host_went_silent_ends_instead_of_restarting() {
+        let mut queue = Queue::default();
+        let id = queue.submit(spec("point", 2, 1, GIB), 0);
+        assert!(queue.claim("terra", 8 * GIB, 4, 1).is_some());
+        queue.cancel(id);
+        queue.apply(Request::Status, LEASE_MS + 2);
+        assert_eq!(queue.jobs[&id].state, JobState::Cancelled);
+        assert!(queue.claim("titan", 8 * GIB, 4, LEASE_MS + 3).is_none());
+    }
+
+    /// Trace: FR-018-AC-2.
+    #[test]
+    fn a_token_file_readable_by_others_is_refused() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("token");
+        std::fs::write(&path, "secret\n")?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+        assert!(load_token(&path).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(load_token(&path)?, "secret");
+        Ok(())
+    }
+
+    #[test]
+    fn the_server_checks_the_token_and_routes_a_job_from_caller_to_host_and_back() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?.to_string();
         let server = Server {
@@ -737,11 +892,20 @@ mod tests {
             "secret",
             Request::Output {
                 id,
+                host: "terra".into(),
                 err: false,
                 data: "built\n".into(),
             },
         )?;
-        call(&address, "secret", Request::Finish { id, exit_code: 0 })?;
+        call(
+            &address,
+            "secret",
+            Request::Finish {
+                id,
+                host: "terra".into(),
+                exit_code: 0,
+            },
+        )?;
         let polled = call(&address, "secret", Request::Poll { id, from: 0 })?;
         assert_eq!(polled.state, Some(JobState::Succeeded));
         assert_eq!(polled.host.as_deref(), Some("terra"));

@@ -406,10 +406,9 @@ fn execute(cli: Cli) -> Result<i32> {
         }
         Action::HostAgent { queue, host } => {
             let address = queue_address(queue.as_deref())?;
-            let (_, config) =
-                resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
-                    std::env::var_os(name).map(PathBuf::from)
-                })?;
+            let (_, config) = resolve_paths(cli.state.as_deref(), cli.config.as_deref(), |name| {
+                std::env::var_os(name).map(PathBuf::from)
+            })?;
             ensure_policy(&config)?;
             return agent::run(agent::Host {
                 name: host
@@ -427,23 +426,23 @@ fn execute(cli: Cli) -> Result<i32> {
         _ => {}
     }
     let read_existing = cli.command.reads_existing_state();
+    if let Action::Metrics {
+        output: Some(output),
+    } = &cli.command
+        && let Err(error) = read_only_paths(cli.state.as_deref(), cli.config.as_deref())
+    {
+        // A dashboard must show a failing exporter, not only old data. This
+        // covers the host's own state as well as an explicit one.
+        let _ = exporter::write_failure(output);
+        return Err(error);
+    }
     if read_existing || matches!(&cli.command, Action::ErrorCodes { .. }) {
         let explicit = cli
             .state
             .clone()
             .or_else(|| std::env::var_os("IX_BUILD_STATE").map(PathBuf::from));
-        if let Some(state) = explicit
-            && let Err(error) = writable::state_path(Some(&state), None)
-                .and_then(|state| require_state_directory(&state))
-        {
-            // A dashboard must show a failing exporter, not only old data.
-            if let Action::Metrics {
-                output: Some(output),
-            } = &cli.command
-            {
-                let _ = exporter::write_failure(output);
-            }
-            return Err(error);
+        if let Some(state) = explicit {
+            require_state_directory(&writable::state_path(Some(&state), None)?)?;
         }
     }
     if let Action::CacheProbe { plan } = &cli.command {
