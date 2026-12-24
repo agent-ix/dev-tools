@@ -103,7 +103,7 @@ Scrapes project an open interval without changing persisted state.
 
 ### Sizes
 
-These gauges cover retained finished leases with a measured peak, labelled by class, repository and command shape.
+These gauges cover retained finished leases with a measured peak, labelled by class, repository and command shape, such as `test+lib+p:parser`.
 The 10 kinds with the most leases are exported; the rest share the `other` kind.
 
 - `ix_build_kind_finished_leases{class,repo,command}`: leases measured.

@@ -20,6 +20,7 @@ ix-build run -- cargo test -p package-name
 Name only the command, its class and its ticket. Do not choose a memory size:
 ix-build sizes the request from the measured peaks of earlier runs of the same
 class, repository and command, and raises the next run after a memory-cap kill.
+Cargo's package and target selection is part of the kind.
 A command without history gets the host policy default. `--memory` is optional
 and overrides history; use it only when a run needs a known size.
 When it finishes, `run` prints one `result request=...` line that gives the waits by reason and

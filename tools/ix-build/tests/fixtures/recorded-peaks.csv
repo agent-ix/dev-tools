@@ -1,1092 +1,1310 @@
-# Finished leases of one build host over 14 hours, oldest first; repositories are renamed.
-class,repository,command,jobs,peak_mb
-point,r01,exec:script,4,5987
-point,r01,exec:bash,4,1322
-point,r02,exec:script,4,1962
-point,other,exec:script,4,1026
-periodic,r03,exec:bash,4,2894
-point,r04,exec:bash,4,2886
-point,r05,exec:script,4,2381
-point,r05,exec:bash,4,3881
-point,r06,exec:sh,4,212
-block,other,exec:script,4,3229
-point,r03,exec:script,4,3158
-periodic,r08,test,4,11568
-point,r09,exec:script,4,506
-point,r03,build,4,2658
-point,other,exec:bash,4,6202
-point,r01,exec:script,4,404
-periodic,other,exec:script,4,645
-point,r05,exec:bash,4,6768
-periodic,other,exec:script,4,4094
-periodic,other,exec:bash,4,5911
-periodic,r10,test,4,3333
-point,r11,exec:script,4,4417
-point,other,exec:bash,4,2710
-point,r02,exec:script,4,2260
-point,r01,exec:bash,4,2228
-point,r04,exec:script,4,1873
-point,other,exec:script,4,444
-point,r05,exec:bash,4,1236
-periodic,r03,exec:bash,4,1359
-periodic,r08,exec:sh,4,3981
-point,r07,exec:bash,4,1038
-periodic,r12,exec:sh,4,11104
-point,r01,exec:script,4,2316
-periodic,r10,test,4,3766
-point,r03,build,4,681
-periodic,r10,test,4,3084
-point,r06,exec:sh,4,285
-point,r02,exec:script,4,164
-point,other,exec:bash,4,4837
-point,r05,exec:bash,4,1022
-point,r07,exec:script,4,876
-point,r01,exec:bash,4,617
-periodic,r08,test,4,5009
-periodic,r05,exec:bash,4,4650
-point,r13,exec:bash,4,2005
-point,r03,build,4,1730
-periodic,r10,test,4,8104
-point,r02,exec:script,4,188
-point,r05,cargo:fmt,1,78
-point,other,exec:bash,4,2635
-point,r05,cargo:fmt,1,76
-point,other,exec:bash,4,4564
-point,r04,exec:bash,4,2765
-point,other,exec:bash,4,2157
-point,r03,exec:script,4,4557
-periodic,r10,test,4,5617
-point,r01,exec:bash,4,6301
-point,r03,exec:script,4,5961
-periodic,r10,test,4,7758
-periodic,r08,test,4,6547
-periodic,r03,exec:script,4,2084
-point,r02,exec:script,4,2308
-block,other,exec:bash,4,4429
-point,r05,exec:bash,4,2542
-periodic,r05,exec:bash,4,5979
-point,r04,exec:bash,4,3251
-point,r04,exec:script,4,2004
-periodic,r12,exec:sh,4,11254
-periodic,r14,exec:bash,4,2081
-point,other,exec:bash,4,4552
-point,r03,exec:bash,4,1081
-point,r03,exec:bash,4,1848
-point,r15,exec:script,4,2705
-point,r11,exec:script,4,100
-point,r05,cargo:fmt,1,79
-block,other,exec:bash,4,1955
-periodic,r08,test,4,10862
-point,r03,exec:script,4,3241
-periodic,r12,test,4,2280
-point,r03,exec:bash,4,2515
-point,other,exec:script,4,941
-point,other,exec:bash,4,3419
-point,r03,exec:script,4,5178
-periodic,r10,test,4,6265
-point,r02,exec:script,4,2317
-point,r11,exec:script,4,4246
-periodic,r08,test,4,8692
-point,other,exec:bash,4,4332
-periodic,r12,exec:sh,4,6153
-point,other,exec:script,4,2319
-periodic,r10,test,4,8388
-point,r03,exec:script,4,2467
-point,r03,exec:script,4,3959
-periodic,r10,test,4,6089
-periodic,r12,exec:sh,4,10886
-periodic,r08,exec:sh,4,10555
-point,r03,exec:script,4,1976
-periodic,r10,test,4,5052
-periodic,r03,exec:script,4,6565
-point,r03,exec:script,4,152
-point,r03,cargo:fmt,1,81
-periodic,r10,test,4,3282
-point,other,exec:script,4,2313
-periodic,r12,test,4,5877
-point,other,exec:script,4,983
-point,r03,exec:bash,4,2575
-point,r12,cargo:fmt,1,133
-point,r12,cargo:fmt,1,300
-point,r12,cargo:fmt,1,209
-point,r12,cargo:fmt,1,333
-periodic,r03,exec:bash,4,2402
-point,r02,clippy,4,676
-point,r03,test,4,2754
-point,other,exec:bash,4,3918
-periodic,r12,test,4,5982
-periodic,r05,exec:bash,4,2597
-periodic,r08,test,4,11625
-periodic,r12,check,4,5673
-periodic,r12,test,4,2322
-point,r03,exec:bash,4,2447
-periodic,r03,exec:bash,4,2620
-point,r03,test,4,115
-periodic,r08,test,4,5099
-point,r03,exec:script,4,2761
-point,r04,exec:bash,4,2921
-point,r08,cargo:fmt,1,856
-point,r04,exec:script,4,1684
-point,r08,cargo:fmt,1,372
-periodic,r12,test,4,339
-point,r03,exec:script,4,118
-periodic,r12,test,4,6234
-periodic,r03,exec:script,4,2764
-point,r14,exec:bash,4,36
-periodic,r08,check,4,3049
-periodic,r05,exec:bash,4,6389
-point,other,exec:script,4,5299
-periodic,r12,check,4,1871
-periodic,r12,clippy,4,2090
-periodic,r12,test,4,34
-point,r04,exec:script,4,1901
-periodic,r12,test,4,277
-point,r03,exec:bash,4,1661
-point,other,exec:bash,4,360
-point,other,exec:bash,4,476
-point,r03,exec:bash,4,2189
-point,r05,cargo:fmt,1,80
-point,r05,cargo:other,1,61
-point,r05,exec:script,4,6174
-point,r03,exec:bash,4,2723
-periodic,r12,check,4,4572
-point,other,exec:bash,4,6753
-point,r05,exec:script,4,115
-point,r03,exec:script,4,2598
-periodic,r12,test,4,7128
-point,r03,exec:script,4,4399
-point,r03,exec:bash,4,1930
-point,other,exec:bash,4,2761
-periodic,r03,exec:bash,4,2497
-point,r03,cargo:update,1,86
-periodic,r12,test,4,5987
-periodic,r08,test,4,9888
-periodic,r12,test,4,297
-point,r03,exec:script,4,2225
-periodic,r03,exec:bash,4,4201
-block,r05,exec:bash,4,5023
-point,other,exec:bash,4,2630
-point,r05,exec:script,4,5853
-periodic,r08,test,4,9920
-point,r03,exec:script,4,3701
-point,r16,exec:bash,4,163
-periodic,r03,exec:bash,4,1444
-periodic,r08,test,4,602
-periodic,r08,exec:script,1,1097
-point,r03,exec:bash,4,5715
-periodic,r12,test,4,6263
-point,r16,exec:bash,4,466
-periodic,r03,exec:bash,4,1953
-periodic,r08,test,4,737
-point,r03,cargo:fmt,1,82
-block,r05,exec:bash,4,4223
-point,r12,cargo:fmt,1,137
-point,other,exec:script,4,3823
-periodic,r08,test,4,2370
-point,r03,exec:script,4,3134
-point,r03,exec:bash,4,2497
-point,r07,exec:bash,4,597
-block,other,exec:bash,4,3986
-periodic,r12,test,4,3002
-point,r03,exec:script,4,3006
-point,r03,exec:bash,4,4171
-periodic,r08,test,4,9014
-point,r05,exec:script,4,2863
-periodic,r03,exec:bash,4,4153
-point,r03,cargo:fmt,1,82
-point,r05,exec:bash,4,1809
-point,other,exec:script,4,1582
-point,r05,exec:bash,4,6087
-point,r07,exec:bash,4,605
-point,r03,exec:script,4,5794
-periodic,r08,test,4,10474
-point,other,exec:bash,4,1406
-point,other,exec:script,4,1638
-point,r07,exec:bash,4,352
-point,r03,exec:script,4,3078
-point,r03,exec:sh,4,2356
-periodic,r08,test,4,2647
-periodic,r12,test,4,11331
-point,other,exec:bash,4,1162
-point,r04,exec:sh,4,2815
-periodic,r12,check,4,4823
-point,other,exec:script,4,2290
-point,r05,exec:script,4,2088
-point,r03,exec:bash,4,1940
-point,r03,exec:script,4,3001
-point,r03,exec:script,4,4054
-periodic,r03,exec:bash,4,4185
-periodic,r08,test,4,9288
-point,r03,exec:script,4,3378
-point,other,exec:script,4,1874
-point,r03,exec:bash,4,2958
-point,r03,exec:script,4,1976
-point,r03,exec:script,4,2212
-point,r03,exec:sh,4,8218
-point,other,exec:script,4,627
-point,r05,exec:bash,4,6220
-periodic,r03,exec:bash,4,1845
-point,r03,exec:script,4,87
-block,r05,exec:bash,4,1690
-point,other,exec:bash,4,3445
-point,other,exec:bash,4,537
-point,r03,cargo:fmt,1,82
-point,r03,exec:script,4,801
-point,other,exec:bash,4,669
-periodic,r03,exec:bash,4,1845
-point,r03,cargo:fmt,1,82
-point,r05,exec:bash,4,4120
-point,r04,exec:sh,4,3273
-point,r03,exec:sh,4,1777
-point,r03,exec:script,4,3077
-point,other,exec:bash,4,3399
-point,r03,exec:script,4,1077
-point,other,exec:bash,4,281
-periodic,r12,test,4,11499
-point,other,exec:bash,4,2507
-point,r03,exec:script,4,88
-point,r03,exec:script,4,1401
-periodic,r12,test,4,5854
-point,r04,exec:sh,4,3055
-point,r03,exec:bash,4,2026
-point,other,exec:script,4,3684
-point,r03,exec:bash,4,2328
-point,other,exec:bash,4,2905
-point,r03,exec:bash,4,152
-point,r06,test,4,335
-point,r03,exec:script,4,6548
-point,other,exec:script,4,3621
-point,r05,exec:bash,4,3343
-block,r05,exec:bash,4,6307
-point,r03,exec:bash,4,2938
-point,r01,exec:script,4,6228
-point,r05,exec:bash,4,2945
-point,r03,exec:bash,4,3094
-point,other,exec:bash,4,3133
-point,r01,exec:bash,4,462
-point,r06,exec:sh,4,653
-point,r05,exec:bash,4,5022
-point,r03,exec:script,4,6238
-point,other,exec:script,4,3475
-periodic,other,exec:bash,4,1981
-block,r05,exec:bash,4,2818
-point,r03,exec:bash,4,3487
-point,r03,exec:script,4,4139
-point,r01,exec:bash,4,597
-point,r04,exec:bash,4,4442
-point,r05,exec:bash,4,1883
-point,r03,exec:script,4,3112
-point,r05,exec:bash,4,1658
-block,r05,exec:bash,4,2003
-point,r03,exec:script,4,6172
-point,other,exec:bash,4,1547
-point,r05,cargo:fmt,1,82
-point,r03,exec:script,4,1720
-block,r05,exec:bash,4,1835
-point,r05,cargo:fmt,1,81
-periodic,other,exec:bash,4,2499
-point,r05,exec:script,4,2880
-point,r03,exec:bash,4,1838
-point,r03,exec:script,4,7646
-point,other,test,4,433
-point,other,exec:bash,4,2884
-block,r05,exec:bash,4,1987
-periodic,r08,test,4,3566
-point,r05,exec:script,4,1710
-periodic,other,exec:bash,4,91
-point,r03,cargo:fmt,1,86
-point,r03,exec:script,4,3447
-point,r04,exec:sh,4,3538
-point,r03,exec:script,4,2716
-point,r05,exec:bash,4,4922
-point,other,exec:bash,4,3375
-point,r03,exec:bash,4,2025
-point,r01,exec:bash,4,341
-point,r04,exec:sh,4,1715
-point,r03,exec:script,4,3233
-point,r03,exec:bash,4,717
-point,r04,exec:sh,4,1977
-periodic,r08,exec:sh,4,11446
-point,other,exec:bash,4,4688
-point,r05,exec:script,4,4221
-point,r03,exec:script,4,3280
-point,r03,exec:bash,4,740
-point,other,exec:script,4,1707
-point,r05,exec:script,4,1823
-point,other,exec:bash,4,4451
-periodic,r08,test,4,54
-point,other,exec:bash,4,368
-point,other,exec:bash,4,1383
-periodic,other,exec:bash,4,1940
-point,other,exec:bash,4,2114
-point,r05,exec:bash,4,4597
-point,r03,exec:script,4,6619
-point,r05,exec:bash,4,2581
-point,r05,exec:script,4,2122
-point,other,exec:sh,4,2160
-point,r04,exec:bash,4,1794
-point,r03,exec:bash,4,2877
-point,r03,exec:script,4,2987
-periodic,r08,test,4,10376
-point,r07,exec:script,4,897
-point,r03,exec:bash,4,778
-point,r03,cargo:fmt,1,86
-point,other,exec:bash,4,2374
-periodic,other,exec:bash,4,823
-point,r05,exec:bash,4,2542
-periodic,r08,test,4,2752
-point,r03,exec:bash,4,1695
-point,other,exec:bash,4,2353
-point,r05,exec:script,4,2554
-periodic,r03,exec:bash,4,1836
-point,r04,exec:script,4,2362
-point,other,exec:bash,4,1703
-point,r03,exec:script,4,5730
-point,r05,cargo:update,1,248
-point,r05,exec:script,4,3204
-periodic,r17,check,4,724
-point,r05,exec:bash,4,3496
-periodic,r10,test,4,96
-point,r03,exec:script,4,5220
-point,r03,exec:bash,4,1065
-periodic,r08,test,4,10401
-point,r03,cargo:fmt,1,88
-point,r03,cargo:fmt,1,86
-periodic,r03,exec:bash,4,801
-point,r05,exec:script,4,490
-point,r05,exec:script,4,3282
-periodic,r10,test,4,22
-periodic,r08,check,4,4810
-point,r03,exec:script,4,441
-periodic,r08,check,4,2670
-point,r05,exec:script,4,73
-point,r03,exec:bash,4,883
-periodic,r10,test,4,4
-point,r04,exec:script,4,2357
-periodic,r03,exec:bash,4,2023
-point,r03,exec:script,4,1705
-periodic,r10,test,4,195
-periodic,r08,check,4,2818
-periodic,r17,test,4,1965
-periodic,r08,check,4,5151
-periodic,r17,test,4,1131
-point,r05,exec:bash,4,5156
-point,r03,check,4,1549
-point,r03,exec:bash,4,1567
-point,r05,exec:script,4,2784
-point,r03,exec:script,4,4605
-point,r03,cargo:fmt,1,89
-point,r03,exec:script,4,2396
-periodic,r18,cargo:update,1,48
-periodic,r08,test,4,8636
-point,r03,exec:bash,4,3632
-point,r05,cargo:fmt,1,78
-point,r05,cargo:fmt,1,82
-point,r04,exec:script,4,2189
-periodic,r10,test,4,6010
-point,r05,exec:bash,4,3590
-point,r03,exec:script,4,8
-periodic,r18,check,4,1159
-periodic,r08,test,4,5379
-point,r08,cargo:fmt,1,161
-block,other,exec:bash,4,6333
-periodic,r10,test,4,7302
-point,r08,cargo:fmt,1,248
-point,r03,exec:script,4,2033
-periodic,r18,test,4,1206
-point,r03,exec:bash,4,6665
-periodic,r10,test,4,3860
-point,other,exec:script,4,2636
-periodic,r08,test,4,4859
-point,r03,exec:bash,4,895
-point,other,exec:bash,4,4580
-point,r05,exec:bash,4,3415
-must-fix,r05,test,4,2749
-block,other,exec:bash,4,6655
-point,r03,exec:bash,4,1859
-periodic,r10,test,4,5929
-point,r05,cargo:fmt,1,82
-periodic,r07,test,4,22
-must-fix,r05,test,4,6320
-periodic,r08,test,4,4703
-point,r03,exec:bash,4,1979
-point,r04,test,4,2662
-periodic,r08,check,4,2110
-point,r03,exec:bash,4,6620
-block,other,exec:bash,4,1566
-periodic,r07,test,4,923
-periodic,r10,clippy,4,2796
-point,r08,cargo:update,1,55
-periodic,r08,test,4,3231
-block,other,exec:bash,4,1032
-periodic,r10,clippy,4,422
-point,r04,test,4,1009
-periodic,r07,test,4,106
-point,r08,cargo:fmt,1,249
-point,r05,cargo:fmt,1,82
-periodic,r08,check,4,1759
-point,r05,cargo:fmt,1,83
-point,r03,exec:bash,4,3062
-point,r04,test,4,1652
-periodic,r10,clippy,4,193
-periodic,r07,test,4,445
-point,r11,exec:bash,4,3025
-periodic,r08,test,4,3220
-block,other,exec:bash,4,3197
-periodic,r08,check,4,3052
-point,r04,test,4,1710
-periodic,r05,test,4,2836
-point,r08,cargo:update,1,38
-periodic,r10,test,4,6448
-point,r03,cargo:fmt,1,87
-point,r05,cargo:fmt,1,83
-periodic,r07,test,4,1149
-point,r01,exec:bash,4,366
-block,other,exec:bash,4,3360
-periodic,r08,test,4,4044
-point,r03,exec:script,4,4310
-point,r03,exec:bash,4,6481
-block,r03,exec:bash,4,1197
-periodic,r08,test,4,4530
-point,r11,exec:bash,4,4629
-point,r05,cargo:fmt,1,79
-periodic,r05,test,4,3979
-periodic,r08,check,4,3059
-point,r04,build,4,1668
-point,r05,cargo:fmt,1,83
-point,r08,cargo:fmt,1,167
-point,r11,exec:bash,4,9
-point,r04,exec:bash,4,2855
-block,r03,exec:bash,4,1226
-point,r03,exec:bash,4,1468
-periodic,r07,test,4,752
-periodic,r10,test,2,8245
-block,other,exec:bash,4,1708
-point,r03,cargo:fmt,1,87
-point,r03,exec:script,4,3464
-periodic,r08,test,4,1290
-point,r04,exec:bash,4,2767
-point,other,exec:bash,4,2369
-point,r03,exec:bash,4,4659
-point,r03,exec:bash,4,90
-periodic,r05,exec:script,4,2658
-point,r03,exec:bash,4,485
-periodic,r07,test,4,73
-point,r03,exec:script,4,574
-point,r11,exec:bash,4,2677
-point,r03,exec:bash,4,1843
-point,r07,cargo:fmt,1,43
-periodic,r05,exec:script,4,86
-periodic,r08,check,4,1294
-periodic,r07,clippy,4,831
-periodic,r10,test,2,5981
-periodic,r08,check,4,1427
-point,r03,exec:bash,4,648
-periodic,r10,test,2,4914
-point,r04,exec:script,4,2063
-periodic,r07,cargo:other,4,216
-periodic,r08,check,4,1367
-periodic,r10,test,2,34
-block,other,exec:bash,4,4836
-periodic,r05,exec:script,4,4332
-point,r04,exec:bash,4,1704
-point,r05,cargo:fmt,1,84
-periodic,r08,test,4,8706
-periodic,r07,clippy,4,775
-point,r03,exec:bash,4,2055
-periodic,r08,test,4,2128
-periodic,r08,check,4,3101
-periodic,r10,test,2,225
-point,r01,exec:bash,4,6467
-periodic,r07,test,4,1121
-periodic,r05,exec:bash,4,2735
-point,other,exec:bash,4,25
-point,r03,exec:bash,4,1426
-periodic,r05,exec:bash,4,1823
-periodic,r08,check,4,1777
-periodic,r03,check,1,800
-point,r04,exec:sh,4,2248
-periodic,r08,check,4,1711
-periodic,r08,test,4,6498
-periodic,r03,exec:script,4,1734
-point,r04,exec:sh,4,1643
-periodic,r08,check,4,1938
-periodic,r03,exec:bash,4,2879
-periodic,r03,check,1,678
-periodic,r03,exec:bash,4,379
-periodic,r03,exec:script,4,156
-periodic,r05,exec:bash,4,3371
-periodic,r08,check,4,1828
-point,r04,exec:sh,4,1714
-point,other,exec:bash,4,5790
-periodic,r19,check,4,624
-point,r03,exec:script,4,3199
-block,other,exec:bash,4,2620
-periodic,r03,check,1,477
-point,r03,exec:bash,4,2074
-periodic,r05,exec:bash,4,2904
-point,other,exec:bash,4,3944
-point,other,build,4,261
-periodic,r08,test,4,6193
-periodic,other,exec:bash,4,1885
-periodic,r03,exec:script,4,2289
-periodic,other,exec:bash,4,3588
-periodic,r10,cargo:update,1,142
-periodic,r19,check,4,772
-periodic,r03,exec:bash,4,1872
-point,r03,exec:bash,4,2219
-periodic,r05,exec:bash,4,1839
-point,r03,exec:script,4,2969
-periodic,other,exec:bash,4,2635
-periodic,r08,check,4,1950
-periodic,r03,check,1,505
-periodic,r20,check,4,424
-periodic,r21,check,4,834
-periodic,other,test,4,7608
-periodic,r08,test,4,4681
-point,other,build,4,2013
-point,r03,exec:bash,4,1912
-point,r03,exec:script,4,2493
-periodic,r03,exec:script,4,1432
-periodic,r10,check,4,2390
-point,r03,check,4,240
-periodic,r03,exec:bash,4,1257
-point,other,exec:bash,4,3037
-periodic,other,exec:bash,4,465
-periodic,r03,check,1,639
-periodic,r05,test,4,6608
-periodic,r21,check,4,8
-periodic,r08,check,4,5084
-periodic,r08,check,4,1785
-periodic,r05,test,4,26
-periodic,r10,cargo:update,1,129
-periodic,r03,exec:bash,4,1966
-periodic,r21,check,4,764
-periodic,r20,check,4,471
-periodic,r03,exec:bash,4,675
-periodic,r08,check,4,2185
-periodic,r01,exec:bash,4,388
-periodic,r05,test,4,118
-periodic,r20,check,4,17
-point,r04,exec:sh,4,1905
-periodic,r08,check,4,1849
-periodic,r03,clippy,4,1029
-periodic,r10,check,4,1945
-periodic,r08,check,4,82
-point,r04,exec:sh,4,1729
-periodic,r05,exec:sh,4,32
-periodic,other,exec:bash,4,1549
-periodic,r10,check,4,2875
-periodic,r03,clippy,4,992
-periodic,r03,exec:script,4,2015
-periodic,r21,test,4,1432
-periodic,r22,check,4,639
-periodic,r23,check,4,945
-periodic,r03,exec:bash,4,1724
-block,other,exec:script,4,3736
-point,other,exec:bash,4,2485
-point,r03,cargo:fmt,1,59
-point,r03,exec:bash,4,3871
-periodic,r03,exec:bash,4,1985
-periodic,r08,check,4,1875
-block,other,exec:bash,4,208
-point,r03,check,4,599
-periodic,r03,clippy,4,1379
-periodic,r05,exec:sh,4,3258
-point,r03,cargo:fmt,1,87
-periodic,r10,check,4,3757
-periodic,r21,test,4,578
-periodic,r23,check,4,23
-periodic,r08,check,4,4318
-point,r03,exec:script,4,6489
-periodic,r24,exec:script,4,1543
-point,r03,exec:sh,4,3108
-periodic,r10,cargo:fmt,1,62
-periodic,r05,exec:sh,4,3869
-periodic,r21,check,4,696
-periodic,r03,exec:sh,4,89
-periodic,r01,cargo:fmt,1,40
-point,r03,exec:script,4,111
-point,r04,exec:bash,4,1692
-block,other,exec:script,4,1783
-point,r03,exec:sh,4,229
-periodic,r08,check,4,3708
-periodic,r03,exec:bash,4,2451
-periodic,r25,check,4,617
-periodic,r22,test,4,880
-point,other,exec:bash,4,1691
-periodic,r10,check,4,1769
-point,r05,cargo:fmt,1,83
-periodic,r03,exec:sh,4,1295
-periodic,r26,cargo:update,1,4
-periodic,other,exec:sh,4,6191
-point,r03,exec:script,4,2102
-periodic,r05,build,4,1233
-periodic,r01,exec:bash,4,2810
-periodic,r08,check,4,4897
-periodic,r25,check,4,4
-periodic,r03,exec:bash,4,1538
-periodic,r22,check,4,43
-periodic,r03,build,4,1517
-periodic,r26,cargo:update,1,125
-periodic,r03,exec:sh,4,1994
-periodic,r24,test,4,23
-periodic,r01,exec:bash,4,71
-point,r03,exec:script,4,3242
-periodic,r05,exec:sh,4,2723
-periodic,r08,check,4,1884
-periodic,r03,build,4,2869
-periodic,r03,exec:bash,4,1191
-point,r05,cargo:fmt,1,80
-point,r03,exec:bash,4,5519
-periodic,r03,exec:sh,4,1717
-periodic,r08,check,4,3238
-periodic,r26,check,4,2651
-point,r03,check,4,1338
-point,other,exec:bash,4,1273
-periodic,r10,check,4,1821
-periodic,r08,check,4,3680
-periodic,r24,test,4,28
-point,r03,exec:bash,4,3500
-periodic,r03,exec:bash,4,932
-point,r03,exec:script,4,3907
-periodic,r03,exec:sh,4,2075
-periodic,r05,exec:sh,4,4114
-periodic,r08,check,4,4901
-periodic,r08,check,4,3727
-periodic,r24,cargo:fmt,1,4
-periodic,r26,check,4,3734
-point,other,exec:bash,4,135
-point,r03,exec:script,4,2355
-point,r03,exec:bash,4,2999
-periodic,r03,exec:bash,4,1542
-point,r03,exec:bash,4,1671
-point,r03,check,4,924
-point,other,exec:bash,4,1021
-periodic,r08,check,4,45
-periodic,r03,cargo:install,4,6134
-periodic,r26,cargo:update,1,84
-periodic,r05,exec:sh,4,1685
-periodic,r24,clippy,4,81
-periodic,r08,check,4,3181
-point,other,exec:bash,4,2483
-block,r03,exec:script,4,3560
-point,r03,exec:script,4,3838
-point,other,exec:bash,4,977
-point,r03,exec:bash,4,2493
-periodic,r03,exec:bash,4,1496
-periodic,r24,test,4,168
-point,r03,exec:script,4,4174
-point,r05,exec:bash,4,2568
-periodic,r26,check,4,3639
-periodic,r03,clippy,4,1584
-periodic,r08,check,4,3769
-periodic,r03,exec:bash,4,1894
-point,r27,test,4,563
-point,other,exec:bash,4,3469
-periodic,r08,check,4,2445
-periodic,r10,check,4,1974
-periodic,r14,exec:bash,4,288
-periodic,r03,cargo:fmt,1,59
-block,other,exec:script,4,4171
-periodic,r03,exec:script,4,3080
-periodic,r03,test,4,3710
-point,other,exec:bash,4,1846
-point,r03,exec:bash,4,1717
-periodic,r26,check,4,1875
-periodic,r03,exec:bash,4,2595
-point,r03,exec:bash,4,2574
-periodic,r14,exec:bash,4,356
-block,other,exec:script,4,1828
-point,r27,cargo:install,1,2937
-periodic,r03,cargo:update,1,123
-point,r03,exec:bash,4,5277
-point,other,exec:bash,4,3002
-periodic,r08,test,4,10482
-point,r27,test,4,224
-periodic,r03,exec:bash,4,1628
-point,r03,clippy,4,1320
-point,r03,exec:bash,4,1966
-periodic,r03,exec:bash,4,2900
-point,r03,exec:script,4,3214
-point,r05,cargo:fmt,1,85
-periodic,r08,check,4,3240
-point,r11,clippy,4,2075
-point,r03,exec:bash,4,881
-point,r05,cargo:fmt,1,52
-periodic,r03,exec:bash,4,3468
-point,other,exec:bash,4,4581
-periodic,other,exec:bash,4,388
-point,r27,test,4,205
-periodic,r08,test,4,6402
-point,r11,test,4,4660
-periodic,r05,exec:bash,4,2296
-periodic,r03,exec:script,4,1440
-block,other,exec:script,4,3813
-periodic,r03,test,4,3326
-point,r05,exec:bash,4,2696
-point,r03,exec:bash,4,960
-periodic,r08,check,4,804
-periodic,other,exec:bash,4,336
-point,r03,exec:bash,4,6451
-periodic,r08,check,4,2975
-point,r03,exec:bash,4,5908
-point,r03,exec:bash,4,3727
-periodic,r05,test,4,5909
-periodic,r03,test,4,1609
-point,r05,exec:bash,4,2835
-point,r03,build,4,1435
-block,other,exec:script,4,1161
-point,r04,exec:bash,4,1690
-point,r11,test,4,1495
-periodic,r03,exec:bash,4,4077
-periodic,r08,test,4,5532
-point,r03,cargo:fmt,1,88
-point,r03,clippy,4,1304
-point,other,exec:bash,4,2576
-periodic,r03,exec:bash,4,3433
-point,r11,exec:bash,4,4508
-point,other,exec:script,4,1653
-point,r03,exec:script,4,3163
-periodic,r03,exec:script,4,2535
-point,r11,test,4,4440
-periodic,r03,exec:bash,4,3512
-periodic,r08,check,4,947
-periodic,r10,check,4,1836
-periodic,r05,exec:bash,4,4556
-point,r03,clippy,4,498
-periodic,r03,exec:bash,4,671
-periodic,other,exec:bash,4,4119
-point,r03,exec:script,4,1655
-point,other,exec:bash,4,2257
-periodic,r03,test,4,1593
-point,other,exec:bash,4,2656
-point,r11,clippy,4,2168
-point,r03,exec:script,4,2964
-periodic,r03,exec:bash,4,6734
-periodic,other,exec:bash,4,4007
-point,r04,exec:bash,4,2687
-periodic,r10,cargo:update,1,101
-periodic,r08,test,4,5348
-point,r03,clippy,4,1783
-point,r03,exec:bash,4,8
-periodic,r03,exec:bash,4,1776
-periodic,r05,test,4,110
-periodic,r03,clippy,4,1885
-point,r04,clippy,4,1869
-point,r03,exec:bash,4,2870
-point,r11,clippy,4,2165
-point,other,exec:bash,4,3674
-point,other,exec:bash,4,2554
-point,r05,cargo:fmt,1,83
-point,r03,exec:bash,4,2935
-periodic,r08,check,4,1047
-periodic,r10,check,4,1123
-periodic,r03,exec:bash,4,2038
-point,r04,clippy,4,2083
-point,r11,clippy,4,2099
-periodic,r03,exec:bash,4,2092
-periodic,r26,check,4,2413
-point,r03,exec:bash,4,1654
-point,other,exec:bash,4,3340
-periodic,r03,exec:bash,4,6403
-block,r03,exec:bash,4,6073
-point,r11,clippy,4,1063
-point,r04,exec:bash,4,2038
-point,other,exec:bash,4,1585
-block,other,exec:script,4,3547
-periodic,r03,exec:bash,4,2468
-periodic,r08,check,4,862
-point,other,exec:bash,4,527
-periodic,r03,cargo:fmt,1,59
-periodic,r03,test,4,3661
-periodic,other,exec:bash,4,3358
-point,r11,clippy,4,1102
-periodic,r26,check,4,1886
-periodic,r03,exec:bash,4,1965
-point,other,exec:bash,4,1166
-block,r03,exec:bash,4,361
-periodic,r26,cargo:update,1,23
-periodic,r03,test,4,1926
-point,r04,exec:bash,4,2055
-periodic,other,exec:bash,4,319
-point,r03,exec:script,4,3117
-periodic,r08,check,4,2057
-periodic,r03,test,4,2892
-point,other,exec:bash,4,2952
-point,r11,clippy,4,1110
-periodic,r26,check,4,899
-periodic,r03,test,4,876
-point,r04,exec:bash,4,1135
-periodic,r14,exec:bash,4,320
-periodic,r08,check,4,2035
-point,r11,test,4,4430
-point,r04,exec:bash,4,297
-periodic,r03,test,4,1195
-periodic,r14,exec:bash,4,319
-periodic,r03,test,4,52
-point,other,exec:bash,4,2720
-periodic,r03,exec:bash,4,2362
-periodic,r14,exec:bash,4,318
-periodic,r03,test,4,1581
-point,r03,exec:bash,4,3204
-point,r11,exec:bash,4,2770
-point,r03,exec:bash,4,478
-point,other,exec:bash,4,4376
-periodic,r08,check,4,1439
-periodic,r03,exec:bash,4,1764
-point,other,exec:bash,4,4544
-periodic,other,exec:bash,4,3332
-periodic,r14,exec:bash,4,327
-point,r03,exec:bash,4,1785
-periodic,r03,test,4,3427
-point,other,exec:bash,4,167
-point,other,cargo:install,4,2033
-point,r11,exec:bash,4,1457
-periodic,other,exec:bash,4,5832
-periodic,r03,test,4,1568
-point,r04,exec:bash,4,2282
-periodic,r26,test,4,7782
-point,r03,exec:script,4,3078
-point,r15,exec:bash,4,2302
-point,other,exec:bash,4,8517
-periodic,other,exec:bash,4,313
-periodic,r03,exec:bash,4,4045
-point,r04,exec:bash,4,1914
-periodic,r26,test,4,1588
-point,other,exec:bash,4,3445
-block,r03,exec:bash,4,3592
-point,r03,exec:script,4,2663
-point,other,exec:bash,4,3004
-point,r15,exec:bash,4,249
-periodic,r08,check,4,2755
-point,r03,cargo:fmt,1,89
-point,r03,cargo:fmt,1,89
-periodic,r03,exec:bash,4,2402
-periodic,r03,test,4,3565
-point,other,exec:bash,4,99
-periodic,other,exec:bash,4,1273
-point,r01,exec:bash,4,4866
-point,r03,exec:bash,4,1543
-point,r04,test,4,1652
-periodic,r26,exec:sh,4,735
-point,r15,exec:bash,4,32
-block,r03,exec:script,4,3807
-point,other,exec:bash,4,356
-periodic,r03,test,4,4
-point,r01,exec:bash,4,110
-periodic,r03,exec:bash,4,3490
-periodic,r08,check,4,2864
-point,other,exec:bash,4,2821
-point,r04,test,4,1764
-point,other,exec:bash,4,2946
-periodic,r26,exec:sh,4,1910
-block,r03,exec:bash,4,1889
-periodic,other,exec:bash,4,1802
-point,r03,exec:script,4,3051
-point,r03,exec:bash,4,3524
-point,r15,exec:bash,4,2696
-periodic,r03,test,4,2528
-periodic,r17,test,4,1022
-point,r03,cargo:fmt,1,88
-point,r03,exec:bash,4,824
-block,r03,exec:script,4,2174
-periodic,r18,test,4,1022
-periodic,r03,exec:bash,4,1861
-periodic,other,exec:bash,4,361
-periodic,r28,test,4,3365
-point,r04,exec:bash,4,2954
-periodic,r03,test,4,2990
-point,other,exec:bash,4,2963
-point,r15,exec:bash,4,240
-point,r01,exec:bash,4,6513
-point,other,exec:bash,4,820
-periodic,r08,check,4,2721
-point,r03,exec:bash,4,6085
-block,r03,exec:bash,4,2095
-periodic,r29,exec:bash,4,310
-periodic,r03,exec:bash,4,953
-periodic,r03,clippy,4,1409
-periodic,r03,check,1,722
-point,r04,exec:bash,4,2421
-point,r03,cargo:fmt,1,91
-point,r03,exec:bash,4,6618
-point,other,exec:bash,4,2994
-block,r03,exec:script,4,88
-point,r30,exec:bash,4,376
-point,r11,check,1,1065
-periodic,r08,check,4,3457
-point,other,exec:bash,4,2470
-point,r03,exec:bash,4,3155
-point,r01,exec:bash,4,633
-periodic,r14,exec:bash,4,414
-point,other,exec:bash,4,2540
-block,other,exec:script,4,1729
-point,r04,cargo:run,4,97
-periodic,r03,clippy,4,2068
-periodic,r03,check,1,531
-point,r11,test,1,2382
-periodic,r03,exec:bash,4,1687
-point,r15,exec:bash,4,860
-periodic,r08,check,4,5036
-point,r14,exec:bash,4,1960
-point,r03,exec:bash,4,2844
-periodic,r03,test,4,3740
-block,other,exec:script,4,3656
-point,r03,exec:bash,4,2392
-point,r04,test,4,1428
-point,r27,exec:bash,4,980
-point,r11,test,1,2164
-point,r15,exec:bash,4,965
-point,r03,exec:script,4,3520
-point,r31,exec:bash,4,294
-periodic,r03,exec:bash,4,1952
-periodic,r03,exec:bash,4,961
-point,r03,exec:bash,4,94
-block,other,exec:script,4,2071
-periodic,r08,check,4,4788
-point,r03,exec:bash,4,2453
-point,r11,clippy,1,1252
-point,r04,exec:sh,4,1978
-point,r03,exec:script,4,41
-point,other,exec:bash,4,1259
-periodic,r03,check,1,954
-periodic,r08,check,4,3743
-point,other,exec:bash,4,2746
-periodic,r03,exec:bash,4,1768
-point,r15,cargo:update,1,30
-block,other,exec:script,4,2062
-point,r03,exec:bash,4,1047
-point,r27,exec:bash,4,346
-point,r11,test,1,83
-point,r03,exec:script,4,2420
-point,r04,test,4,2572
-periodic,r03,exec:bash,4,1355
-point,r32,exec:bash,4,618
-periodic,r08,check,4,978
-point,r03,exec:bash,4,986
-point,r03,exec:script,4,3595
-point,other,exec:bash,4,3179
-periodic,r03,exec:bash,4,1516
-point,r04,exec:sh,4,1944
-point,r15,cargo:update,1,35
-periodic,r08,check,4,3014
-point,r03,exec:bash,4,66
-periodic,r03,exec:bash,4,2375
-point,r07,exec:bash,4,1198
-point,r04,exec:sh,4,2057
-periodic,other,exec:bash,4,3340
-point,other,exec:bash,4,2506
-periodic,r03,exec:bash,4,1925
-point,r15,clippy,4,1057
-periodic,r08,check,4,965
-point,r03,exec:bash,4,1714
-point,r03,exec:bash,4,6430
-periodic,other,exec:bash,4,35
-periodic,r03,exec:bash,4,2008
-block,other,exec:bash,4,3598
-point,r04,exec:sh,4,2862
-point,r08,cargo:fmt,1,348
-periodic,r03,exec:bash,4,1730
-point,r27,exec:bash,4,195
-point,r03,exec:bash,4,1832
-point,r15,exec:bash,4,2716
-point,r15,exec:bash,4,2986
-periodic,other,cargo:install,2,2345
-periodic,r03,exec:bash,4,3244
-point,r04,exec:sh,4,2070
-periodic,r03,exec:bash,4,1732
-point,r03,exec:bash,4,1888
-point,r04,exec:bash,4,8168
-point,r15,exec:bash,4,245
-point,r32,exec:bash,4,529
-periodic,other,exec:bash,4,3998
-periodic,other,cargo:install,2,4096
-point,r03,exec:bash,4,701
-periodic,r03,exec:bash,4,1407
-periodic,r03,exec:bash,4,725
-point,r03,exec:bash,4,1045
-periodic,r08,test,4,11507
-point,r03,exec:script,4,4056
-periodic,r03,exec:bash,4,1202
-point,r03,exec:bash,4,869
-point,r03,exec:bash,4,605
-periodic,other,cargo:install,2,4077
-point,other,exec:bash,4,3093
-point,r04,exec:bash,4,2597
-periodic,r08,test,4,13725
-periodic,r03,exec:bash,4,4314
-point,r03,exec:bash,4,6065
-periodic,other,exec:bash,4,3243
-periodic,other,cargo:install,2,22
-periodic,r03,exec:bash,4,6222
-periodic,r03,exec:bash,4,6335
-point,r04,exec:bash,4,1064
-point,r03,exec:bash,4,4749
-point,other,exec:bash,4,1988
-periodic,r03,exec:bash,4,1989
-point,other,exec:bash,4,6273
-point,r05,exec:sh,4,4367
-periodic,other,exec:bash,4,148
-periodic,r08,test,4,11226
-point,r04,exec:sh,4,1981
-periodic,r03,test,4,5297
-periodic,r03,exec:bash,4,2273
-point,r01,exec:bash,4,718
-point,r05,exec:sh,4,5686
-periodic,r03,exec:bash,4,1800
-point,r05,exec:bash,4,4056
-point,r03,exec:bash,4,3961
-point,r05,exec:script,4,2810
-periodic,r14,exec:bash,4,472
-periodic,r03,exec:bash,4,3247
-point,r04,exec:bash,4,2450
-block,r05,exec:script,4,6466
-periodic,r08,test,4,10890
-periodic,r03,exec:bash,4,1253
-periodic,other,cargo:install,1,2472
-periodic,r03,exec:bash,4,6420
-point,r07,exec:bash,4,2069
-block,r05,exec:script,4,6555
-point,r03,exec:bash,4,2135
-point,r05,exec:bash,4,4601
-point,r04,exec:sh,4,2878
-periodic,other,exec:bash,4,393
-point,r05,exec:bash,4,3371
-periodic,r03,exec:bash,4,2527
-point,r04,exec:bash,4,1755
-block,r05,exec:script,4,793
-periodic,r03,exec:bash,4,2471
-point,r05,exec:sh,4,4759
-point,r05,exec:bash,4,590
-block,r05,exec:script,4,3696
-point,r03,exec:bash,4,1504
-point,r03,exec:bash,4,6538
-point,r05,exec:bash,4,2351
-periodic,r08,check,4,3214
-periodic,r03,exec:bash,4,2439
-block,r05,exec:script,4,2285
-point,other,exec:bash,4,4774
-periodic,r03,exec:bash,4,2733
-point,r03,exec:bash,4,1829
-point,r04,exec:bash,4,1461
-point,r05,exec:script,4,6064
-point,r07,exec:bash,4,257
-periodic,other,cargo:install,1,2453
-point,other,exec:bash,4,71
-periodic,r08,check,4,4679
-point,other,exec:bash,4,4956
-block,r05,exec:script,4,2668
-periodic,r03,exec:bash,4,1206
-periodic,r03,exec:bash,4,4498
-periodic,r03,exec:bash,4,2993
-periodic,r05,test,4,2640
-point,r03,exec:bash,4,1595
-point,r04,exec:bash,4,1985
-point,other,exec:bash,4,2755
-point,other,exec:bash,4,986
-periodic,r08,check,4,3828
-point,r04,exec:bash,4,2907
-periodic,other,cargo:install,1,1347
-periodic,r03,exec:bash,4,1809
-block,r05,exec:script,4,2413
+# Finished leases of one build host over 18 hours, oldest first. Repository, package, target and
+# program names are replaced; stopped and killed leases are left out.
+class,repository,jobs,peak_mb,command
+point,r1,4,5987,s1
+point,r1,4,1322,bash s1
+point,r2,4,1962,s2
+point,other,4,1026,bash s1
+periodic,r3,4,2894,bash s3
+point,r4,4,2886,bash s1
+point,r5,4,2381,s4
+point,r5,4,3881,bash s5
+point,r6,4,212,sh s6
+block,other,4,3229,s7
+point,r3,4,3158,s8
+point,r7,4,506,sh s9
+point,r3,4,2658,cargo build --bin t1
+point,other,4,6202,bash s10
+point,r1,4,404,s11
+periodic,other,4,645,s12
+point,r5,4,6768,bash s13
+periodic,other,4,4094,s14
+periodic,other,4,5911,bash -c
+periodic,r8,4,3333,cargo test -p p1 --test t2
+point,r9,4,4417,bash s15
+point,other,4,2710,bash -c
+point,r2,4,2260,s16
+point,r1,4,2228,bash s1
+point,r4,4,1873,s1
+point,other,4,444,s1
+point,r5,4,1236,bash s17
+periodic,r3,4,1359,bash s18
+periodic,r10,4,3981,sh -c
+point,r11,4,1038,bash s19
+periodic,r12,4,11104,sh -c
+point,r1,4,2316,s11
+periodic,r8,4,3766,cargo test -p p2 --bin t3
+point,r3,4,681,cargo build --bin t1
+periodic,r8,4,3084,cargo test -p p1 --test t2
+point,r6,4,285,sh s20
+point,r2,4,164,s21
+point,other,4,4837,bash s22
+point,r5,4,1022,bash s23
+point,r11,4,876,s1
+point,r1,4,617,bash s1
+periodic,r10,4,5009,cargo test -p p3 --test t4
+periodic,r5,4,4650,bash s5
+point,r13,4,2005,bash s24
+point,r3,4,1730,cargo build --bin t1
+periodic,r8,4,8104,cargo test -p p1 --test t2 --test t5
+point,r2,4,188,s21
+point,r5,1,78,cargo fmt
+point,other,4,2635,bash s25
+point,r5,1,76,cargo fmt --all
+point,other,4,4564,bash s22
+point,r4,4,2765,bash s1
+point,other,4,2157,bash s26
+point,r3,4,4557,bash s27
+periodic,r8,4,5617,cargo test -p p2 --bin t3
+point,r1,4,6301,bash s1
+point,r3,4,5961,s28
+periodic,r8,4,7758,cargo test -p p1 --test t2 --test t5
+periodic,r3,4,2084,s29
+point,r2,4,2308,s30
+block,other,4,4429,bash s31
+point,r5,4,2542,bash s17
+periodic,r5,4,5979,bash s32
+point,r4,4,3251,bash s33
+point,r4,4,2004,s1
+periodic,r12,4,11254,sh -c
+periodic,r14,4,2081,bash s34
+point,other,4,4552,bash s35
+point,r3,4,1081,bash s1
+point,r3,4,1848,bash s1
+point,r15,4,2705,bash s36
+point,r5,1,79,cargo fmt --all
+block,other,4,1955,bash s37
+periodic,r10,4,10862,cargo test -p p3 --test t4
+point,r3,4,3241,bash s1
+point,r3,4,2515,bash s24
+point,other,4,941,s38
+point,other,4,3419,bash s39
+point,r3,4,5178,bash s1
+periodic,r8,4,6265,cargo test -p p1 -p p2 --test t6 --test t5 --test t7 --test t2 --bin t3
+point,r2,4,2317,s40
+point,r9,4,4246,bash s41
+periodic,r10,4,8692,cargo test -p p3 --test t4
+point,other,4,4332,bash s42
+point,other,4,2319,s43
+periodic,r8,4,8388,cargo test -p p1 --test t6 --test t5 --test t2 --test t7
+point,r3,4,2467,bash s1
+point,r3,4,3959,bash s27
+periodic,r8,4,6089,cargo test -p p2 --bin t3 --test t8
+periodic,r12,4,10886,sh -c
+periodic,r10,4,10555,sh -c
+point,r3,4,1976,bash s1
+periodic,r8,4,5052,cargo test -p p1 --lib
+periodic,r3,4,6565,s29
+point,r3,4,152,bash s1
+point,r3,1,81,cargo fmt --all
+periodic,r8,4,3282,cargo test -p p2 --bin t3 --test t8
+point,other,4,2313,s44
+point,other,4,983,s44
+point,r3,4,2575,bash s1
+point,r12,1,133,cargo fmt --all
+point,r12,1,300,cargo fmt --all
+point,r12,1,209,cargo fmt --all
+point,r12,1,333,cargo fmt --all
+periodic,r3,4,2402,bash -c
+point,r2,4,676,cargo clippy -p p4 --test t9
+point,r3,4,2754,cargo test -p p5 --test t10
+point,other,4,3918,bash s45
+periodic,r12,4,5982,cargo test --test t11
+periodic,r5,4,2597,bash s46
+periodic,r10,4,11625,cargo test -p p3 --test t4
+periodic,r12,4,5673,cargo check --workspace --all-targets
+periodic,r12,4,2322,cargo test -p p6 --lib
+point,r3,4,2447,bash s1
+periodic,r3,4,2620,bash -c
+point,r3,4,115,cargo test -p p5 --test t10
+periodic,r10,4,5099,cargo test -p p3 --test t4
+point,r3,4,2761,bash s1
+point,r4,4,2921,bash s47
+point,r10,1,856,cargo fmt --all
+point,r4,4,1684,s48
+periodic,r12,4,339,cargo test -p p7 --lib
+point,r3,4,118,cargo test -p p5 --test t10
+periodic,r12,4,6234,cargo test -p p8
+periodic,r3,4,2764,s29
+point,r14,4,36,bash s49
+periodic,r10,4,3049,cargo check --workspace --all-targets
+periodic,r5,4,6389,bash s46
+point,other,4,5299,bash s27
+periodic,r12,4,1871,cargo check --workspace --all-targets
+periodic,r12,4,2090,cargo clippy -p p9 -p p8 --lib --test t11
+periodic,r12,4,34,cargo test -p p6 --lib
+point,r4,4,1901,s1
+periodic,r12,4,277,cargo test --test t11
+point,r3,4,1661,bash s1
+point,other,4,360,bash s8
+point,other,4,476,bash s50
+point,r3,4,2189,bash -c
+point,r5,1,80,cargo fmt --all
+point,r5,1,61,cargo fetch
+point,r5,4,6174,s49
+point,r3,4,2723,bash s1
+periodic,r12,4,4572,cargo check --workspace --all-targets
+point,other,4,6753,bash s51
+point,r5,4,115,s52
+point,r3,4,2598,bash s1
+periodic,r12,4,7128,cargo test -p p10 -p p11 -p p12 -p p8 --lib
+point,r3,4,4399,bash s1
+point,r3,4,1930,bash s1
+point,other,4,2761,bash s53
+periodic,r3,4,2497,bash s54
+point,r3,1,86,cargo update -p p13
+periodic,r10,4,9888,cargo test -p p14 --test t12
+periodic,r12,4,297,cargo test -p p7 --lib
+point,r3,4,2225,bash s55
+periodic,r3,4,4201,bash s54
+block,r5,4,5023,bash s56
+point,other,4,2630,bash s57
+point,r5,4,5853,s58
+periodic,r10,4,9920,cargo test -p p3 --test t4
+point,r3,4,3701,bash s1
+point,r16,4,163,bash s59
+periodic,r3,4,1444,bash s54
+periodic,r10,4,602,cargo test -p p3 --test t4
+periodic,r10,1,1097,s60
+point,r3,4,5715,bash s1
+periodic,r12,4,6263,cargo test -p p11 --lib
+point,r16,4,466,bash s61
+periodic,r3,4,1953,bash s54
+periodic,r10,4,737,cargo test -p p3 --test t4
+point,r3,1,82,cargo fmt
+block,r5,4,4223,bash s62
+point,r12,1,137,cargo fmt --all
+point,other,4,3823,bash s27
+periodic,r10,4,2370,cargo test -p p3 --test t4
+point,r3,4,3134,s63
+point,r3,4,2497,bash s1
+point,r11,4,597,bash s49
+block,other,4,3986,bash s64
+periodic,r12,4,3002,cargo test -p p11 --lib
+point,r3,4,3006,bash s1
+point,r3,4,4171,bash s1
+periodic,r10,4,9014,cargo test -p p14 --test t12
+point,r5,4,2863,s58
+periodic,r3,4,4153,bash s54
+point,r3,1,82,cargo fmt
+point,r5,4,1809,bash s65
+point,other,4,1582,s66
+point,r5,4,6087,bash s67
+point,r11,4,605,bash s68
+point,r3,4,5794,bash s1
+periodic,r10,4,10474,cargo test -p p3 --test t4
+point,other,4,1406,bash s69
+point,other,4,1638,s66
+point,r11,4,352,bash s70
+point,r3,4,2356,sh s71
+periodic,r10,4,2647,cargo test -p p3 --test t4
+periodic,r12,4,11331,cargo test -p p12 --lib
+point,other,4,1162,bash s72
+point,r4,4,2815,sh s5
+periodic,r12,4,4823,cargo check --workspace --all-targets
+point,other,4,2290,s66
+point,r5,4,2088,s66
+point,r3,4,1940,bash s1
+point,r3,4,3001,bash s73
+point,r3,4,4054,bash s1
+periodic,r3,4,4185,bash s54
+periodic,r10,4,9288,cargo test -p p3 --test t4
+point,r3,4,3378,s74
+point,other,4,1874,s66
+point,r3,4,2958,bash s1
+point,r3,4,1976,bash s1
+point,r3,4,2212,s75
+point,r3,4,8218,sh s3
+point,other,4,627,s66
+point,r5,4,6220,bash s5
+periodic,r3,4,1845,bash s54
+point,r3,4,87,bash s1
+block,r5,4,1690,bash s1
+point,other,4,3445,bash s1
+point,other,4,537,bash s76
+point,r3,1,82,cargo fmt
+point,r3,4,801,s75
+point,other,4,669,bash s77
+periodic,r3,4,1845,bash s54
+point,r3,1,82,cargo fmt
+point,r5,4,4120,bash s5
+point,r4,4,3273,sh s5
+point,r3,4,1777,sh s18
+point,r3,4,3077,bash s1
+point,other,4,3399,bash s1
+point,r3,4,1077,s75
+point,other,4,281,bash s78
+periodic,r12,4,11499,cargo test -p p12 -p p15 -p p9 -p p16 -p p17 -p p18 -p p19 -p p20 -p p21 -p p7 -p p22 -p p11 -p p10 -p p6 -p p8 --lib
+point,other,4,2507,bash s79
+point,r3,4,88,bash s1
+point,r3,4,1401,s75
+periodic,r12,4,5854,cargo test -p p7 -p p11 --lib
+point,r4,4,3055,sh s5
+point,r3,4,2026,bash s1
+point,other,4,3684,s58
+point,r3,4,2328,bash -c
+point,other,4,2905,bash s80
+point,r3,4,152,bash -c
+point,r6,4,335,cargo test --test t13
+point,r3,4,6548,bash s1
+point,other,4,3621,s81
+point,r5,4,3343,bash s82
+block,r5,4,6307,bash s1
+point,r3,4,2938,bash s83
+point,r1,4,6228,s84
+point,r5,4,2945,bash s5
+point,r3,4,3094,bash -c
+point,other,4,3133,bash s80
+point,r1,4,462,bash s85
+point,r6,4,653,sh -c
+point,r5,4,5022,bash s86
+point,r3,4,6238,bash s1
+point,other,4,3475,s81
+periodic,other,4,1981,bash s49
+block,r5,4,2818,bash s1
+point,r3,4,3487,bash s83
+point,r3,4,4139,bash s87
+point,r1,4,597,bash s88
+point,r4,4,4442,bash s1
+point,r5,4,1883,bash s89
+point,r3,4,3112,s74
+point,r5,4,1658,bash s5
+block,r5,4,2003,bash s90
+point,r3,4,6172,bash s1
+point,other,4,1547,bash s88
+point,r5,1,82,cargo fmt --all
+point,r3,4,1720,bash s87
+block,r5,4,1835,bash s1
+point,r5,1,81,cargo fmt --all
+periodic,other,4,2499,bash s52
+point,r5,4,2880,s81
+point,r3,4,1838,bash s1
+point,r3,4,7646,bash s26
+point,other,4,433,cargo test --test t14 --test t15 --test t16
+point,other,4,2884,bash s91
+block,r5,4,1987,bash s90
+periodic,r10,4,3566,cargo test -p p3 --test t4
+point,r5,4,1710,s81
+periodic,other,4,91,bash s54
+point,r3,1,86,cargo fmt
+point,r3,4,3447,bash s1
+point,r4,4,3538,sh s92
+point,r3,4,2716,bash s93
+point,r5,4,4922,bash s5
+point,other,4,3375,bash s1
+point,r3,4,2025,bash s87
+point,r1,4,341,bash s84
+point,r4,4,1715,sh s94
+point,r3,4,3233,bash s1
+point,r3,4,717,bash s26
+point,r4,4,1977,sh s94
+periodic,r10,4,11446,sh -c
+point,other,4,4688,bash s1
+point,r5,4,4221,s95
+point,r3,4,3280,bash s1
+point,r3,4,740,bash s6
+point,other,4,1707,s81
+point,r5,4,1823,s96
+point,other,4,4451,bash s97
+periodic,r10,4,54,cargo test -p p23 --test t11
+point,other,4,368,bash s98
+point,other,4,1383,bash s1
+periodic,other,4,1940,bash s52
+point,other,4,2114,bash s99
+point,r5,4,4597,bash s5
+point,r3,4,6619,bash s100
+point,r5,4,2581,bash s101
+point,r5,4,2122,s102
+point,other,4,2160,sh s103
+point,r4,4,1794,bash s20
+point,r3,4,2877,bash s104
+point,r3,4,2987,bash s100
+periodic,r10,4,10376,cargo test -p p23 --test t11
+point,r11,4,897,s105
+point,r3,4,778,bash s104
+point,r3,1,86,cargo fmt --all
+point,other,4,2374,bash s1
+periodic,other,4,823,bash s54
+point,r5,4,2542,bash s5
+periodic,r10,4,2752,cargo test -p p23 --test t17
+point,r3,4,1695,bash s104
+point,other,4,2353,bash s106
+point,r5,4,2554,s81
+periodic,r3,4,1836,bash s54
+point,r4,4,2362,s8
+point,other,4,1703,bash s1
+point,r3,4,5730,bash s1
+point,r5,1,248,cargo update -p p24 -p p25
+point,r5,4,3204,s107
+periodic,r17,4,724,cargo check --workspace --all-targets
+point,r5,4,3496,bash s108
+periodic,r8,4,96,cargo test -p p26
+point,r3,4,5220,bash s100
+point,r3,4,1065,bash s1
+periodic,r10,4,10401,cargo test -p p23 -p p14 --test t17 --test t12
+point,r3,1,88,cargo fmt
+point,r3,1,86,cargo fmt --all
+periodic,r3,4,801,bash s54
+point,r5,4,490,s109
+point,r5,4,3282,s81
+periodic,r8,4,22,cargo test
+periodic,r10,4,4810,cargo check --workspace --all-targets
+point,r3,4,441,bash s100
+periodic,r10,4,2670,cargo check --workspace --all-targets
+point,r5,4,73,s81
+point,r3,4,883,bash s110
+periodic,r8,4,4,cargo test -p p27
+point,r4,4,2357,s8
+periodic,r3,4,2023,bash s54
+point,r3,4,1705,bash s100
+periodic,r8,4,195,cargo test -p p26
+periodic,r10,4,2818,cargo check --workspace --all-targets
+periodic,r17,4,1965,cargo test -p p28 --test t18 --test t19 --test t20 --test t21 --test t22 --test t23 --test t24 --test t25 --test t26 --test t27 --test t28 --test t29 --test t30 --test t31 --test t32 --test t33 --test t34 --test t35 --test t36
+periodic,r10,4,5151,cargo check --workspace --all-targets
+periodic,r17,4,1131,cargo test -p p28 --test t20 --test t21 --test t18 --test t23 --test t30
+point,r5,4,5156,bash s111
+point,r3,4,1549,cargo check --workspace --all-targets
+point,r3,4,1567,bash s1
+point,r5,4,2784,s81
+point,r3,4,4605,bash s1
+point,r3,1,89,cargo fmt
+point,r3,4,2396,bash s100
+periodic,r18,1,48,cargo update -p p28
+periodic,r10,4,8636,cargo test -p p14 --test t11
+point,r3,4,3632,bash s112
+point,r5,1,78,cargo fmt --all
+point,r5,1,82,cargo fmt --all
+point,r4,4,2189,s8
+periodic,r8,4,6010,cargo test -p p1 --test t37 --test t38
+point,r5,4,3590,bash s113
+point,r3,4,8,bash -c
+periodic,r18,4,1159,cargo check --workspace --all-targets
+periodic,r10,4,5379,cargo test -p p3 --test t39
+point,r10,1,161,cargo fmt -p p3 -p p29
+block,other,4,6333,bash s114
+periodic,r8,4,7302,cargo test -p p1 --test t40 --test t6 --test t5 --test t2
+point,r10,1,248,cargo fmt -p p3 -p p29
+point,r3,4,2033,bash -c
+periodic,r18,4,1206,cargo test --lib --test t36
+point,r3,4,6665,bash s1
+periodic,r8,4,3860,cargo test -p p1 --lib
+point,other,4,2636,s115
+periodic,r10,4,4859,cargo test -p p3 --test t39
+point,r3,4,895,bash s1
+point,other,4,4580,bash s116
+point,r5,4,3415,bash s117
+must-fix,r5,4,2749,cargo test -p p30 -p p31 -p p32 -p p33 --test t10
+block,other,4,6655,bash s5
+point,r3,4,1859,bash s118
+periodic,r8,4,5929,cargo test -p p2 --test t41
+point,r5,1,82,cargo fmt --all
+periodic,r11,4,22,cargo test -p p34 --test t42 --test t43 --test t44
+must-fix,r5,4,6320,cargo test -p p30 -p p31 -p p32 -p p33 --test t10
+periodic,r10,4,4703,cargo test -p p14 --test t11
+point,r3,4,1979,bash s118
+point,r4,4,2662,cargo test --bin t45 --test t46 --test t47 --test t48 --test t49
+periodic,r10,4,2110,cargo check --workspace --all-targets
+point,r3,4,6620,bash s49
+block,other,4,1566,bash s114
+periodic,r11,4,923,cargo test -p p35 --test t42 --test t43 --test t44 --test t50 --test t51
+periodic,r8,4,2796,cargo clippy -p p1 -p p2 -p p26 --test t37 --test t41 --test t52
+point,r10,1,55,cargo update -p p36
+periodic,r10,4,3231,cargo test -p p3 --test t39
+block,other,4,1032,bash s5
+periodic,r8,4,422,cargo clippy -p p1 -p p2 -p p26 --test t37 --test t41 --test t52
+point,r4,4,1009,cargo test --test t49
+periodic,r11,4,106,cargo test -p p35 --test t42 --test t43 --test t44 --test t50 --test t51
+point,r10,1,249,cargo fmt -p p3
+point,r5,1,82,cargo fmt --all
+periodic,r10,4,1759,cargo check --workspace --all-targets
+point,r5,1,83,cargo fmt
+point,r3,4,3062,bash s52
+point,r4,4,1652,cargo test --test t49
+periodic,r8,4,193,cargo clippy -p p26 --all-targets
+periodic,r11,4,445,cargo test -p p35 --test t42 --test t43 --test t44 --test t50 --test t51
+point,r9,4,3025,bash s119
+periodic,r10,4,3220,cargo test -p p14 --test t11
+block,other,4,3197,bash s114
+periodic,r10,4,3052,cargo check --workspace --all-targets
+point,r4,4,1710,cargo test --test t49
+periodic,r5,4,2836,cargo test -p p33 -p p31 -p p32 --test t10 --lib --bins
+point,r10,1,38,cargo update -p p37
+point,r3,1,87,cargo fmt --all
+point,r5,1,83,cargo fmt
+periodic,r11,4,1149,cargo test --workspace
+point,r1,4,366,bash s98
+block,other,4,3360,bash s5
+periodic,r10,4,4044,cargo test -p p14 --test t11
+point,r3,4,4310,bash s1
+block,r3,4,1197,bash s120
+periodic,r10,4,4530,cargo test -p p3 --test t39
+point,r9,4,4629,bash s121
+point,r5,1,79,cargo fmt --all
+periodic,r5,4,3979,cargo test -p p33 -p p31 -p p32 --test t10 --lib --bins
+periodic,r10,4,3059,cargo check --workspace --all-targets
+point,r4,4,1668,cargo build --bin t45
+point,r5,1,83,cargo fmt --all
+point,r10,1,167,cargo fmt -p p3
+point,r9,4,9,bash s122
+point,r4,4,2855,bash -c
+block,r3,4,1226,bash s120
+point,r3,4,1468,bash s123
+periodic,r11,4,752,cargo test --workspace
+periodic,r8,2,8245,cargo test -p p1 --test t37 --test t38
+block,other,4,1708,bash s5
+point,r3,1,87,cargo fmt --all
+point,r3,4,3464,bash s124
+periodic,r10,4,1290,cargo test -p p38 --lib
+point,r4,4,2767,bash -c
+point,other,4,2369,bash s1
+point,r3,4,4659,bash s125
+point,r3,4,90,bash s77
+periodic,r5,4,2658,cargo test -p p31 -p p33 --test t10
+point,r3,4,485,bash s126
+periodic,r11,4,73,cargo test -p p35 --test t42
+point,r3,4,574,bash s124
+point,r9,4,2677,bash s122
+point,r11,1,43,cargo fmt --all
+periodic,r5,4,86,bash -c
+periodic,r10,4,1294,cargo check --workspace --all-targets
+periodic,r11,4,831,cargo clippy --workspace --all-targets
+periodic,r8,2,5981,cargo test -p p2 -p p26 --test t41 --test t52
+periodic,r10,4,1427,cargo check --workspace --all-targets
+point,r3,4,648,bash s77
+periodic,r8,2,4914,cargo test -p p2 --bin t3
+point,r4,4,2063,s8
+periodic,r11,4,216,cargo doc -p p24 -p p25
+periodic,r10,4,1367,cargo check --workspace --all-targets
+periodic,r8,2,34,cargo test -p p2 -p p26 -p p39 --bins --test t52
+block,other,4,4836,bash s5
+periodic,r5,4,4332,bash -c
+point,r4,4,1704,bash s127
+point,r5,1,84,cargo fmt --all
+periodic,r11,4,775,cargo clippy --workspace --all-targets
+point,r3,4,2055,bash s1
+periodic,r10,4,2128,cargo test -p p3 --test t39
+periodic,r10,4,3101,cargo check --workspace --all-targets
+periodic,r8,2,225,cargo test -p p2 -p p26 -p p39 --bin t3 --test t52 --test t53
+point,r1,4,6467,bash s128
+periodic,r11,4,1121,cargo test --workspace
+periodic,r5,4,2735,bash -c
+point,other,4,25,bash s77
+point,r3,4,1426,bash s129
+periodic,r5,4,1823,bash -c
+periodic,r10,4,1777,cargo check -p p23
+periodic,r3,1,800,cargo check --workspace --all-targets
+point,r4,4,2248,sh s92
+periodic,r10,4,1711,cargo check -p p23
+periodic,r10,4,6498,cargo test -p p40 -p p23 --lib
+periodic,r3,4,1734,s1
+point,r4,4,1643,sh s130
+periodic,r10,4,1938,cargo check -p p29 --lib
+periodic,r3,4,2879,bash s131
+periodic,r3,1,678,cargo check --workspace --all-targets
+periodic,r3,4,379,bash s1
+periodic,r3,4,156,s1
+periodic,r5,4,3371,bash -c
+periodic,r10,4,1828,cargo check -p p23
+point,r4,4,1714,sh s132
+point,other,4,5790,bash s126
+periodic,r19,4,624,cargo check --workspace --all-targets
+point,r3,4,3199,bash s1
+block,other,4,2620,bash s5
+periodic,r3,1,477,cargo check --workspace --all-targets
+point,r3,4,2074,bash s133
+periodic,r5,4,2904,bash -c
+point,other,4,3944,bash s77
+point,other,4,261,cargo build --bin t1
+periodic,r10,4,6193,cargo test -p p40 --lib
+periodic,other,4,1885,bash s1
+periodic,r3,4,2289,s1
+periodic,other,4,3588,bash s1
+periodic,r8,1,142,cargo update -p p38 -p p9 -p p41 -p p36 -p p42 -p p43 -p p44
+periodic,r19,4,772,cargo check --workspace --all-targets
+periodic,r3,4,1872,bash s134
+point,r3,4,2219,bash s135
+periodic,r5,4,1839,bash -c
+point,r3,4,2969,bash s124
+periodic,other,4,2635,bash s1
+periodic,r10,4,1950,cargo check -p p38 -p p45 -p p40 -p p46 -p p47 -p p48 -p p49 -p p50 -p p23 -p p51 -p p52 -p p53 -p p54 -p p55 -p p56 -p p57 -p p58 --all-targets
+periodic,r3,1,505,cargo check --workspace --all-targets
+periodic,r20,4,424,cargo check --workspace --all-targets
+periodic,r21,4,834,cargo check --workspace --all-targets
+periodic,other,4,7608,cargo test -p p59 --lib
+periodic,r10,4,4681,cargo test -p p14 --test t11
+point,other,4,2013,cargo build --bin t1
+point,r3,4,1912,bash s136
+point,r3,4,2493,bash s124
+periodic,r3,4,1432,s1
+periodic,r8,4,2390,cargo check --workspace --all-targets
+point,r3,4,240,cargo check --workspace --all-targets
+periodic,r3,4,1257,bash s134
+point,other,4,3037,bash s137
+periodic,other,4,465,bash s1
+periodic,r3,1,639,cargo check --workspace --all-targets
+periodic,r5,4,6608,cargo test -p p31 -p p33 -p p60 -p p61 -p p62
+periodic,r21,4,8,cargo check --workspace --all-targets
+periodic,r10,4,5084,cargo check --workspace --all-targets
+periodic,r10,4,1785,cargo check -p p3 --lib
+periodic,r5,4,26,cargo test -p p31 --test t10
+periodic,r8,1,129,cargo update -p p38
+periodic,r3,4,1966,bash s138
+periodic,r21,4,764,cargo check --workspace --all-targets
+periodic,r20,4,471,cargo check --workspace --all-targets
+periodic,r3,4,675,bash s134
+periodic,r10,4,2185,cargo check -p p63 -p p64 -p p65
+periodic,r1,4,388,bash s1
+periodic,r5,4,118,cargo test -p p31 --test t10
+periodic,r20,4,17,cargo check --workspace --all-targets
+point,r4,4,1905,sh s139
+periodic,r10,4,1849,cargo check -p p38 -p p46 -p p47 -p p48 -p p49 -p p50 --all-targets
+periodic,r3,4,1029,cargo clippy --workspace --all-targets
+periodic,r8,4,1945,cargo check --workspace --all-targets
+periodic,r10,4,82,cargo check -p p45 -p p40 -p p23
+point,r4,4,1729,sh s139
+periodic,r5,4,32,sh s140
+periodic,other,4,1549,bash s141
+periodic,r3,4,992,cargo clippy --workspace --all-targets
+periodic,r3,4,2015,s1
+periodic,r21,4,1432,cargo test --test t54
+periodic,r22,4,639,cargo check --workspace --all-targets
+periodic,r23,4,945,cargo check --workspace --all-targets
+periodic,r3,4,1724,bash s7
+block,other,4,3736,s114
+point,other,4,2485,bash s133
+point,r3,1,59,cargo fmt
+periodic,r3,4,1985,bash s142
+periodic,r10,4,1875,cargo check -p p64 -p p66 -p p65 -p p29
+block,other,4,208,bash s5
+point,r3,4,599,cargo check --workspace --all-targets
+periodic,r3,4,1379,cargo clippy --workspace --all-targets
+periodic,r5,4,3258,sh s140
+point,r3,1,87,cargo fmt --all
+periodic,r8,4,3757,cargo check --workspace --all-targets
+periodic,r21,4,578,cargo test --test t54
+periodic,r23,4,23,cargo check --workspace --all-targets
+periodic,r10,4,4318,cargo check -p p45 -p p40 -p p23 -p p51 -p p52 -p p53 -p p54 -p p55 -p p56 -p p57 -p p58 --all-targets
+point,r3,4,6489,bash -c
+periodic,r24,4,1543,s143
+point,r3,4,3108,sh s144
+periodic,r8,1,62,cargo fmt --all
+periodic,r5,4,3869,sh s140
+periodic,r21,4,696,cargo check --workspace --all-targets
+periodic,r3,4,89,sh -c
+periodic,r1,1,40,cargo fmt --all
+point,r3,4,111,bash -c
+point,r4,4,1692,bash s7
+block,other,4,1783,s145
+point,r3,4,229,sh s146
+periodic,r10,4,3708,cargo check -p p67 --all-targets
+periodic,r3,4,2451,bash s134
+periodic,r25,4,617,cargo check --workspace --all-targets
+periodic,r22,4,880,cargo test -p p68 --test t55
+point,other,4,1691,bash s147
+periodic,r8,4,1769,cargo check --workspace --all-targets
+point,r5,1,83,cargo fmt --all
+periodic,r3,4,1295,sh -c
+periodic,r26,1,4,cargo update -p p1 -p p38 -p p9 -p p41 -p p69 -p p42 -p p43 -p p44
+periodic,other,4,6191,sh s148
+point,r3,4,2102,bash -c
+periodic,r5,4,1233,cargo build -p p31
+periodic,r1,4,2810,bash s149
+periodic,r10,4,4897,cargo check -p p45 -p p40 -p p23 -p p51 -p p52 -p p53 -p p54 -p p55 -p p56 -p p57 -p p58 --all-targets
+periodic,r25,4,4,cargo check --workspace --all-targets
+periodic,r3,4,1538,bash s134
+periodic,r22,4,43,cargo check --workspace --all-targets
+periodic,r3,4,1517,cargo build --bin t1
+periodic,r26,1,125,cargo update -p p1 -p p38 -p p9 -p p41 -p p36 -p p42 -p p43 -p p44
+periodic,r3,4,1994,sh -c
+periodic,r24,4,23,cargo test --test t56
+periodic,r1,4,71,bash s49
+point,r3,4,3242,bash -c
+periodic,r5,4,2723,sh s150
+periodic,r10,4,1884,cargo check -p p3 -p p70 --all-targets
+periodic,r3,4,2869,cargo build --bin t1
+periodic,r3,4,1191,bash s151
+point,r5,1,80,cargo fmt --all
+point,r3,4,5519,bash s136
+periodic,r3,4,1717,sh -c
+periodic,r10,4,3238,cargo check --workspace --all-targets
+periodic,r26,4,2651,cargo check --workspace --all-targets
+point,r3,4,1338,cargo check --workspace --all-targets
+point,other,4,1273,bash s152
+periodic,r8,4,1821,cargo check --workspace --all-targets
+periodic,r10,4,3680,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+periodic,r24,4,28,cargo test --test t56
+point,r3,4,3500,bash s126
+periodic,r3,4,932,bash s151
+point,r3,4,3907,bash s1
+periodic,r3,4,2075,sh -c
+periodic,r5,4,4114,sh s136
+periodic,r10,4,4901,cargo check --workspace --all-targets
+periodic,r10,4,3727,cargo check -p p45 -p p40 -p p23 -p p53 --all-targets
+periodic,r24,1,4,cargo fmt --all
+periodic,r26,4,3734,cargo check --workspace --all-targets
+point,other,4,135,bash s153
+point,r3,4,2355,bash s154
+periodic,r3,4,1542,bash s151
+point,r3,4,1671,bash s8
+point,r3,4,924,cargo check --workspace --all-targets
+point,other,4,1021,bash s155
+periodic,r10,4,45,cargo check --workspace --all-targets
+periodic,r3,4,6134,cargo install --bin t57
+periodic,r26,1,84,cargo update -p p76 -p p77 -p p78 -p p79 -p p80 -p p81
+periodic,r5,4,1685,sh s136
+periodic,r24,4,81,cargo clippy --all-targets
+periodic,r10,4,3181,cargo check -p p45 -p p40 -p p23 -p p53 -p p52 -p p55 -p p58 --all-targets
+point,other,4,2483,bash s7
+block,r3,4,3560,s114
+point,r3,4,3838,bash s1
+point,other,4,977,bash s156
+point,r3,4,2493,bash s1
+periodic,r3,4,1496,bash s157
+periodic,r24,4,168,cargo test
+point,r3,4,4174,bash s1
+periodic,r26,4,3639,cargo check --workspace --all-targets
+periodic,r3,4,1584,cargo clippy --workspace --all-targets
+periodic,r10,4,3769,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+periodic,r3,4,1894,bash s134
+point,r27,4,563,cargo test
+point,other,4,3469,bash s158
+periodic,r10,4,2445,cargo check -p p23 -p p53 -p p58 --all-targets
+periodic,r8,4,1974,cargo check --workspace --all-targets
+periodic,r14,4,288,bash s49
+periodic,r3,1,59,cargo fmt --all
+block,other,4,4171,s17
+periodic,r3,4,3080,cargo test --test t58
+periodic,r3,4,3710,cargo test --workspace
+point,other,4,1846,bash s159
+point,r3,4,1717,bash s160
+periodic,r26,4,1875,cargo check --workspace --all-targets
+periodic,r3,4,2595,bash s134
+point,r3,4,2574,bash s161
+periodic,r14,4,356,bash s5
+block,other,4,1828,s162
+point,r27,1,2937,cargo install
+periodic,r3,1,123,cargo update -p p30 -p p25
+point,r3,4,5277,bash s136
+point,other,4,3002,bash s163
+periodic,r10,4,10482,cargo test -p p23 --lib --test t17
+point,r27,4,224,cargo test
+periodic,r3,4,1628,bash -c
+point,r3,4,1320,cargo clippy --workspace --all-targets
+point,r3,4,1966,bash s164
+periodic,r3,4,2900,bash s1
+point,r3,4,3214,bash s1
+point,r5,1,85,cargo fmt --all
+periodic,r10,4,3240,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+point,r9,4,2075,cargo clippy --all-targets
+point,r3,4,881,bash s165
+point,r5,1,52,cargo fmt --all
+periodic,r3,4,3468,bash -c
+point,other,4,4581,bash s8
+periodic,other,4,388,bash s166
+point,r27,4,205,cargo test --test t59
+periodic,r10,4,6402,cargo test -p p23 --lib --test t17
+point,r9,4,4660,cargo test --lib --test t11 --test t60
+periodic,r5,4,2296,bash -c
+periodic,r3,4,1440,cargo test --test t58
+block,other,4,3813,s167
+periodic,r3,4,3326,cargo test -p p5 --test t10
+point,r5,4,2696,bash s17
+point,r3,4,960,bash s168
+periodic,r10,4,804,cargo check --workspace --all-targets
+periodic,other,4,336,bash s166
+point,r3,4,6451,bash s169
+periodic,r10,4,2975,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+point,r3,4,5908,bash s170
+point,r3,4,3727,bash s136
+periodic,r5,4,5909,cargo test -p p82 -p p31 -p p30 -p p83 -p p84
+periodic,r3,4,1609,cargo test -p p5 --test t10
+point,r5,4,2835,bash s17
+point,r3,4,1435,cargo build -p p5 --bin t1 --bin t61
+block,other,4,1161,s162
+point,r4,4,1690,bash s165
+point,r9,4,1495,cargo test --test t11
+periodic,r3,4,4077,bash s171
+periodic,r10,4,5532,cargo test -p p23 --lib --test t17
+point,r3,1,88,cargo fmt
+point,r3,4,1304,cargo clippy --workspace --all-targets
+point,other,4,2576,bash s172
+periodic,r3,4,3433,bash -c
+point,r9,4,4508,bash s7
+point,other,4,1653,s173
+point,r3,4,3163,bash s1
+periodic,r3,4,2535,cargo test --test t58
+point,r9,4,4440,cargo test --lib --test t11 --test t60
+periodic,r3,4,3512,bash s151
+periodic,r10,4,947,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+periodic,r8,4,1836,cargo check --workspace --all-targets
+periodic,r5,4,4556,bash -c
+point,r3,4,498,cargo clippy --workspace --all-targets
+periodic,r3,4,671,bash -c
+point,r3,4,1655,bash -c
+point,other,4,2257,bash s17
+periodic,r3,4,1593,cargo test --test t58
+point,other,4,2656,bash s174
+point,r9,4,2168,cargo clippy --all-targets
+point,r3,4,2964,bash s1
+periodic,r3,4,6734,bash s171
+point,r4,4,2687,bash s175
+periodic,r8,1,101,cargo update -p p41 -p p85
+periodic,r10,4,5348,cargo test -p p23 --lib
+point,r3,4,1783,cargo clippy --workspace --all-targets
+point,r3,4,8,bash s176
+periodic,r3,4,1776,bash -c
+periodic,r5,4,110,cargo test -p p31 --test t10
+periodic,r3,4,1885,cargo clippy --workspace --all-targets
+point,r4,4,1869,cargo clippy --all-targets
+point,r3,4,2870,bash s170
+point,r9,4,2165,cargo clippy --all-targets
+point,other,4,3674,bash s49
+point,other,4,2554,bash s177
+point,r5,1,83,cargo fmt --all
+point,r3,4,2935,bash s169
+periodic,r10,4,1047,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+periodic,r8,4,1123,cargo check --workspace --all-targets
+periodic,r3,4,2038,bash -c
+point,r4,4,2083,cargo clippy --all-targets
+point,r9,4,2099,cargo clippy --all-targets
+periodic,r3,4,2092,bash s1
+periodic,r26,4,2413,cargo check --workspace --all-targets
+point,r3,4,1654,bash s170
+point,other,4,3340,bash s178
+periodic,r3,4,6403,bash -c
+block,r3,4,6073,bash s1
+point,r9,4,1063,cargo clippy --lib
+point,r4,4,2038,bash s5
+point,other,4,1585,bash s52
+block,other,4,3547,s114
+periodic,r3,4,2468,bash s79
+periodic,r10,4,862,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+point,other,4,527,bash s179
+periodic,r3,1,59,cargo fmt --all
+periodic,r3,4,3661,cargo test --test t10
+periodic,other,4,3358,bash s180
+point,r9,4,1102,cargo clippy --lib
+periodic,r26,4,1886,cargo check --workspace --all-targets
+periodic,r3,4,1965,bash s136
+point,other,4,1166,bash s52
+block,r3,4,361,bash s172
+periodic,r26,1,23,cargo update -p p41 -p p85
+periodic,r3,4,1926,cargo test --test t10
+point,r4,4,2055,bash s181
+periodic,other,4,319,bash s182
+point,r3,4,3117,bash s1
+periodic,r10,4,2057,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+periodic,r3,4,2892,cargo test -p p5 --test t10
+point,other,4,2952,bash s183
+point,r9,4,1110,cargo clippy --lib
+periodic,r26,4,899,cargo check --workspace --all-targets
+periodic,r3,4,876,cargo test -p p5 --test t10
+point,r4,4,1135,bash s184
+periodic,r14,4,320,bash s185
+periodic,r10,4,2035,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+point,r9,4,4430,cargo test --lib --test t11
+point,r4,4,297,bash s184
+periodic,r3,4,1195,cargo test -p p5 --test t10
+periodic,r14,4,319,bash s185
+periodic,r3,4,52,cargo test -p p5 --bins --lib
+point,other,4,2720,bash s186
+periodic,r3,4,2362,bash s1
+periodic,r14,4,318,bash s185
+periodic,r3,4,1581,cargo test -p p5 --bins
+point,r3,4,3204,bash s170
+point,r9,4,2770,bash s7
+point,r3,4,478,bash s1
+point,other,4,4376,bash s182
+periodic,r10,4,1439,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 --all-targets
+periodic,r3,4,1764,bash s187
+point,other,4,4544,bash s188
+periodic,other,4,3332,bash s5
+periodic,r14,4,327,bash s182
+point,r3,4,1785,bash s189
+periodic,r3,4,3427,cargo test -p p5 --test t10
+point,other,4,167,bash s190
+point,r9,4,1457,bash s7
+periodic,other,4,5832,bash s5
+periodic,r3,4,1568,cargo test -p p5 --bin t1 --test t10
+point,r4,4,2282,bash s191
+periodic,r26,4,7782,cargo test --test t62 --test t63 --test t64 --test t65
+point,r3,4,3078,bash s1
+point,r15,4,2302,bash s36
+point,other,4,8517,bash s192
+periodic,other,4,313,bash s182
+periodic,r3,4,4045,bash s171
+point,r4,4,1914,bash s193
+periodic,r26,4,1588,cargo test --test t62 --test t63 --test t64 --test t65
+point,other,4,3445,bash s83
+block,r3,4,3592,bash s114
+point,r3,4,2663,cargo test -p p5 --test t10
+point,other,4,3004,bash s194
+point,r15,4,249,bash s195
+periodic,r10,4,2755,cargo check -p p3 -p p70 --all-targets
+point,r3,1,89,cargo fmt --all
+point,r3,1,89,cargo fmt --all
+periodic,r3,4,2402,bash s187
+periodic,r3,4,3565,cargo test -p p5 --bin t1 --test t10
+point,other,4,99,bash s186
+periodic,other,4,1273,bash s136
+point,r1,4,4866,bash s1
+point,r3,4,1543,bash s196
+point,r4,4,1652,cargo test --bin t45
+periodic,r26,4,735,sh -c
+point,r15,4,32,bash s136
+block,r3,4,3807,s197
+point,other,4,356,bash s198
+periodic,r3,4,4,cargo test -p p5 --test t10
+point,r1,4,110,bash s8
+periodic,r3,4,3490,bash s187
+periodic,r10,4,2864,cargo check -p p3 -p p70 --all-targets
+point,other,4,2821,bash s199
+point,r4,4,1764,cargo test --bin t45 --test t66 --test t67
+point,other,4,2946,bash s83
+periodic,r26,4,1910,sh -c
+block,r3,4,1889,bash s145
+periodic,other,4,1802,bash s136
+point,r3,4,3524,bash s182
+point,r15,4,2696,bash s136
+periodic,r3,4,2528,cargo test -p p5 --test t10
+periodic,r17,4,1022,cargo test --test t36
+point,r3,1,88,cargo fmt
+point,r3,4,824,bash s200
+block,r3,4,2174,s201
+periodic,r18,4,1022,cargo test --test t36
+periodic,r3,4,1861,bash s187
+periodic,other,4,361,bash s1
+periodic,r28,4,3365,cargo test --test t36 --test t68
+point,r4,4,2954,bash s202
+periodic,r3,4,2990,cargo test -p p5 --test t10
+point,other,4,2963,bash s203
+point,r15,4,240,bash s136
+point,r1,4,6513,bash s1
+point,other,4,820,bash s204
+periodic,r10,4,2721,cargo check -p p3 -p p70 --all-targets
+point,r3,4,6085,bash s169
+block,r3,4,2095,bash s145
+periodic,r29,4,310,bash s1
+periodic,r3,4,953,bash s187
+periodic,r3,4,1409,cargo clippy --workspace --all-targets
+periodic,r3,1,722,cargo check --workspace --all-targets
+point,r4,4,2421,bash s205
+point,r3,1,91,cargo fmt
+point,r3,4,6618,bash s124
+point,other,4,2994,bash s206
+block,r3,4,88,s207
+point,r30,4,376,bash s1
+point,r9,1,1065,cargo check
+periodic,r10,4,3457,cargo check -p p67 -p p71 -p p72 -p p73 -p p74 -p p75 -p p65 -p p29 -p p66 -p p63 -p p64 -p p3 -p p70 -p p86 -p p87 -p p51 --all-targets
+point,other,4,2470,bash s208
+point,r3,4,3155,bash s209
+point,r1,4,633,bash s1
+periodic,r14,4,414,bash s7
+point,other,4,2540,bash s124
+block,other,4,1729,s210
+point,r4,4,97,cargo run
+periodic,r3,4,2068,cargo clippy --workspace --all-targets
+periodic,r3,1,531,cargo check --workspace --all-targets
+point,r9,1,2382,cargo test --lib
+periodic,r3,4,1687,bash s187
+point,r15,4,860,bash s140
+periodic,r10,4,5036,cargo check --workspace --all-targets
+point,r14,4,1960,bash s1
+point,r3,4,2844,bash s196
+periodic,r3,4,3740,cargo test -p p5 --bin t1 --test t10
+block,other,4,3656,s211
+point,r3,4,2392,bash s124
+point,r4,4,1428,cargo test --lib
+point,r27,4,980,bash s212
+point,r9,1,2164,cargo test --test t11
+point,r15,4,965,bash s136
+point,r3,4,3520,bash s1
+point,r31,4,294,bash s213
+periodic,r3,4,1952,bash -c
+periodic,r3,4,961,bash s187
+point,r3,4,94,bash s1
+block,other,4,2071,s214
+periodic,r10,4,4788,cargo check --workspace --all-targets
+point,r3,4,2453,bash s215
+point,r9,1,1252,cargo clippy --all-targets
+point,r4,4,1978,sh -c
+point,r3,4,41,cargo test -p p5 --test t69
+point,other,4,1259,bash s216
+periodic,r3,1,954,cargo check --workspace --all-targets
+periodic,r10,4,3743,cargo check --workspace --all-targets
+point,other,4,2746,bash s212
+periodic,r3,4,1768,bash s7
+point,r15,1,30,cargo update -p p88
+block,other,4,2062,s217
+point,r3,4,1047,bash s159
+point,r27,4,346,bash s218
+point,r9,1,83,cargo test --lib
+point,r3,4,2420,cargo test -p p5 --test t10
+point,r4,4,2572,cargo test --lib --bins
+periodic,r3,4,1355,bash -c
+point,r32,4,618,bash s1
+periodic,r10,4,978,cargo check --workspace --all-targets
+point,r3,4,986,bash s159
+point,r3,4,3595,cargo test -p p5 --test t10
+point,other,4,3179,bash s219
+periodic,r3,4,1516,bash -c
+point,r4,4,1944,sh -c
+point,r15,1,35,cargo update -p p88
+periodic,r10,4,3014,cargo check --workspace --all-targets
+point,r3,4,66,bash s159
+periodic,r3,4,2375,bash s165
+point,r11,4,1198,bash s1
+point,r4,4,2057,sh -c
+periodic,other,4,3340,bash s1
+point,other,4,2506,bash s220
+periodic,r3,4,1925,bash -c
+point,r15,4,1057,cargo clippy --workspace --all-targets
+periodic,r10,4,965,cargo check --workspace --all-targets
+point,r3,4,1714,bash s159
+point,r3,4,6430,bash s221
+periodic,other,4,35,bash s222
+periodic,r3,4,2008,bash s7
+block,other,4,3598,bash s223
+point,r4,4,2862,sh -c
+point,r10,1,348,cargo fmt --all
+periodic,r3,4,1730,bash -c
+point,r27,4,195,bash s197
+point,r3,4,1832,bash s159
+point,r15,4,2716,bash s136
+point,r15,4,2986,bash s224
+periodic,other,2,2345,cargo install
+periodic,r3,4,3244,bash s134
+point,r4,4,2070,sh -c
+periodic,r3,4,1732,bash -c
+point,r3,4,1888,bash s159
+point,r4,4,8168,bash s225
+point,r15,4,245,bash s226
+point,r32,4,529,bash s87
+point,r3,4,701,bash s159
+periodic,r3,4,1407,bash -c
+periodic,r3,4,725,bash s171
+point,r3,4,1045,bash s26
+periodic,r10,4,11507,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p75 -p p89 -p p38 --lib --tests
+point,r3,4,4056,bash s1
+periodic,r3,4,1202,bash -c
+point,r3,4,869,bash s159
+point,r3,4,605,bash s227
+point,other,4,3093,bash s228
+point,r4,4,2597,bash s221
+periodic,r10,4,13725,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p75 -p p89 -p p38 --lib --tests
+periodic,r3,4,4314,bash s171
+point,r3,4,6065,bash s1
+periodic,other,4,3243,bash s229
+periodic,other,2,22,cargo install
+periodic,r3,4,6222,bash s87
+periodic,r3,4,6335,bash s182
+point,r4,4,1064,bash s230
+point,r3,4,4749,bash s182
+point,other,4,1988,bash s231
+periodic,r3,4,1989,bash s171
+point,other,4,6273,bash s219
+point,r5,4,4367,sh -c
+periodic,other,4,148,bash s232
+periodic,r10,4,11226,cargo test -p p3 --test t11 --test t70 --test t71 --test t39 --test t72 --test t73 --test t4
+point,r4,4,1981,sh s7
+periodic,r3,4,5297,cargo test -p p5 --test t10
+periodic,r3,4,2273,bash s87
+point,r1,4,718,bash s1
+point,r5,4,5686,sh s1
+periodic,r3,4,1800,bash s136
+point,r5,4,4056,bash s233
+point,r3,4,3961,bash s124
+point,r5,4,2810,cargo test -p p31 --test t10
+periodic,r14,4,472,bash s234
+periodic,r3,4,3247,bash s185
+point,r4,4,2450,bash s221
+block,r5,4,6466,s202
+periodic,r10,4,10890,cargo test -p p23 --lib
+periodic,r3,4,1253,bash s87
+periodic,other,1,2472,cargo install
+periodic,r3,4,6420,bash -c
+point,r11,4,2069,bash s1
+block,r5,4,6555,s202
+point,r3,4,2135,bash s215
+point,r5,4,4601,bash s66
+point,r4,4,2878,sh s7
+periodic,other,4,393,bash s235
+point,r5,4,3371,bash s233
+periodic,r3,4,2527,bash s236
+point,r4,4,1755,bash s230
+block,r5,4,793,s205
+periodic,r3,4,2471,bash -c
+point,r5,4,4759,sh -c
+point,r5,4,590,bash s66
+block,r5,4,3696,s202
+point,r3,4,1504,bash s215
+point,r3,4,6538,bash s1
+point,r5,4,2351,bash s237
+periodic,r10,4,3214,cargo check --workspace --all-targets
+periodic,r3,4,2439,bash -c
+block,r5,4,2285,s238
+point,other,4,4774,bash s239
+periodic,r3,4,2733,bash s240
+point,r3,4,1829,bash s215
+point,r4,4,1461,bash s241
+point,r5,4,6064,bash s1
+point,r11,4,257,bash s242
+periodic,other,1,2453,cargo install
+point,other,4,71,bash s237
+periodic,r10,4,4679,cargo check --workspace --all-targets
+point,other,4,4956,bash s243
+block,r5,4,2668,s202
+periodic,r3,4,1206,bash s240
+periodic,r3,4,4498,bash s87
+periodic,r3,4,2993,bash -c
+periodic,r5,4,2640,cargo test -p p31 --test t74
+point,r3,4,1595,bash s244
+point,r4,4,1985,bash s19
+point,other,4,2755,bash s237
+point,other,4,986,bash s243
+periodic,r10,4,3828,cargo check --workspace --all-targets
+point,r4,4,2907,bash s241
+periodic,other,1,1347,cargo install
+periodic,r3,4,1809,bash s240
+block,r5,4,2413,s202
+periodic,r3,4,2716,bash -c
+point,other,4,472,bash s243
+periodic,r10,4,2894,cargo check --workspace --all-targets
+point,r32,4,5502,bash s245
+point,r4,4,6005,bash s221
+periodic,r3,4,3439,bash s240
+periodic,r3,4,3072,bash s26
+periodic,other,4,2349,bash s202
+periodic,r27,2,740,cargo test
+point,r4,4,1945,bash s197
+block,r5,4,2013,s202
+periodic,r3,4,3434,bash -c
+periodic,r3,4,6683,bash -c
+periodic,r5,4,3401,cargo test -p p31 --test t10
+point,r5,4,3409,bash s246
+point,r5,4,2000,bash s202
+periodic,other,4,2813,bash s6
+point,r3,4,4075,bash s36
+periodic,r10,4,11672,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p75 -p p89 -p p38 -p p53 -p p65 --lib --tests
+point,r4,4,1981,cargo clippy --tests
+periodic,r3,4,4789,bash s247
+point,r33,4,874,cargo check --all-targets
+periodic,r34,4,1697,cargo check
+point,r11,4,909,bash s1
+periodic,r27,2,455,cargo test --test t59 --test t75
+periodic,r5,4,599,bash s140
+periodic,r35,4,561,cargo test
+point,r4,4,2479,bash s202
+periodic,other,4,699,bash s248
+periodic,r3,4,3173,bash -c
+point,r5,4,3664,cargo test -p p32 --test t76
+point,r3,4,29,bash s49
+point,r4,4,1968,cargo clippy --all-targets
+periodic,r3,4,3066,cargo build -p p5 --bin t1
+block,r5,4,6507,s202
+periodic,r34,4,4211,cargo test --lib --bins
+periodic,r34,4,1768,cargo clippy --all-targets
+periodic,r3,4,2925,bash s249
+point,other,4,4745,bash s250
+periodic,r10,4,8281,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p75 -p p89 -p p38 -p p53 -p p65 --lib --tests
+periodic,r5,4,6224,bash -c
+periodic,r5,4,2600,bash s5
+point,r5,4,984,bash s202
+periodic,r5,4,462,bash s140
+periodic,r36,4,724,cargo check -p p90
+block,r5,4,1999,s202
+point,r3,4,3143,bash s49
+point,r33,4,735,cargo clippy --all-targets
+periodic,r3,4,3734,s202
+point,r4,4,2062,bash s79
+periodic,r3,4,2465,bash -c
+block,r5,4,4766,s202
+periodic,r34,4,4219,cargo test --lib --bins
+periodic,r36,4,1618,cargo test -p p90 -p p91 --lib --bins --test t77 --test t78 --test t79 --test t80
+periodic,r34,4,3902,cargo build --bin t81
+periodic,r3,4,2481,bash s251
+point,r5,4,3345,bash s246
+periodic,r34,4,2148,cargo clippy --all-targets
+periodic,r5,4,1900,bash s5
+periodic,other,4,2917,bash s252
+periodic,r35,4,346,cargo clippy --all-targets
+periodic,r10,4,2090,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p75 -p p89 -p p38 -p p53 -p p65 --lib --tests
+point,r3,4,2402,bash s49
+block,r5,4,2615,s253
+periodic,r11,4,1157,bash s254
+periodic,r5,1,1709,cargo test -p p31 --test t10
+point,r33,4,1592,cargo test
+periodic,other,4,2473,s205
+periodic,r37,4,1194,bash s255
+periodic,other,4,5136,bash s256
+periodic,r36,4,1104,cargo test -p p90 -p p91 --test t77 --test t80
+block,r5,4,5271,s202
+periodic,r36,4,544,cargo clippy -p p90 -p p92 -p p91 --all-targets
+point,other,4,2825,bash s7
+periodic,r38,4,313,cargo test
+periodic,r35,4,372,cargo test
+point,r5,1,86,cargo fmt --all
+periodic,r3,4,3407,bash s1
+periodic,r3,4,4176,bash s257
+periodic,r5,4,1818,cargo build -p p31 --bin t57
+periodic,r34,4,2732,cargo test --lib
+periodic,r34,4,4089,cargo build --bin t81
+periodic,other,4,4075,bash s258
+periodic,r34,4,2224,cargo clippy --all-targets
+periodic,r36,4,63,cargo clippy -p p90 -p p92 -p p91 --all-targets
+periodic,r10,4,14777,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p75 -p p89 -p p38 -p p53 -p p65 --lib --tests
+periodic,r36,4,244,cargo test -p p90 -p p92 -p p91 --lib --bins --test t77 --test t82 --test t78 --test t80
+periodic,other,4,630,bash s259
+point,other,4,101,bash s179
+periodic,r2,4,27,bash s260
+point,r5,4,1966,bash s246
+point,r3,4,6591,bash s1
+periodic,r3,4,1428,bash s261
+block,r5,4,5289,bash s202
+periodic,r5,4,4943,bash -c
+periodic,r39,4,730,bash s262
+periodic,other,4,2939,bash s263
+periodic,r3,4,3572,bash -c
+point,r9,4,8,bash s202
+periodic,r36,4,438,cargo clippy -p p90 -p p92 -p p91 --all-targets
+periodic,r38,4,52,cargo clippy --all-targets
+periodic,r36,4,308,cargo test -p p90 -p p92 -p p91 --lib --bins --test t77 --test t82 --test t78 --test t80
+periodic,other,4,2779,bash s260
+periodic,r10,4,5948,cargo check --workspace --all-targets
+periodic,r3,4,2362,bash s1
+periodic,other,4,67,bash s260
+periodic,r34,4,3987,bash s1
+point,r14,4,410,bash s1
+block,r5,4,2461,bash s202
+point,r5,4,2108,bash s264
+point,r9,4,1970,bash s202
+periodic,r5,4,4711,bash -c
+periodic,r40,4,329,cargo test
+periodic,other,4,377,bash s265
+point,other,4,3314,bash s266
+periodic,r3,4,3813,bash s261
+periodic,r3,4,2506,bash s172
+periodic,r36,4,336,cargo test -p p90 -p p92 -p p91 --lib --bins --test t77 --test t82 --test t78 --test t80 --test t79
+periodic,r41,1,35,s267
+periodic,r34,4,1832,cargo clippy --all-targets
+point,r9,4,4743,bash s202
+periodic,r3,4,3260,bash s1
+periodic,r41,1,128,s268
+periodic,r5,1,1111,cargo check --workspace --all-targets
+periodic,r5,4,2116,bash -c
+periodic,r3,4,2422,bash s269
+point,other,4,1716,bash s270
+periodic,r3,4,1604,cargo clippy --workspace --all-targets
+block,r5,4,3395,s202
+periodic,r40,4,42,cargo clippy --all-targets
+periodic,r13,1,328,s271
+periodic,r34,4,4369,cargo test --lib --bins
+periodic,r36,4,408,cargo test -p p90 -p p91 --lib --bins --test t77 --test t78 --test t80
+point,r9,4,2491,bash s202
+periodic,r3,4,2590,bash -c
+periodic,r10,4,10754,cargo test -p p14 -p p23 -p p3 -p p56 -p p67 -p p65 -p p72 -p p71 -p p73 -p p38 --lib --tests
+periodic,r5,4,1768,bash -c
+periodic,r5,4,4939,bash s272
+periodic,r34,4,1798,cargo clippy --all-targets
+periodic,r38,4,489,cargo test
+periodic,r36,4,233,cargo clippy -p p90 -p p91 --all-targets
+point,r5,1,83,cargo fmt --all
+block,other,4,2572,s202
+point,r9,4,2653,cargo run --example t83
+point,r3,4,6446,bash s1
+periodic,r3,4,2021,bash s240
+periodic,r4,4,2057,bash s77
+periodic,r13,1,282,s271
+periodic,other,4,6411,bash -c
+periodic,r34,4,3810,cargo build --bin t81
+periodic,r38,4,4,cargo clippy --all-targets
+periodic,r41,1,36,sh s273
+block,other,4,2444,s202
+periodic,r5,4,1839,bash -c
+periodic,r4,4,5524,bash s7
+periodic,r5,4,3700,bash s272
+periodic,r5,4,5971,bash -c
+point,r9,4,99,cargo run --example t83
+point,r3,4,1605,bash s172
+periodic,r11,4,1083,bash s274
+periodic,r40,4,706,cargo test
+periodic,r4,4,2677,bash s77
+periodic,other,4,2262,cargo install
+point,r5,4,6718,bash s275
+block,other,4,5634,bash s202
+periodic,r3,4,2708,bash -c
+periodic,r34,4,1865,cargo clippy --all-targets
+periodic,r5,4,680,bash -c
+periodic,r3,4,1910,bash -c
+periodic,r13,1,364,s268
+periodic,r5,4,2368,bash s272
+point,r33,4,1571,cargo test
+periodic,other,4,6717,bash s1
+periodic,r3,4,2519,bash s247
+periodic,r3,4,8254,bash s276
+periodic,r5,4,2360,bash -c
+periodic,r35,4,366,cargo test
+point,r9,1,1848,cargo test --test t11
+periodic,r40,4,551,cargo test
+periodic,r11,4,418,bash s277
+periodic,r41,1,131,s268
+periodic,r3,4,1801,bash s7
+periodic,r4,4,2475,bash s77
+periodic,r5,4,538,bash -c
+periodic,r37,4,1163,bash s278
+periodic,r36,4,822,cargo build --bin t84
+periodic,r34,4,4405,cargo test --lib --bins
+block,r5,4,2223,bash s202
+periodic,r3,4,991,sh -c
+periodic,r13,1,190,s271
+periodic,r3,4,2142,bash -c
+periodic,r10,4,11839,cargo test --workspace
+point,r33,4,1305,cargo test --bin t85 --test t86
+point,r33,4,670,cargo clippy --all-targets
+periodic,r5,4,3154,bash -c
+periodic,r35,4,81,cargo clippy --all-targets
+periodic,r4,4,3694,bash s7
+periodic,r38,4,4,cargo clippy --all-targets
+periodic,r40,4,48,cargo clippy --all-targets
+periodic,r3,4,4460,bash s247
+periodic,r38,4,370,cargo test
+periodic,r5,4,2895,bash s272
+periodic,r13,1,523,s268
+periodic,r3,4,2518,bash s279
+point,r9,4,3018,bash -c
+periodic,r36,4,41,cargo build --bin t84
+periodic,r34,4,3232,cargo build --bin t81
+periodic,r5,4,679,bash -c
+periodic,r40,4,4,cargo clippy --all-targets
+block,r5,4,3497,bash s202
+periodic,other,4,2521,bash s172
+periodic,r4,4,1505,sh -c
+periodic,r9,4,4635,bash s280
+periodic,r3,4,639,bash s281
+point,r33,4,1400,cargo test --bin t85
+periodic,r10,4,5002,cargo check --workspace --all-targets
+periodic,r3,4,5275,bash s7
+periodic,r35,4,333,cargo test
+periodic,r38,4,339,cargo test
+periodic,r5,4,2312,bash s282
+point,r36,4,1607,s283
+point,r9,4,2725,cargo run --example t83
+periodic,r36,4,924,cargo test -p p90 -p p91 --lib --bins --test t77 --test t78 --test t80
+periodic,r5,4,326,cargo clippy -p p32 --all-targets
+periodic,r4,4,3590,bash s7
+periodic,r3,4,1313,cargo clippy --workspace --all-targets
+periodic,r37,4,101,s267
+block,r5,4,1847,bash s202
+periodic,r3,4,1840,bash s182
+periodic,r4,4,1815,sh -c
+periodic,r3,4,4706,bash s251
+periodic,r34,4,3921,bash s1
+periodic,r10,4,4379,cargo check --workspace --all-targets
+periodic,other,4,2751,bash s1
+periodic,r13,1,246,s271
+periodic,r36,4,184,cargo clippy -p p90 -p p91 --all-targets
+periodic,other,4,2587,bash s284
+periodic,r5,4,1563,cargo check -p p31 --test t10
+point,other,4,1622,s285
+point,r9,4,2780,bash s202
+periodic,r3,4,2741,bash s182

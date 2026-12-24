@@ -68,9 +68,19 @@ impl EventTelemetry {
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "other".into());
+        let args: Vec<std::ffi::OsString> = command.iter().map(Into::into).collect();
+        let subcommand = crate::sample::cargo_subcommand(&args, "cargo");
         Self {
             repo,
-            subcommand: command_shape(command),
+            subcommand: match subcommand {
+                Some("build") => "build",
+                Some("test") => "test",
+                Some("check") => "check",
+                Some("clippy") => "clippy",
+                Some("xtask") => "xtask",
+                _ => "other",
+            }
+            .into(),
             ..Self::default()
         }
     }
@@ -86,61 +96,6 @@ impl EventTelemetry {
         data.exit_code = request.exit_code;
         data.signal = request.signal;
         data
-    }
-}
-
-/// Cargo subcommand, or `exec:<program>` for any other command, behind `env`,
-/// `timeout` and `nice`. Arguments are never included.
-#[implements("FR-017-AC-1")]
-fn command_shape(command: &[String]) -> String {
-    let name = |value: &String| {
-        Path::new(value)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    };
-    let mut rest = command;
-    while let Some(prefix) = rest.first().and_then(name) {
-        let skip = match prefix.as_str() {
-            "env" => crate::runtime::env_prefix_length(rest),
-            // `timeout [option]... duration command` and `nice [option]... command`.
-            "timeout" | "nice" => {
-                let mut index = 1;
-                while let Some(option) = rest.get(index).filter(|a| a.starts_with('-')) {
-                    let separate = matches!(
-                        option.as_str(),
-                        "-k" | "--kill-after" | "-s" | "--signal" | "-n" | "--adjustment"
-                    );
-                    index += 1 + usize::from(separate);
-                }
-                Some(index + usize::from(prefix == "timeout"))
-            }
-            _ => None,
-        };
-        match skip
-            .filter(|skip| *skip > 0)
-            .and_then(|skip| rest.get(skip..))
-        {
-            Some(inner) if !inner.is_empty() => rest = inner,
-            _ => break,
-        }
-    }
-    let label = |prefix: &str, value: &str| {
-        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-        if !value.is_empty() && value.len() <= 64 && value.chars().all(plain) {
-            format!("{prefix}:{value}")
-        } else {
-            "other".to_owned()
-        }
-    };
-    let arguments: Vec<std::ffi::OsString> = rest.iter().map(Into::into).collect();
-    match (
-        crate::sample::cargo_subcommand(&arguments, "cargo"),
-        rest.first().and_then(name),
-    ) {
-        (Some(known @ ("build" | "test" | "check" | "clippy" | "xtask")), _) => known.to_owned(),
-        (Some(subcommand), _) => label("cargo", subcommand),
-        (None, Some(program)) => label("exec", &program),
-        (None, None) => "other".to_owned(),
     }
 }
 

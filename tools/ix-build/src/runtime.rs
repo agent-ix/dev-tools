@@ -360,7 +360,7 @@ pub(crate) fn enqueue_with_memory_and_notification(
                         &state.memory_history,
                         config,
                         class_name,
-                        &telemetry,
+                        &telemetry.repo,
                         &WorkerInputs {
                             command,
                             jobs: caller_cargo_build_jobs.as_deref(),
@@ -784,13 +784,13 @@ struct WorkerInputs<'a> {
 }
 
 /// Size a request that names no memory from its kind's history, keeping the workers
-/// it asked for. `None` means the policy default applies.
-#[implements("FR-017-AC-1", "FR-017-AC-3")]
+/// it asked for unless their measured size cannot fit. `None` means the policy default applies.
+#[implements("FR-017-AC-1", "FR-017-AC-3", "FR-017-AC-10")]
 fn measured_allocation(
     history: &crate::memory_history::MemoryHistory,
     config: &Config,
     class: &str,
-    telemetry: &crate::telemetry::EventTelemetry,
+    repo: &str,
     inputs: &WorkerInputs<'_>,
     active_units: u32,
 ) -> Option<Allocation> {
@@ -805,15 +805,19 @@ fn measured_allocation(
     let measured = crate::sizing::measure(
         history,
         config,
-        class,
-        &Kind::new(class, telemetry),
-        parallelism,
-        estimate_memory_lease(config, class, parallelism).ok(),
+        &crate::sizing::Demand {
+            class,
+            kind: Kind::new(class, repo, inputs.command),
+            jobs: parallelism,
+            adjustable: jobs.is_some(),
+            default_cap: estimate_memory_lease(config, class, parallelism).ok(),
+        },
     )?;
+    let fewer = measured.jobs < parallelism;
     Some(Allocation {
-        jobs,
-        threads,
-        parallelism,
+        jobs: jobs.map(|jobs| if fewer { measured.jobs } else { jobs }),
+        threads: threads.map(|n| if fewer { n.min(measured.jobs) } else { n }),
+        parallelism: measured.jobs,
         cap: measured.cap,
         reservation: Some(measured.reservation),
         source: measured.source(),
@@ -842,7 +846,7 @@ pub(crate) fn allocation(
             &state.memory_history,
             config,
             &request.class,
-            &request.telemetry,
+            &request.telemetry.repo,
             &inputs,
             active_units,
         ) {
@@ -1069,7 +1073,7 @@ pub(crate) fn admission_reservation(
         &state.memory_history,
         config,
         &request.class,
-        &request.telemetry,
+        &request.telemetry.repo,
         &inputs,
         active_units,
     )

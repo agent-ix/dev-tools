@@ -314,8 +314,11 @@ require `IX_BUILD_COMMIT=<full-sha> IX_BUILD_DIRTY=false`.
 | `maximum_load` | New admission requires load strictly below this value. |
 | `aging_ms` | Positive aging step; a request reserves its turn after `(maximum priority + 1)` steps. |
 | `first_project` | Ticket team key or repository name whose requests go first within their class; absent/null ranks no project first. |
-| `memory_history_headroom_percent` | Percent added to measured peaks when sizing from history; 0–1000, default 50. |
+| `memory_history_headroom_percent` | Percent added to the largest measured peak for the hard cap; 0–1000, default 50. |
+| `memory_history_reserve_headroom_percent` | Percent added to the measured peak that admission reserves; 0–1000, default 50. |
 | `memory_history_reserve_percentile` | Percentile of measured peaks reserved for admission, before headroom; 1–100, default 50. |
+| `memory_history_spread_limit` | Reserve from the largest peak when it exceeds this multiple of the percentile peak; 1–1000, default 3. |
+| `memory_history_peak_days` | Days a peak larger than every later one stays retained after the window has passed it; 0–365, default 7. |
 | `memory_history_min_runs` | Measured runs a kind needs before history sizes it; default 3. A value above `memory_rss_window_requests` turns history sizing off. |
 | `memory_history_min_bytes` | Smallest cap and reservation computed from history; default 2 GB. |
 | `memory_history_kinds` | Kinds retained, counted once per job count; 1–4096, default 256. |
@@ -798,25 +801,49 @@ per-job hard limits keep their configured values.
 
 A request without `--memory` is sized from finished runs of its kind.
 A kind is the priority class, the repository, and the command shape.
-The shape is the Cargo subcommand, or the program name of any other command, after `env`, `timeout` and `nice`.
+`env`, `timeout` and `nice` prefixes are skipped.
+
+- A Cargo shape is the subcommand and its selection flags: `--workspace`, `-p`, `--exclude`, `--all-targets`, `--lib`, `--bins`, `--bin`, `--tests`, `--test`, `--examples`, `--example`, `--benches`, `--bench` and `--doc`. Their order is ignored. `cargo test -p parser --lib` has the shape `test+lib+p:parser`.
+- Any other shape is the program name, such as `exec:bash`. All scripts started through one shell share a kind.
 
 | Case | Hard cap | Reservation |
 |---|---|---|
-| At least `memory_history_min_runs` runs | Largest peak plus headroom | `memory_history_reserve_percentile` peak plus headroom |
-| A retained run was killed by its own cap | At least that cap plus `memory_kill_raise_percent` | The whole cap while the kill is the newest run |
+| At least `memory_history_min_runs` runs | Largest peak plus `memory_history_headroom_percent` | `memory_history_reserve_percentile` peak plus `memory_history_reserve_headroom_percent` |
+| The largest retained peak exceeds `memory_history_spread_limit` times the percentile peak | Largest peak plus headroom | Largest peak plus headroom |
+| One unanswered kill by its own cap | At least that cap plus `memory_kill_raise_percent`, and at least the policy default | The whole cap |
+| Two unanswered kills by its own cap | The maximum size | The whole cap |
 | Too few runs, none killed | Policy default for the class | Policy default |
 | `--memory` given | The named size | The named size |
 
+A kill is answered when a later run finishes with a peak at or above the killed cap.
+
 History covers the last `memory_rss_window_requests` runs of the kind.
+A larger peak that has left this window still sets the cap for `memory_history_peak_days`.
 Cancelled, timed-out and otherwise stopped runs are not recorded, because their peaks are incomplete.
-A kill inside a nested scope raises nothing.
-When every retained run used fewer jobs than the request, peaks scale with the job count.
+
+A kill counts against the run's own cap only when the measured peak is within 1% of that cap or above it.
+Kills by a nested scope, by the limit all leases share, or without that evidence raise nothing.
+The final result names the cause in `killed_by`.
+
+Peaks from runs with fewer jobs scale with the job count.
+Until `memory_history_min_runs` runs used at least the requested jobs, the larger of the scaled and direct values applies.
+A Cargo command whose measured size does not fit below the maximum gets fewer jobs, down to one.
+It keeps its job count when enough runs already finished below the maximum with those jobs.
+
 A derived size never exceeds `max_request_memory`, the class cap or, in `lease_accounted` mode, `memory_budget_bytes`.
 
 In `live_available` mode a measured request is charged its reservation as expected growth.
 The `memory_per_unit_bytes` estimate applies only to requests without history.
+A request with a named size is charged `memory_expected_peak_percent` of that size instead.
+With a low percentage, a small named size can therefore be admitted sooner than a measured one, because admission counts less memory than the run is likely to use.
 
 History is part of the admission store and survives request pruning, restarts and `ix-build` upgrades.
+
+### Hosts with mixed versions
+
+An `ix-build` process refuses a policy file with a key it does not know.
+`policy set` writes only the named key and the keys already in the file, so changing an older key is safe while older processes still run.
+Set a `memory_history_*` key, `memory_kill_raise_percent` or `first_project` only after every running process on the host has the version that added it.
 
 ## Admission order
 

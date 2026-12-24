@@ -259,7 +259,7 @@ fn telemetry_generated_full_budget_stays_within_its_series_limit() -> Result<()>
             Phase::Succeeded,
         );
         row.telemetry.repo = format!("repo-{repo}");
-        row.telemetry.subcommand = "test".into();
+        row.command = vec!["cargo".into(), "test".into()];
         row.memory_reservation_bytes = Some(42);
         row.peak_rss_bytes = Some(21);
         active.push(row);

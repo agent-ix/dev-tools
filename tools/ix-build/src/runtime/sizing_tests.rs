@@ -7,7 +7,7 @@ use ix_trace_rs::trace;
 use super::*;
 use crate::config::MemoryAdmissionMode;
 use crate::memory_history::MemoryHistory;
-use crate::model::State;
+use crate::model::{MemoryMetric, MemorySample, State};
 
 const GB: u64 = 1_000_000_000;
 
@@ -28,7 +28,10 @@ fn policy(root: &Path) -> Config {
         memory_history_reserve_percentile: 50,
         memory_history_min_runs: 3,
         memory_history_min_bytes: GB,
-        memory_kill_raise_percent: 50,
+        memory_history_reserve_headroom_percent: 50,
+        memory_history_spread_limit: 3,
+        memory_history_peak_days: 7,
+        memory_kill_raise_percent: 100,
         disk_path: root.into(),
         disk_reserve_bytes: 0,
         max_queued_per_owner: Some(100),
@@ -66,6 +69,8 @@ enum End {
     Peak(u64),
     Killed,
     NestedKill,
+    SharedKill,
+    UnexplainedKill,
 }
 
 /// Grant a request, end it, and return the cap and reservation it was granted.
@@ -83,19 +88,30 @@ fn run(store: &Store, id: &RequestId, end: End) -> Result<(u64, u64)> {
                 request.peak_rss_bytes = Some(bytes);
                 Some(0)
             }
-            End::Killed | End::NestedKill => {
+            End::Killed | End::NestedKill | End::SharedKill | End::UnexplainedKill => {
                 request.stop = Some(StopReason::MemoryCap);
                 request.peak_rss_bytes = Some(GB);
                 if let Some(record) = &mut request.lease_record {
                     record.memory_scope = Some("own.scope".into());
                     record.oom_scope = Some(
-                        if matches!(end, End::Killed) {
-                            "own.scope"
-                        } else {
+                        if matches!(end, End::NestedKill) {
                             "nested.scope"
+                        } else {
+                            "own.scope"
                         }
                         .into(),
                     );
+                    // The kernel's peak for the scope: at its limit, or well below it.
+                    record.memory_sample = match end {
+                        End::Killed => Some(granted.0),
+                        End::SharedKill => Some(granted.0 / 2),
+                        _ => None,
+                    }
+                    .map(|bytes| MemorySample {
+                        bytes,
+                        metric: MemoryMetric::CgroupMemoryPeak,
+                        contributors: vec![],
+                    });
                 }
                 None
             }
@@ -133,7 +149,7 @@ fn size(store: &Store, id: &RequestId) -> Result<ix_build::wire::SizeDecision> {
         .ok_or_else(|| Error::new(ErrorCode::State, "size decision missing"))
 }
 
-#[trace("FR-017-AC-1", "FR-017-AC-3")]
+#[trace("FR-017-AC-1", "FR-017-AC-3", "FR-017-CON-2")]
 #[test]
 fn unnamed_requests_take_the_policy_default_until_their_kind_has_enough_runs() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -159,26 +175,32 @@ fn unnamed_requests_take_the_policy_default_until_their_kind_has_enough_runs() -
     assert_eq!(size(&store, &other)?.basis, SizeBasis::PolicyDefault);
     // Policy values, reread on each admission, drive the result.
     config.memory_history_headroom_percent = 10;
+    config.memory_history_reserve_headroom_percent = 5;
     config.memory_history_reserve_percentile = 100;
     save(&store, &config)?;
     let edited = submit(&store, CHECK, None)?;
     let decision = size(&store, &edited)?;
     assert_eq!(decision.granted_memory_bytes, Some(6_600_000_000));
-    assert_eq!(decision.reserved_memory_bytes, Some(6_600_000_000));
+    assert_eq!(decision.reserved_memory_bytes, Some(6_300_000_000));
     config.max_request_memory = Some(5 * GB);
     save(&store, &config)?;
     assert_eq!(size(&store, &edited)?.granted_memory_bytes, Some(5 * GB));
+    // The class cap bounds a measured size below the request maximum.
+    config.max_request_memory = Some(20 * GB);
+    config.memory_cap_by_class = [("point".to_owned(), 4 * GB)].into();
+    save(&store, &config)?;
+    assert_eq!(size(&store, &edited)?.granted_memory_bytes, Some(4 * GB));
+    config.memory_cap_by_class.clear();
     // More required runs than the retained window turns history sizing off.
     config.memory_history_min_runs = config.memory_rss_window_requests + 1;
-    config.max_request_memory = Some(20 * GB);
     save(&store, &config)?;
     assert_eq!(size(&store, &edited)?.basis, SizeBasis::PolicyDefault);
     Ok(())
 }
 
-#[trace("FR-017-AC-1")]
+#[trace("FR-017-AC-13")]
 #[test]
-fn peaks_measured_with_fewer_jobs_scale_until_a_run_covers_the_job_count() -> Result<()> {
+fn few_runs_at_the_requested_jobs_do_not_replace_the_scaled_estimate() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (store, _) = fixture(root.path())?;
     let two_jobs: &[&str] = &["cargo", "check", "-j", "2"];
@@ -186,45 +208,104 @@ fn peaks_measured_with_fewer_jobs_scale_until_a_run_covers_the_job_count() -> Re
         let id = submit(&store, two_jobs, None)?;
         run(&store, &id, End::Peak(3 * GB))?;
     }
-    // Four jobs from two-job runs: 3 GB * 4/2 + 50%.
-    let wide = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &wide, End::Peak(4 * GB))?.0, 9 * GB);
-    // The four-job run is a direct bound now: 4 GB + 50%.
-    let again = submit(&store, CHECK, None)?;
-    assert_eq!(size(&store, &again)?.granted_memory_bytes, Some(6 * GB));
+    // Four jobs from two-job runs: 3 GB * 4/2 + 50%. Small four-job runs change nothing
+    // until there are three of them.
+    for peak in [GB / 10, 4 * GB, 4 * GB] {
+        let id = submit(&store, CHECK, None)?;
+        assert_eq!(run(&store, &id, End::Peak(peak))?, (9 * GB, 9 * GB));
+    }
+    let covered = submit(&store, CHECK, None)?;
+    assert_eq!(size(&store, &covered)?.granted_memory_bytes, Some(6 * GB));
     // Fewer jobs never assume less than a wider run used.
     let narrow = submit(&store, two_jobs, None)?;
     assert_eq!(size(&store, &narrow)?.granted_memory_bytes, Some(6 * GB));
     Ok(())
 }
 
+#[trace("FR-017-AC-10")]
+#[test]
+fn a_measured_size_above_the_maximum_is_granted_fewer_jobs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, mut config) = fixture(root.path())?;
+    // The default of 12 GB a job leaves room for one job below the 16 GB maximum.
+    config.memory_limit_per_job_bytes = 12 * GB;
+    config.max_request_memory = Some(16 * GB);
+    save(&store, &config)?;
+    let jobs = |id: &RequestId| -> Result<(u32, Option<u32>)> {
+        let (state, _) = store.snapshot()?;
+        let request = state.find(id)?;
+        Ok((request.memory_parallelism, request.memory_cargo_jobs))
+    };
+    for _ in 0..3 {
+        let id = submit(&store, CHECK, None)?;
+        assert_eq!(run(&store, &id, End::Peak(5 * GB))?.0, 12 * GB);
+        assert_eq!(jobs(&id)?, (1, Some(1)));
+    }
+    // 5 GB a job + 50% needs 30 GB for four jobs and 22.5 GB for three; two fit in 15 GB.
+    let fewer = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &fewer, End::Killed)?.0, 15 * GB);
+    assert_eq!(jobs(&fewer)?, (2, Some(2)));
+    // Killed there, the kind gets the maximum and one job instead of the same grant again.
+    let last = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &last, End::Peak(8 * GB))?.0, 16 * GB);
+    assert_eq!(jobs(&last)?, (1, Some(1)));
+    Ok(())
+}
+
+#[trace("FR-017-AC-10")]
+#[test]
+fn runs_that_finished_below_the_maximum_keep_their_job_count() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, _) = fixture(root.path())?;
+    // 15 GB + 50% is above the 20 GB maximum, yet three runs finished with these jobs.
+    learn(&store, &[15 * GB, 15 * GB, 15 * GB])?;
+    let id = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &id, End::Peak(15 * GB))?.0, 20 * GB);
+    assert_eq!(store.snapshot()?.0.find(&id)?.memory_parallelism, 4);
+    Ok(())
+}
+
 #[trace("FR-017-AC-2")]
 #[test]
-fn a_kill_raises_the_next_run_of_that_kind_and_a_nested_kill_does_not() -> Result<()> {
+fn a_large_run_after_many_small_ones_is_killed_at_most_twice() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (store, config) = fixture(root.path())?;
-    learn(&store, &[2 * GB, 2 * GB, 2 * GB])?;
-    let nested = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &nested, End::NestedKill)?.0, 3 * GB);
+    let (store, mut config) = fixture(root.path())?;
+    // Default 8 GB, maximum 20 GB.
+    config.memory_limit_per_job_bytes = 2 * GB;
+    save(&store, &config)?;
+    learn(&store, &[GB; 20])?;
     let first = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &first, End::Killed)?.0, 3 * GB);
-    // 3 GB + 50%, held in full by admission because the newest evidence is a kill.
+    assert_eq!(run(&store, &first, End::Killed)?.0, 1_500_000_000);
+    // One kill: the class default, held in full, though the raise alone gives 3 GB.
     let second = submit(&store, CHECK, None)?;
     assert_eq!(size(&store, &second)?.basis, SizeBasis::RaisedAfterKill);
-    let raised = run(&store, &second, End::Killed)?;
-    assert_eq!(raised, (4_500_000_000, 4_500_000_000));
+    assert_eq!(run(&store, &second, End::Killed)?, (8 * GB, 8 * GB));
+    // Small runs in between do not answer the kills; the next size is the maximum.
+    learn(&store, &[GB; 25])?;
     let third = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &third, End::Peak(5 * GB))?.0, 6_750_000_000);
-    // Repeated kills stop at the policy maximum.
-    for _ in 0..4 {
-        let id = submit(&store, CHECK, None)?;
-        run(&store, &id, End::Killed)?;
-    }
-    let bounded = submit(&store, CHECK, None)?;
-    assert_eq!(
-        size(&store, &bounded)?.granted_memory_bytes,
-        config.max_request_memory
-    );
+    assert_eq!(run(&store, &third, End::Peak(10 * GB))?.0, 20 * GB);
+    // Its 10 GB peak answers both kills.
+    let after = submit(&store, CHECK, None)?;
+    let decision = size(&store, &after)?;
+    assert_eq!(decision.basis, SizeBasis::History);
+    assert_eq!(decision.granted_memory_bytes, Some(15 * GB));
+    Ok(())
+}
+
+#[trace("FR-017-AC-2", "FR-017-CON-2")]
+#[test]
+fn the_raise_after_a_kill_is_its_own_policy_value() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, mut config) = fixture(root.path())?;
+    // Default 2 GB, so the 100% raise decides and not the 50% headroom.
+    config.memory_limit_per_job_bytes = GB / 2;
+    config.memory_reserve_per_job_bytes = GB / 2;
+    save(&store, &config)?;
+    learn(&store, &[2 * GB, 2 * GB, 2 * GB])?;
+    let first = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &first, End::Killed)?.0, 3 * GB);
+    let second = submit(&store, CHECK, None)?;
+    assert_eq!(size(&store, &second)?.granted_memory_bytes, Some(6 * GB));
     Ok(())
 }
 
@@ -235,11 +316,114 @@ fn one_kill_raises_a_kind_that_has_too_few_runs_to_be_sized() -> Result<()> {
     let (store, _) = fixture(root.path())?;
     let first = submit(&store, CHECK, None)?;
     assert_eq!(run(&store, &first, End::Killed)?.0, 16 * GB);
-    // The 16 GB default + 50%, bounded by the 20 GB maximum.
+    // The 16 GB default + 100%, bounded by the 20 GB maximum.
     let second = submit(&store, CHECK, None)?;
     let decision = size(&store, &second)?;
     assert_eq!(decision.basis, SizeBasis::RaisedAfterKill);
     assert_eq!(decision.granted_memory_bytes, Some(20 * GB));
+    Ok(())
+}
+
+#[trace("FR-017-AC-2")]
+#[test]
+fn only_a_kill_by_the_runs_own_cap_raises_and_the_result_names_the_cause() -> Result<()> {
+    for (end, cause, raised) in [
+        (End::NestedKill, "nested_scope", false),
+        (End::SharedKill, "shared_limit", false),
+        (End::UnexplainedKill, "unknown", false),
+        (End::Killed, "own_cap", true),
+    ] {
+        let root = tempfile::tempdir()?;
+        let (store, _) = fixture(root.path())?;
+        learn(&store, &[2 * GB, 2 * GB, 2 * GB])?;
+        let killed = submit(&store, CHECK, None)?;
+        assert_eq!(run(&store, &killed, end)?.0, 3 * GB);
+        let (state, config) = store.snapshot()?;
+        let line = crate::sizing::result_line(&state, state.find(&killed)?, &config, 1_000)?;
+        assert!(line.contains(&format!(" killed_by={cause} ")), "{line}");
+        let next = submit(&store, CHECK, None)?;
+        let decision = size(&store, &next)?;
+        assert_eq!(
+            decision.granted_memory_bytes,
+            Some(if raised { 16 * GB } else { 3 * GB }),
+            "{cause}"
+        );
+    }
+    Ok(())
+}
+
+#[trace("FR-017-AC-11", "FR-017-AC-12", "FR-017-CON-2")]
+#[test]
+fn a_large_peak_outlives_the_window_and_is_reserved_for_a_spread_kind() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, mut config) = fixture(root.path())?;
+    learn(&store, &[8 * GB])?;
+    learn(&store, &[GB; 25])?;
+    let id = submit(&store, CHECK, None)?;
+    // 25 runs of 1 GB filled the 20-run window; 8 GB + 50% still sets both sizes.
+    let decision = size(&store, &id)?;
+    assert_eq!(decision.granted_memory_bytes, Some(12 * GB));
+    assert_eq!(decision.reserved_memory_bytes, Some(12 * GB));
+    // A spread limit of 8 accepts the typical 1 GB peak for the reservation.
+    config.memory_history_spread_limit = 8;
+    save(&store, &config)?;
+    let decision = size(&store, &id)?;
+    assert_eq!(decision.granted_memory_bytes, Some(12 * GB));
+    assert_eq!(decision.reserved_memory_bytes, Some(1_500_000_000));
+    // With the retention period over, only the window counts.
+    config.memory_history_peak_days = 0;
+    save(&store, &config)?;
+    assert_eq!(size(&store, &id)?.granted_memory_bytes, Some(1_500_000_000));
+    Ok(())
+}
+
+#[trace("FR-017-AC-1")]
+#[test]
+fn a_kind_is_the_class_repository_and_cargo_selection() {
+    let kind = |command: &str| {
+        let command: Vec<_> = command.split(' ').map(str::to_owned).collect();
+        crate::sizing::Kind::new("point", "repo", &command)
+            .as_str()
+            .to_owned()
+    };
+    for (command, shape) in [
+        ("cargo test -j 4 -- --lib", "test"),
+        ("cargo +stable test --workspace", "test+workspace"),
+        ("cargo test --all", "test+workspace"),
+        ("cargo test --lib -p b -p a", "test+lib+p:a+p:b"),
+        ("/bin/cargo test --package=a -pb --lib", "test+lib+p:a+p:b"),
+        ("cargo test -p a --test it", "test+p:a+test:it"),
+        (
+            "env -u X A=1 cargo check --all-targets",
+            "check+all-targets",
+        ),
+        ("timeout -k 5 600 cargo build --bin x/y", "build+bin:x_y"),
+        ("nice -n 5 bash run.sh", "exec:bash"),
+        ("cargo fmt --all", "fmt+workspace"),
+    ] {
+        assert_eq!(kind(command), format!("point/repo/{shape}"), "{command}");
+    }
+    let many = |last: &str| {
+        let packages: String = (0..30).map(|n| format!(" -p package-{n}")).collect();
+        kind(&format!("cargo test{packages} -p {last}"))
+    };
+    assert!(many("a").len() < 64, "{}", many("a"));
+    assert_ne!(many("a"), many("b"));
+}
+
+#[trace("FR-017-AC-14", "FR-017-CON-1")]
+#[test]
+fn policy_set_adds_only_the_named_key() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("policy.json");
+    std::fs::write(&path, r#"{"host":"fixture","first_project":"SWM"}"#)?;
+    let store = Store::open(&root.path().join("state"), &path)?;
+    crate::policy::set(&store, "aging_ms", "50000")?;
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(
+        written,
+        serde_json::json!({"host": "fixture", "first_project": "SWM", "aging_ms": 50000})
+    );
     Ok(())
 }
 
@@ -275,6 +459,7 @@ fn live_admission_charges_measured_growth_instead_of_the_per_unit_estimate() -> 
     let root = tempfile::tempdir()?;
     let (store, mut config) = fixture(root.path())?;
     learn(&store, &[2 * GB, 2 * GB, 2 * GB])?;
+    let running = submit(&store, CHECK, None)?;
     let sized = submit(&store, CHECK, None)?;
     let unknown = submit(&store, &["cargo", "test", "-j", "4"], None)?;
     config.memory_admission = MemoryAdmissionMode::LiveAvailable;
@@ -286,20 +471,29 @@ fn live_admission_charges_measured_growth_instead_of_the_per_unit_estimate() -> 
     let mut sample = HostSample {
         host: config.host.clone(),
         observed_at_ms: 100,
-        memory_available_bytes: Some(4 * GB),
+        memory_available_bytes: Some(6 * GB),
         memory_available_error: None,
         disk_available_bytes: GB,
         load_one: 0.0,
         memory_pressure: Default::default(),
     };
-    let (state, _) = store.snapshot()?;
+    let (mut state, _) = store.snapshot()?;
     let clock = state.find(&sized)?.enqueued_clock_ms;
-    // 2 GB + 50% expected and the 1 GB floor exactly fit the 4 GB available.
+    grant_request(&mut state, &config, &running, 100, clock)?;
+    if let Some(record) = &mut state.find_mut(&running)?.lease_record {
+        record.latest_memory_sample = Some(MemorySample {
+            bytes: GB,
+            metric: MemoryMetric::Rss,
+            contributors: vec![],
+        });
+    }
+    // The running lease may grow from 1 GB to its 3 GB reservation. With 3 GB expected
+    // here and the 1 GB floor, that exactly fits the 6 GB available.
     assert_eq!(
         state.admission_reason(&sized, &config, Some(&sample), 100, clock)?,
         None
     );
-    sample.memory_available_bytes = Some(4 * GB - 1);
+    sample.memory_available_bytes = Some(6 * GB - 1);
     assert_eq!(
         state.admission_reason(&sized, &config, Some(&sample), 100, clock)?,
         Some("memory_growth_headroom")
@@ -427,7 +621,7 @@ fn metrics_compare_reserved_and_peak_bytes_by_kind_and_waits_by_class() -> Resul
     Ok(())
 }
 
-#[trace("FR-017-AC-1")]
+#[trace("FR-017-CON-1", "FR-017-CON-2")]
 #[test]
 fn history_keeps_the_released_store_format_and_a_bounded_number_of_kinds() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -472,7 +666,7 @@ fn history_keeps_the_released_store_format_and_a_bounded_number_of_kinds() -> Re
     Ok(())
 }
 
-#[trace("FR-017-AC-1")]
+#[trace("FR-017-CON-2")]
 #[test]
 fn history_policy_values_are_validated() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -485,6 +679,12 @@ fn history_policy_values_are_validated() -> Result<()> {
         ("memory_history_min_bytes", serde_json::json!(0)),
         ("memory_history_kinds", serde_json::json!(0)),
         ("memory_kill_raise_percent", serde_json::json!(0)),
+        (
+            "memory_history_reserve_headroom_percent",
+            serde_json::json!(1001),
+        ),
+        ("memory_history_spread_limit", serde_json::json!(0)),
+        ("memory_history_peak_days", serde_json::json!(366)),
         ("first_project", serde_json::json!(" ")),
     ] {
         let mut raw = valid.clone();
@@ -499,9 +699,9 @@ fn history_policy_values_are_validated() -> Result<()> {
 struct Recorded {
     class: String,
     repository: String,
-    command: String,
     jobs: u32,
     peak: u64,
+    command: Vec<String>,
 }
 
 fn recorded() -> Result<Vec<Recorded>> {
@@ -515,146 +715,238 @@ fn recorded() -> Result<Vec<Recorded>> {
             Ok(Recorded {
                 class: next()?.to_owned(),
                 repository: next()?.to_owned(),
-                command: next()?.to_owned(),
                 jobs: next()?.parse().map_err(|_| invalid())?,
                 peak: next()?.parse::<u64>().map_err(|_| invalid())? * 1_000_000,
+                command: next()?.split(' ').map(str::to_owned).collect(),
             })
         })
         .collect()
 }
 
-/// A queued request with the identity and job count of a recorded lease.
-fn replayed(state: &mut State, template: &Request, row: &Recorded) -> Request {
-    let mut request = template.clone();
-    request.sequence = state.next_sequence;
-    state.next_sequence += 1;
-    request.id = RequestId(format!("{}:r{}", state.store_id, request.sequence));
-    request.owner = format!("lane-{}", request.sequence);
-    request.class = row.class.clone();
-    request.telemetry.repo = row.repository.clone();
-    request.telemetry.subcommand = row.command.clone();
-    request.command = vec!["build".into()];
-    request.units = row.jobs;
-    request
+/// Policy of the recorded host: 66 GB of memory and 48 units.
+fn recorded_host(root: &Path) -> Config {
+    let per_job = [
+        ("arch-test", 8),
+        ("block", 12),
+        ("kani", 8),
+        ("must-fix", 14),
+        ("periodic", 16),
+        ("point", 12),
+    ];
+    Config {
+        capacity_units: 48,
+        maximum_units: 48,
+        total_memory_bytes: 66 * GB,
+        memory_reserve_bytes: 8 * GB,
+        memory_available_floor_bytes: 8 * GB,
+        memory_budget_bytes: Some(52 * GB),
+        memory_per_unit_bytes: GB,
+        memory_expected_peak_percent: 20,
+        memory_cap_overcommit_percent: 200,
+        max_request_memory: Some(16 * GB),
+        memory_reserve_per_job_bytes: 3 * GB,
+        memory_limit_per_job_bytes: 8 * GB,
+        memory_per_job_by_class: per_job.map(|(c, gb)| (c.to_owned(), gb * GB)).into(),
+        memory_history_min_bytes: 2 * GB,
+        memory_kill_raise_percent: 50,
+        ..policy(root)
+    }
 }
 
-/// Finish a replayed lease with its recorded peak, or as a kill when that exceeds its cap.
-fn complete(state: &mut State, config: &Config, request: Request, row: &Recorded) -> Result<bool> {
-    let id = request.id.clone();
-    let now = 100 + request.sequence;
-    state.requests = vec![request];
-    grant_request(state, config, &id, now, now)?;
-    let request = state.find_mut(&id)?;
-    let killed = request.memory_cap_bytes.is_some_and(|cap| row.peak > cap);
-    request.peak_rss_bytes = Some(row.peak.min(request.memory_cap_bytes.unwrap_or(row.peak)));
-    if killed {
-        request.stop = Some(StopReason::MemoryCap);
-    }
-    let completion = Completion {
-        code: (!killed).then_some(0),
-        ..Default::default()
-    };
-    state.finish(&id, completion, config, now, now)?;
-    state.requests.clear();
-    state.events.clear();
-    Ok(killed)
+struct Replay {
+    state: State,
+    template: Request,
 }
+
+impl Replay {
+    fn new(store: &Store) -> Result<Self> {
+        let seed = submit(store, &["build"], None)?;
+        let (mut state, _) = store.snapshot()?;
+        let mut template = state.find(&seed)?.clone();
+        template.memory_cap_bytes = None;
+        template.memory_reservation_bytes = None;
+        template.memory_limit_key = None;
+        state.memory_history = MemoryHistory::default();
+        state.requests.clear();
+        Ok(Self { state, template })
+    }
+
+    fn request(&mut self, row: &Recorded, named: Option<u64>) -> Request {
+        let mut request = self.template.clone();
+        request.sequence = self.state.next_sequence;
+        self.state.next_sequence += 1;
+        request.id = RequestId(format!("{}:r{}", self.state.store_id, request.sequence));
+        request.owner = format!("lane-{}", request.sequence);
+        request.class = row.class.clone();
+        request.telemetry.repo = row.repository.clone();
+        request.command = row.command.clone();
+        request.caller_cargo_build_jobs = Some(row.jobs.to_string());
+        request.units = row.jobs;
+        if named.is_some() {
+            request.memory_cap_bytes = named;
+            request.memory_reservation_bytes = named;
+            request.memory_limit_key = Some(Source::Named.to_string());
+        }
+        request
+    }
+
+    /// Run one lease to its end; `false` when its peak exceeded the cap it was granted.
+    fn attempt(&mut self, config: &Config, row: &Recorded) -> Result<(bool, Request)> {
+        let request = self.request(row, None);
+        let id = request.id.clone();
+        let now = 100 + request.sequence;
+        self.state.requests = vec![request];
+        grant_request(&mut self.state, config, &id, now, now)?;
+        let request = self.state.find_mut(&id)?;
+        let cap = request.memory_cap_bytes.unwrap_or(u64::MAX);
+        let killed = row.peak > cap;
+        request.peak_rss_bytes = Some(row.peak.min(cap));
+        if killed {
+            request.stop = Some(StopReason::MemoryCap);
+        }
+        let granted = request.clone();
+        let completion = Completion {
+            code: (!killed).then_some(0),
+            ..Default::default()
+        };
+        self.state.finish(&id, completion, config, now, now)?;
+        self.state.requests.clear();
+        self.state.events.clear();
+        Ok((!killed, granted))
+    }
+
+    /// Queue `rows` on an idle host and admit in order until one has to wait.
+    fn admitted(
+        &mut self,
+        config: &Config,
+        rows: &[Recorded],
+        named: Option<u64>,
+    ) -> Result<(usize, u64)> {
+        self.state.requests.clear();
+        for row in rows {
+            let request = self.request(row, named);
+            self.state.requests.push(request);
+        }
+        let sample = HostSample {
+            host: config.host.clone(),
+            observed_at_ms: 100,
+            memory_available_bytes: Some(config.total_memory_bytes),
+            memory_available_error: None,
+            disk_available_bytes: GB,
+            load_one: 0.0,
+            memory_pressure: Default::default(),
+        };
+        let first = self.state.requests.first().map_or(0, |r| r.sequence);
+        let clock = self.template.enqueued_clock_ms;
+        let (mut count, mut peaks) = (0, 0);
+        while let Some((id, sequence)) = self
+            .state
+            .next(config, clock)
+            .map(|r| (r.id.clone(), r.sequence))
+        {
+            if self
+                .state
+                .admission_reason(&id, config, Some(&sample), 100, clock)?
+                .is_some()
+            {
+                break;
+            }
+            grant_request(&mut self.state, config, &id, 100, clock)?;
+            count += 1;
+            let row = usize::try_from(sequence - first).unwrap_or(usize::MAX);
+            peaks += rows.get(row).map_or(0, |row| row.peak);
+        }
+        self.state.requests.clear();
+        self.state.events.clear();
+        Ok((count, peaks))
+    }
+}
+
+/// Queues of 40 leases, each following the leases that supplied its history.
+const QUEUE: usize = 40;
 
 #[trace("FR-017-AC-9")]
 #[test]
-fn recorded_replay_admits_more_measured_than_flat_builds_and_covers_every_peak() -> Result<()> {
+fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (store, mut config) = fixture(root.path())?;
-    config.capacity_units = 48;
-    config.maximum_units = 48;
-    config.total_memory_bytes = 66 * GB;
-    config.memory_reserve_bytes = 14 * GB;
-    config.memory_budget_bytes = Some(52 * GB);
-    config.max_request_memory = Some(16 * GB);
-    config.memory_history_min_bytes = 2 * GB;
-    config.memory_per_unit_bytes = GB;
-    let seed = submit(&store, &["build"], None)?;
-    let (mut state, _) = store.snapshot()?;
-    let mut template = state.find(&seed)?.clone();
-    template.memory_cap_bytes = None;
-    template.memory_reservation_bytes = None;
-    template.memory_limit_key = None;
+    let (store, _) = fixture(root.path())?;
     let rows = recorded()?;
-
-    // In order, each lease sized only from the leases before it: a peak that outgrows its
-    // history is killed and raises its kind. These are the leases that would have rerun.
-    state.memory_history = MemoryHistory::default();
-    let mut kills = 0;
-    for row in &rows {
-        let request = replayed(&mut state, &template, row);
-        kills += usize::from(complete(&mut state, &config, request, row)?);
-    }
-    assert!(
-        kills * 50 <= rows.len(),
-        "{kills} of {} leases outgrew their history",
-        rows.len()
-    );
-
-    // Sized from the whole record, no recorded peak exceeds its kind's cap.
-    config.memory_rss_window_requests = 1000;
-    state.memory_history = MemoryHistory::default();
-    for row in &rows {
-        let mut request = replayed(&mut state, &template, row);
-        request.memory_cap_bytes = Some(16 * GB);
-        request.memory_limit_key = Some(Source::Named.to_string());
-        assert!(!complete(&mut state, &config, request, row)?);
-    }
-    for row in &rows {
-        let request = replayed(&mut state, &template, row);
-        let cap = allocation(&state, &request, &config, row.jobs)?.cap;
-        assert!(row.peak <= cap, "peak {} exceeds cap {cap}", row.peak);
-    }
-
-    // Queue the same evenly spaced sample of the record at flat and at measured sizes.
-    let sample = HostSample {
-        host: config.host.clone(),
-        observed_at_ms: 100,
-        memory_available_bytes: Some(66 * GB),
-        memory_available_error: None,
-        disk_available_bytes: GB,
-        load_one: 0.0,
-        memory_pressure: Default::default(),
-    };
-    for mode in [
-        MemoryAdmissionMode::LeaseAccounted,
-        MemoryAdmissionMode::LiveAvailable,
-    ] {
-        config.memory_admission = mode;
-        let mut admitted = [0_usize; 2];
-        for (count, flat) in admitted.iter_mut().zip([true, false]) {
-            state.requests.clear();
-            for row in rows.iter().step_by(rows.len() / 40) {
-                let mut request = replayed(&mut state, &template, row);
-                if flat {
-                    request.memory_cap_bytes = Some(16 * GB);
-                    request.memory_reservation_bytes = Some(16 * GB);
-                    request.memory_limit_key = Some(Source::Named.to_string());
+    let host = recorded_host(root.path());
+    let mut admitted = std::collections::BTreeMap::new();
+    for headroom in [50, 25, 10, 0] {
+        let config = Config {
+            memory_history_reserve_headroom_percent: headroom,
+            ..host.clone()
+        };
+        let mut replay = Replay::new(&store)?;
+        let (mut kills, mut killed, mut most) = (0, 0, 0);
+        let (mut sized, mut over) = (0, 0);
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 && index % 200 == 0 {
+                let queue = rows.get(index..index + QUEUE).unwrap_or_default();
+                for mode in [
+                    MemoryAdmissionMode::LeaseAccounted,
+                    MemoryAdmissionMode::LiveAvailable,
+                ] {
+                    let config = Config {
+                        memory_admission: mode,
+                        ..config.clone()
+                    };
+                    for named in [Some(16 * GB), Some(8 * GB), None] {
+                        let (count, peaks) = replay.admitted(&config, queue, named)?;
+                        let total = admitted
+                            .entry((headroom, mode == MemoryAdmissionMode::LiveAvailable, named))
+                            .or_insert((0, 0, 0));
+                        total.0 += count;
+                        total.1 += peaks;
+                        total.2 = total.2.max(peaks);
+                    }
                 }
-                state.requests.push(request);
             }
-            let clock = template.enqueued_clock_ms;
-            while let Some(id) = state.next(&config, clock).map(|r| r.id.clone()) {
-                if state
-                    .admission_reason(&id, &config, Some(&sample), 100, clock)?
-                    .is_some()
+            // Sized only from the leases before it, and rerun until it finishes.
+            let mut attempts = 0;
+            loop {
+                let (finished, granted) = replay.attempt(&config, row)?;
+                if attempts == 0
+                    && granted
+                        .memory_limit_key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("history."))
                 {
+                    sized += 1;
+                    over += usize::from(granted.reservation_bytes() < row.peak);
+                }
+                if finished {
                     break;
                 }
-                grant_request(&mut state, &config, &id, 100, clock)?;
-                *count += 1;
+                attempts += 1;
+                assert!(attempts <= 2, "a lease was killed {attempts} times");
             }
+            kills += attempts;
+            killed += usize::from(attempts > 0);
+            most = most.max(attempts);
         }
         eprintln!(
-            "replay mode={mode:?} kills={kills} flat={} measured={}",
-            admitted[0], admitted[1]
+            "replay reserve_headroom={headroom}% leases={} sized={sized} over_reservation={over} killed_leases={killed} kills={kills} most_per_lease={most}",
+            rows.len()
         );
-        assert_eq!(admitted[0], 3, "52 GB holds three 16 GB builds");
-        assert!(admitted[1] > admitted[0], "{mode:?}: {admitted:?}");
+        assert!(killed * 50 <= rows.len(), "{killed} leases were killed");
+    }
+    let above = |size: u64| rows.iter().filter(|row| row.peak > size).count();
+    eprintln!(
+        "replay flat kills: 16 GB={} 8 GB={}",
+        above(16 * GB),
+        above(8 * GB)
+    );
+    for ((headroom, live, named), (count, peaks, most)) in &admitted {
+        eprintln!(
+            "replay reserve_headroom={headroom}% live={live} flat={named:?} admitted={count} mean_peak_sum={} largest_peak_sum={most}",
+            peaks / 6
+        );
+    }
+    for live in [false, true] {
+        let count = |named| admitted.get(&(50, live, named)).map_or(0, |total| total.0);
+        assert!(count(None) > count(Some(16 * GB)), "live={live}");
     }
     Ok(())
 }

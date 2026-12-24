@@ -110,9 +110,10 @@ ix-build run --class point --ticket ABC-123 -- cargo test
 ```
 
 ix-build sizes the request from the measured peaks of earlier runs of the same
-kind: the same class, repository and command shape (`cargo test`, `cargo check`, a script name).
-The hard cap is the largest recent peak plus headroom. The reservation is a typical peak plus headroom.
-A run killed for exceeding its own cap raises the next run of its kind.
+kind: the same class, repository and command shape.
+The shape includes Cargo's package and target selection, so `cargo test --workspace` and `cargo test -p parser` are different kinds.
+The hard cap is the largest retained peak plus headroom. The reservation is a typical peak plus headroom.
+After one kill by its own cap, the next run of the kind gets at least the policy default. After a second kill it gets the maximum.
 A kind with fewer than `memory_history_min_runs` runs gets the policy default for its class.
 
 The run's final result states the decision, and `status` reports the same facts in each request's `size`:
@@ -121,6 +122,7 @@ The run's final result states the decision, and `status` reports the same facts 
 result request=store-a:r42 state=succeeded class=point waited=4.0s waited_for=memory_budget:4.0s size_asked=none size_granted=3000000000 size_reserved=3000000000 size_peak=1000000000 size_basis=history size_runs=3 kind=point/sample/check
 ```
 
+A memory kill adds `killed_by`: `own_cap`, `nested_scope`, `shared_limit` or `unknown`.
 `size_basis` is `history`, `raised_after_kill`, `policy_default` or `request`.
 The [size and order reference](reference.md#sizes-from-measured-history) lists the rules and policy keys.
 

@@ -3,7 +3,7 @@
 
 use crate::config::Config;
 use crate::model::{Phase, Request};
-use crate::sizing::{Kind, Run};
+use crate::sizing::{KillCause, Kind, Run};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,6 +25,10 @@ struct Observation {
 }
 
 impl Observation {
+    fn killed(&self) -> bool {
+        self.reason.as_deref() == Some("rss_cap")
+    }
+
     fn matches(&self, request: &Request) -> bool {
         self.request_id == request.id.0
             && self.generation == request.worker_generation
@@ -34,6 +38,36 @@ impl Observation {
             && self.signal == request.signal
             && self.reason == request.reason
     }
+}
+
+fn peak_period_ms(config: &Config) -> u64 {
+    u64::from(config.memory_history_peak_days).saturating_mul(24 * 60 * 60 * 1000)
+}
+
+/// Keep the newest `window` runs, and older runs of the period that no later run outgrew.
+/// A finished run outgrows any smaller one; a kill, whose need is unknown, outgrows only
+/// finished runs. At most `window` older runs stay, the smallest going first.
+#[implements("FR-017-AC-12")]
+fn retain_peaks(samples: &mut Vec<Observation>, window: usize, period_ms: u64) {
+    let newest = samples.last().map_or(0, |sample| sample.finished_at_ms);
+    let (mut finished, mut any) = (0, 0);
+    let mut older = Vec::new();
+    let mut recent = Vec::new();
+    for (age, sample) in std::mem::take(samples).into_iter().rev().enumerate() {
+        let outgrown = sample.per_job <= if sample.killed() { finished } else { any };
+        any = any.max(sample.per_job);
+        if !sample.killed() {
+            finished = finished.max(sample.per_job);
+        }
+        if age < window {
+            recent.push(sample);
+        } else if !outgrown && newest.saturating_sub(sample.finished_at_ms) <= period_ms {
+            older.push(sample);
+        }
+    }
+    let excess = older.len().saturating_sub(window);
+    samples.extend(older.into_iter().skip(excess).rev());
+    samples.extend(recent.into_iter().rev());
 }
 
 /// Rolling per-job peak RSS observations, oldest first within each key: a priority
@@ -53,7 +87,10 @@ impl MemoryHistory {
         let Some(peak) = request.peak_rss_bytes else {
             return;
         };
-        self.push(request.class.clone(), request, peak, window);
+        if let Some(samples) = self.push(request.class.clone(), request, peak) {
+            let excess = samples.len().saturating_sub(window);
+            samples.drain(..excess);
+        }
     }
 
     /// Retain a run that shows what its kind needs: one that ended by itself, or one
@@ -62,14 +99,16 @@ impl MemoryHistory {
     fn record_kind(&mut self, request: &Request, config: &Config) {
         let ended = request.stop.is_none() && request.exit_code.is_some();
         let peak = request.peak_rss_bytes.unwrap_or(0);
-        let bytes = if crate::sizing::killed_by_own_cap(request) {
+        let bytes = if crate::sizing::kill_cause(request) == Some(KillCause::OwnCap) {
             peak.max(request.memory_cap_bytes.unwrap_or(0))
         } else if ended {
             peak
         } else {
             return;
         };
-        self.push(
+        let window = config.memory_rss_window_requests;
+        let period_ms = peak_period_ms(config);
+        if let Some(samples) = self.push(
             format!(
                 "{}{JOBS}{}",
                 Kind::of(request).as_str(),
@@ -77,22 +116,27 @@ impl MemoryHistory {
             ),
             request,
             bytes,
-            config.memory_rss_window_requests,
-        );
+        ) {
+            retain_peaks(samples, window, period_ms);
+        }
         self.bound_kinds(config.memory_history_kinds);
     }
 
-    fn push(&mut self, key: String, request: &Request, bytes: u64, window: usize) {
+    /// Append one run and return the key's runs for trimming; `None` when it is not usable.
+    fn push(
+        &mut self,
+        key: String,
+        request: &Request,
+        bytes: u64,
+    ) -> Option<&mut Vec<Observation>> {
         let jobs = request.memory_parallelism;
-        let Some(finished_at_ms) = request.ended_at_ms else {
-            return;
-        };
-        if bytes == 0 || jobs == 0 || window == 0 || !request.phase.terminal() {
-            return;
+        let finished_at_ms = request.ended_at_ms?;
+        if bytes == 0 || jobs == 0 || !request.phase.terminal() {
+            return None;
         }
         let samples = self.0.entry(key).or_default();
         if samples.iter().any(|sample| sample.matches(request)) {
-            return;
+            return None;
         }
         samples.push(Observation {
             request_id: request.id.0.clone(),
@@ -104,8 +148,7 @@ impl MemoryHistory {
             reason: request.reason.clone(),
             per_job: bytes.div_ceil(u64::from(jobs)),
         });
-        let excess = samples.len().saturating_sub(window);
-        samples.drain(..excess);
+        Some(samples)
     }
 
     /// Forget the kinds that ran longest ago once more than `limit` are retained.
@@ -122,8 +165,10 @@ impl MemoryHistory {
         }
     }
 
-    /// The most recent runs of a kind at any job count, newest first.
-    pub(crate) fn runs(&self, kind: &Kind, window: usize) -> Vec<Run> {
+    /// Runs of a kind at any job count, newest first: the recent window, and older runs
+    /// inside the peak retention period.
+    #[implements("FR-017-AC-1", "FR-017-AC-12")]
+    pub(crate) fn runs(&self, kind: &Kind, config: &Config) -> Vec<Run> {
         let prefix = format!("{}{JOBS}", kind.as_str());
         let mut runs: Vec<_> = self
             .0
@@ -131,16 +176,22 @@ impl MemoryHistory {
             .map_while(|(key, samples)| Some((key.strip_prefix(&prefix)?, samples)))
             .filter_map(|(jobs, samples)| Some((jobs.parse::<u32>().ok()?, samples)))
             .flat_map(|(jobs, samples)| {
-                samples.iter().map(move |sample| Run {
+                samples.iter().rev().map(move |sample| Run {
                     finished_at_ms: sample.finished_at_ms,
                     jobs,
                     bytes: sample.per_job.saturating_mul(u64::from(jobs)),
-                    killed: sample.reason.as_deref() == Some("rss_cap"),
+                    killed: sample.killed(),
+                    recent: false,
                 })
             })
             .collect();
         runs.sort_by_key(|run| std::cmp::Reverse(run.finished_at_ms));
-        runs.truncate(window);
+        let newest = runs.first().map_or(0, |run| run.finished_at_ms);
+        for run in runs.iter_mut().take(config.memory_rss_window_requests) {
+            run.recent = true;
+        }
+        let period_ms = peak_period_ms(config);
+        runs.retain(|run| run.recent || newest.saturating_sub(run.finished_at_ms) <= period_ms);
         runs
     }
 

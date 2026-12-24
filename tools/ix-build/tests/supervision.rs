@@ -2367,7 +2367,7 @@ fn cancel_build_lock_scenario(nested_scope: bool) -> TestResult {
 }
 
 /// Provenance: SWM-394.
-/// Trace: FR-005-AC-4, FR-005-AC-7
+/// Trace: FR-005-AC-4, FR-005-AC-7, FR-017-AC-7
 #[test]
 fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> TestResult {
     let harness = Harness::new(1, 120000)?;
@@ -2495,6 +2495,19 @@ fn cancelling_a_compiling_cargo_lease_terms_then_kills_and_reaps_the_group() -> 
             .collect::<Vec<_>>(),
         vec![request["message"].as_str().ok_or("diagnostic missing")?]
     );
+    let results: Vec<_> = caller
+        .lines()
+        .filter(|line| line.starts_with("result request="))
+        .collect();
+    assert_eq!(results.len(), 1, "{caller}");
+    for part in [
+        " state=cancelled ",
+        " waited_for=",
+        " size_asked=none ",
+        " size_basis=policy_default ",
+    ] {
+        assert!(results[0].contains(part), "{part}: {caller}");
+    }
     assert!(
         !caller.contains("watchdog supervision unavailable"),
         "{caller}"

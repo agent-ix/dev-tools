@@ -1,20 +1,29 @@
 // SPDX-License-Identifier: MIT
 //! Request sizes derived from the measured peaks of earlier runs of the same kind.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fmt;
+use std::path::Path;
 
 use ix_build::wire::{SizeBasis, SizeDecision};
 use ix_trace_rs::implements;
+use sha2::{Digest, Sha256};
 
 use crate::config::{Config, MemoryAdmissionMode};
 use crate::error::Result;
 use crate::memory_history::MemoryHistory;
-use crate::model::{Phase, Request, State};
-use crate::telemetry::EventTelemetry;
+use crate::model::{MemoryMetric, Phase, Request, State, StopReason};
 
 const NAMED: &str = "request.memory_bytes";
 const MEASURED: &str = "history.measured_peak";
 const RAISED: &str = "history.raised_after_kill";
+
+/// A kill counts against the run's own cap from this share of the cap: the kernel can
+/// refuse the last charge slightly below the limit.
+const OWN_CAP_PERCENT: u64 = 99;
+/// Longer shapes keep a digest instead of the full selection.
+const MAX_SHAPE_BYTES: usize = 96;
 
 /// Identity of repeated builds: priority class, repository and command shape.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -22,23 +31,17 @@ pub(crate) struct Kind(String);
 
 impl Kind {
     #[implements("FR-017-AC-1")]
-    pub(crate) fn new(class: &str, telemetry: &EventTelemetry) -> Self {
-        let part = |value: &str| {
-            if value.is_empty() {
-                "other".to_owned()
-            } else {
-                value.replace(['/', '#'], "_")
-            }
-        };
+    pub(crate) fn new(class: &str, repo: &str, command: &[String]) -> Self {
+        let repo = if repo.is_empty() { "other" } else { repo };
         Self(format!(
             "{class}/{}/{}",
-            part(&telemetry.repo),
-            part(&telemetry.subcommand)
+            plain(repo),
+            command_shape(command)
         ))
     }
 
     pub(crate) fn of(request: &Request) -> Self {
-        Self::new(&request.class, &request.telemetry)
+        Self::new(&request.class, &request.telemetry.repo, &request.command)
     }
 
     /// Every kind too rare to be exported on its own.
@@ -55,6 +58,112 @@ impl Kind {
         let mut parts = self.0.splitn(3, '/');
         std::array::from_fn(|_| parts.next().unwrap_or("other"))
     }
+}
+
+/// Replace every character that history keys and `key=value` output reserve.
+fn plain(value: &str) -> String {
+    let kept = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    value
+        .chars()
+        .map(|c| if kept(c) { c } else { '_' })
+        .collect()
+}
+
+/// The command behind any `env`, `timeout` and `nice` prefixes.
+fn unwrapped(command: &[String]) -> &[String] {
+    let mut rest = command;
+    while let Some(prefix) = rest.first().and_then(|argument| base_name(argument)) {
+        let skip = match prefix.as_str() {
+            "env" => crate::runtime::env_prefix_length(rest),
+            // `timeout [option]... duration command` and `nice [option]... command`.
+            "timeout" | "nice" => {
+                let mut index = 1;
+                while let Some(option) = rest.get(index).filter(|a| a.starts_with('-')) {
+                    let separate = matches!(
+                        option.as_str(),
+                        "-k" | "--kill-after" | "-s" | "--signal" | "-n" | "--adjustment"
+                    );
+                    index += 1 + usize::from(separate);
+                }
+                Some(index + usize::from(prefix == "timeout"))
+            }
+            _ => None,
+        };
+        match skip.filter(|skip| *skip > 0).and_then(|n| rest.get(n..)) {
+            Some(inner) if !inner.is_empty() => rest = inner,
+            _ => break,
+        }
+    }
+    rest
+}
+
+fn base_name(argument: &str) -> Option<String> {
+    Path::new(argument)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// Package and target selection of a Cargo command, sorted so argument order is ignored.
+fn cargo_selection(arguments: &[String]) -> BTreeSet<String> {
+    let mut selection = BTreeSet::new();
+    let mut arguments = arguments.iter().take_while(|a| *a != "--");
+    while let Some(argument) = arguments.next() {
+        let (name, inline) = match argument.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => match argument.strip_prefix("-p").filter(|v| !v.is_empty()) {
+                Some(package) => ("-p", Some(package)),
+                None => (argument.as_str(), None),
+            },
+        };
+        match name {
+            "--workspace" | "--all" => {
+                selection.insert("workspace".to_owned());
+            }
+            "--all-targets" | "--lib" | "--bins" | "--tests" | "--examples" | "--benches"
+            | "--doc" => {
+                selection.insert(name.trim_start_matches('-').to_owned());
+            }
+            "-p" | "--package" | "--exclude" | "--bin" | "--test" | "--example" | "--bench" => {
+                let label = match name {
+                    "-p" | "--package" => "p",
+                    other => other.trim_start_matches('-'),
+                };
+                let value = inline.or_else(|| arguments.next().map(String::as_str));
+                selection.insert(format!("{label}:{}", plain(value.unwrap_or_default())));
+            }
+            _ => {}
+        }
+    }
+    selection
+}
+
+/// Cargo subcommand with its selection, such as `test+lib+p:name`, or `exec:<program>`.
+#[implements("FR-017-AC-1")]
+fn command_shape(command: &[String]) -> String {
+    let command = unwrapped(command);
+    let arguments: Vec<OsString> = command.iter().map(Into::into).collect();
+    let shape = if let Some(subcommand) = crate::sample::cargo_subcommand(&arguments, "cargo") {
+        let start = command.iter().position(|argument| argument == subcommand);
+        let rest = start
+            .and_then(|index| command.get(index + 1..))
+            .unwrap_or_default();
+        std::iter::once(plain(subcommand))
+            .chain(cargo_selection(rest))
+            .collect::<Vec<_>>()
+            .join("+")
+    } else {
+        match command.first().and_then(|argument| base_name(argument)) {
+            Some(program) => format!("exec:{}", plain(&program)),
+            None => "other".to_owned(),
+        }
+    };
+    if shape.len() <= MAX_SHAPE_BYTES {
+        return shape;
+    }
+    let digest = Sha256::digest(shape.as_bytes());
+    let digest: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let base = shape.split('+').next().unwrap_or("other");
+    format!("{}+{digest}", base.get(..32).unwrap_or(base))
 }
 
 /// Where a hard cap came from, stored as the request's `memory_limit_key`.
@@ -117,6 +226,8 @@ pub(crate) struct Measured {
     pub reservation: u64,
     pub runs: u32,
     pub raised: bool,
+    /// Job count the size covers; below the requested count when that would not fit.
+    pub jobs: u32,
 }
 
 impl Measured {
@@ -136,18 +247,63 @@ pub(crate) struct Run {
     /// Peak bytes, or at least the cap when the run was killed for exceeding it.
     pub bytes: u64,
     pub killed: bool,
+    /// Within the policy window; older runs are retained only as the largest peaks.
+    pub recent: bool,
 }
 
-/// True when this request's own cap ended it; a nested scope's kill says nothing about the cap.
+/// What a memory kill ran into.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KillCause {
+    OwnCap,
+    NestedScope,
+    /// The limit shared by all leases, or the host.
+    SharedLimit,
+    Unknown,
+}
+
+impl KillCause {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::OwnCap => "own_cap",
+            Self::NestedScope => "nested_scope",
+            Self::SharedLimit => "shared_limit",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Attribute a memory kill from the peak measured against the request's own cap.
 #[implements("FR-017-AC-2")]
-pub(crate) fn killed_by_own_cap(request: &Request) -> bool {
-    let nested = request.lease_record.as_ref().is_some_and(|record| {
+pub(crate) fn kill_cause(request: &Request) -> Option<KillCause> {
+    if request.stop != Some(StopReason::MemoryCap) {
+        return None;
+    }
+    let record = request.lease_record.as_ref();
+    let nested = record.is_some_and(|record| {
         record
             .oom_scope
             .as_ref()
             .is_some_and(|scope| Some(scope) != record.memory_scope.as_ref())
     });
-    request.stop == Some(crate::model::StopReason::MemoryCap) && !nested
+    if nested {
+        return Some(KillCause::NestedScope);
+    }
+    let sample = record.and_then(|record| record.memory_sample.as_ref());
+    let peak = request
+        .peak_rss_bytes
+        .max(sample.map(|sample| sample.bytes))
+        .unwrap_or(0);
+    let reached = request
+        .memory_cap_bytes
+        .is_some_and(|cap| u128::from(peak) * 100 >= u128::from(cap) * u128::from(OWN_CAP_PERCENT));
+    Some(if reached {
+        KillCause::OwnCap
+    } else if sample.is_some_and(|sample| sample.metric == MemoryMetric::CgroupMemoryPeak) {
+        // The kernel's own peak for the scope stayed below the scope's limit.
+        KillCause::SharedLimit
+    } else {
+        KillCause::Unknown
+    })
 }
 
 fn percent(bytes: u64, percent: u64) -> u64 {
@@ -173,77 +329,201 @@ fn ceiling(config: &Config, class: &str) -> u64 {
         .min(budget)
 }
 
-/// Size `jobs` parallel jobs of a kind from its retained runs, or `None` when the
-/// policy default applies. `default_cap` is that default, when policy can grant it.
-#[implements("FR-017-AC-1", "FR-017-AC-2", "FR-017-AC-3")]
+/// `bytes` measured with `from` jobs, in proportion to `to` jobs.
+fn proportional(bytes: u64, from: u32, to: u32) -> u64 {
+    let scaled = (u128::from(bytes) * u128::from(to.max(1))).div_ceil(u128::from(from.max(1)));
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+/// Retained runs that decide a kind's size, with the policy percentages applied to them.
+struct Evidence {
+    /// Finished runs, and the kills no later run has answered.
+    runs: Vec<Run>,
+    unanswered_kills: usize,
+    min_runs: usize,
+    headroom: u64,
+    raise: u64,
+}
+
+impl Evidence {
+    /// `runs` are newest first. A kill is answered once a later run finished with a peak
+    /// at or above the killed cap; that peak then speaks for the kind.
+    #[implements("FR-017-AC-2")]
+    fn new(runs: Vec<Run>, config: &Config) -> Self {
+        let mut largest_later = 0;
+        let runs: Vec<_> = runs
+            .into_iter()
+            .filter(|run| {
+                if run.killed {
+                    return run.bytes > largest_later;
+                }
+                largest_later = largest_later.max(run.bytes);
+                true
+            })
+            .collect();
+        let headroom = 100 + u64::from(config.memory_history_headroom_percent);
+        Self {
+            unanswered_kills: runs.iter().filter(|run| run.killed).count(),
+            min_runs: config.memory_history_min_runs,
+            headroom,
+            raise: headroom.max(100 + u64::from(config.memory_kill_raise_percent)),
+            runs,
+        }
+    }
+
+    /// Enough runs used at least `jobs` to bound that count directly.
+    #[implements("FR-017-AC-13")]
+    fn covers(&self, jobs: u32) -> bool {
+        self.runs.iter().filter(|run| run.jobs >= jobs).count() >= self.min_runs
+    }
+
+    /// Bytes a run predicts for `jobs`. A run with at least as many jobs is a direct
+    /// bound; one with fewer is scaled up until enough runs cover `jobs`.
+    fn demand(&self, run: &Run, jobs: u32) -> u64 {
+        if run.jobs >= jobs || self.covers(jobs) {
+            run.bytes
+        } else {
+            proportional(run.bytes, run.jobs, jobs)
+        }
+    }
+
+    fn allowance(&self, run: &Run, bytes: u64) -> u64 {
+        percent(
+            bytes,
+            if run.killed {
+                self.raise
+            } else {
+                self.headroom
+            },
+        )
+    }
+
+    fn cap(&self, jobs: u32) -> u64 {
+        let sizes = self.runs.iter();
+        sizes
+            .map(|run| self.allowance(run, self.demand(run, jobs)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether `jobs` can run below `ceiling`: enough runs already did, or the size in
+    /// proportion to the job count fits.
+    #[implements("FR-017-AC-10")]
+    fn fits(&self, jobs: u32, ceiling: u64) -> bool {
+        let proven = self.unanswered_kills == 0
+            && self.covers(jobs)
+            && self.runs.iter().all(|run| run.bytes <= ceiling);
+        proven
+            || self.runs.iter().all(|run| {
+                let bytes = if run.jobs > jobs {
+                    proportional(run.bytes, run.jobs, jobs)
+                } else {
+                    self.demand(run, jobs)
+                };
+                self.allowance(run, bytes) <= ceiling
+            })
+    }
+
+    /// Nearest-rank percentile of the recent peaks. Runs scaled up from fewer jobs also
+    /// stand on their own, so a few small direct runs cannot pull the value down.
+    fn typical(&self, jobs: u32, percentile: u32) -> u64 {
+        let rank = |mut demands: Vec<u64>| {
+            demands.sort_unstable();
+            let rank = demands
+                .len()
+                .saturating_mul(usize::try_from(percentile).unwrap_or(100))
+                .div_ceil(100);
+            demands.get(rank.saturating_sub(1)).copied().unwrap_or(0)
+        };
+        let recent = || self.runs.iter().filter(|run| run.recent);
+        let all = rank(recent().map(|run| self.demand(run, jobs)).collect());
+        if self.covers(jobs) {
+            return all;
+        }
+        let fewer = recent().filter(|run| run.jobs < jobs);
+        all.max(rank(fewer.map(|run| self.demand(run, jobs)).collect()))
+    }
+
+    fn largest(&self, jobs: u32) -> u64 {
+        let demands = self.runs.iter().map(|run| self.demand(run, jobs));
+        demands.max().unwrap_or(0)
+    }
+}
+
+/// What a request asks of its kind's history.
+pub(crate) struct Demand<'a> {
+    pub class: &'a str,
+    pub kind: Kind,
+    pub jobs: u32,
+    /// ix-build sets the command's job count, so it can grant fewer.
+    pub adjustable: bool,
+    /// The policy default cap at these jobs, when policy can grant it.
+    pub default_cap: Option<u64>,
+}
+
+/// Size a request from its kind's retained runs, or `None` when the policy default applies.
+#[implements(
+    "FR-017-AC-1",
+    "FR-017-AC-2",
+    "FR-017-AC-3",
+    "FR-017-AC-10",
+    "FR-017-AC-11"
+)]
 pub(crate) fn measure(
     history: &MemoryHistory,
     config: &Config,
-    class: &str,
-    kind: &Kind,
-    jobs: u32,
-    default_cap: Option<u64>,
+    demand: &Demand<'_>,
 ) -> Option<Measured> {
-    let ceiling = ceiling(config, class);
+    let ceiling = ceiling(config, demand.class);
     // A minimum above the retained window turns history sizing off.
     if ceiling == 0 || config.memory_history_min_runs > config.memory_rss_window_requests {
         return None;
     }
-    let runs = history.runs(kind, config.memory_rss_window_requests);
-    let killed = runs.iter().any(|run| run.killed);
-    let enough = runs.len() >= config.memory_history_min_runs;
-    if !enough && !killed {
+    let evidence = Evidence::new(history.runs(&demand.kind, config), config);
+    let recent = evidence.runs.iter().filter(|run| run.recent).count();
+    let kills = evidence.unanswered_kills;
+    if recent < config.memory_history_min_runs && kills == 0 {
         return None;
     }
-    let jobs = u64::from(jobs.max(1));
-    // More jobs never need less memory, so a run at this job count or above bounds
-    // the request directly. Otherwise assume memory grows in step with the jobs.
-    let covered = runs.iter().any(|run| u64::from(run.jobs) >= jobs);
-    let demand = |run: &Run| {
-        if covered {
-            run.bytes
-        } else {
-            let ran = u64::from(run.jobs.max(1));
-            let scaled = (u128::from(run.bytes) * u128::from(jobs)).div_ceil(u128::from(ran));
-            u64::try_from(scaled).unwrap_or(u64::MAX)
-        }
+    let requested = demand.jobs.max(1);
+    let jobs = if demand.adjustable {
+        let mut counts = (1..=requested).rev();
+        counts.find(|n| evidence.fits(*n, ceiling)).unwrap_or(1)
+    } else {
+        requested
     };
-    let headroom = 100 + u64::from(config.memory_history_headroom_percent);
-    let raise = 100 + u64::from(config.memory_kill_raise_percent);
-    let allowance = |run: &Run| {
-        percent(
-            demand(run),
-            if run.killed {
-                raise.max(headroom)
-            } else {
-                headroom
-            },
-        )
-    };
-    let largest = runs.iter().max_by_key(|run| allowance(run))?;
-    let mut cap = allowance(largest).max(config.memory_history_min_bytes);
-    if !enough {
-        cap = cap.max(default_cap.unwrap_or(0));
+    let mut cap = evidence.cap(jobs).max(config.memory_history_min_bytes);
+    if kills > 0 {
+        cap = cap.max(demand.default_cap.unwrap_or(ceiling));
+    }
+    if kills > 1 {
+        cap = ceiling;
     }
     let cap = cap.min(ceiling);
-    let reservation = if runs.first().is_some_and(|newest| newest.killed) {
+    let reservation = if kills > 0 {
         cap
     } else {
-        let mut demands: Vec<_> = runs.iter().map(demand).collect();
-        demands.sort_unstable();
-        let rank = demands
-            .len()
-            .saturating_mul(usize::try_from(config.memory_history_reserve_percentile).ok()?)
-            .div_ceil(100);
-        percent(*demands.get(rank.saturating_sub(1))?, headroom)
-            .max(config.memory_history_min_bytes)
-            .min(cap)
+        let typical = evidence.typical(jobs, config.memory_history_reserve_percentile);
+        let largest = evidence.largest(jobs);
+        let spread = u128::from(typical) * u128::from(config.memory_history_spread_limit);
+        let expected = if u128::from(largest) > spread {
+            largest
+        } else {
+            typical
+        };
+        percent(
+            expected,
+            100 + u64::from(config.memory_history_reserve_headroom_percent),
+        )
+        .max(config.memory_history_min_bytes)
+        .min(cap)
     };
     Some(Measured {
         cap,
         reservation,
-        runs: u32::try_from(runs.len()).unwrap_or(u32::MAX),
-        raised: largest.killed,
+        runs: u32::try_from(evidence.runs.len()).unwrap_or(u32::MAX),
+        raised: kills > 0,
+        jobs,
     })
 }
 
@@ -330,6 +610,9 @@ pub(crate) fn result_line(
         "result request={} state={} class={} waited={:.1}s waited_for={waited_for}",
         request.id.0, trace.lifecycle_state, request.class, trace.queued_seconds
     );
+    if let Some(cause) = kill_cause(request) {
+        line.push_str(&format!(" killed_by={}", cause.as_str()));
+    }
     if let Some(size) = decision(state, request, config)? {
         let bytes = |value: Option<u64>, absent: &str| {
             value.map_or_else(|| absent.to_owned(), |bytes| bytes.to_string())
