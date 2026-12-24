@@ -88,7 +88,7 @@ Each request has string `owner`, `request_id` and
 `lifecycle_state`, numeric `queued_seconds`, and an array `current_blocked_reasons`.
 Each blocked reason is an object with `reason`, `value`, `limit` and `seconds`;
 extract `.reason` before joining text. `size` is an object with `kind`, `basis`
-(`request`, `history`, `raised_after_kill` or `policy_default`), `source`, `runs`,
+(`request`, `history`, `raised_after_kill`, `policy_default` or `policy_default_capped`), `source`, `runs`,
 `asked_memory_bytes`, `granted_memory_bytes`, `reserved_memory_bytes` and
 `peak_memory_bytes`. Status
  `current_blocked_reasons` is empty after admission. `historical_blocked_reasons` retains

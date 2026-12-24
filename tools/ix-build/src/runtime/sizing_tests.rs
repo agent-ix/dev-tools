@@ -198,6 +198,51 @@ fn unnamed_requests_take_the_policy_default_until_their_kind_has_enough_runs() -
     Ok(())
 }
 
+#[trace("FR-017-AC-15")]
+#[test]
+fn a_default_above_the_maximum_is_capped_and_admitted_not_refused() -> Result<()> {
+    for mode in [
+        MemoryAdmissionMode::LeaseAccounted,
+        MemoryAdmissionMode::LiveAvailable,
+    ] {
+        let root = tempfile::tempdir()?;
+        let (store, mut config) = fixture(root.path())?;
+        // One unit defaults to 32 GB, with 24 GB reserved in lease mode.
+        config.memory_admission = mode;
+        config.memory_per_unit_bytes = GB;
+        config.memory_limit_per_job_bytes = 32 * GB;
+        config.memory_reserve_per_job_bytes = 24 * GB;
+        config.total_memory_bytes = 64 * GB;
+        config.memory_cap_overcommit_percent = 100;
+        save(&store, &config)?;
+        let id = submit(&store, &["bash", "script"], None)?;
+        store.transaction(|state, config| {
+            assert!(!refuse_impossible_request(state, config, &id, 100, 100)?);
+            Ok(())
+        })?;
+        assert_eq!(run(&store, &id, End::Peak(GB))?.0, 20 * GB, "{mode:?}");
+        let (state, config) = store.snapshot()?;
+        let request = state.find(&id)?;
+        if mode == MemoryAdmissionMode::LeaseAccounted {
+            assert_eq!(request.memory_reservation_bytes, Some(20 * GB));
+        }
+        let decision = size(&store, &id)?;
+        assert_eq!(decision.basis, SizeBasis::PolicyDefaultCapped);
+        assert_eq!(
+            decision.source,
+            "policy.max_request_memory[caps=policy.memory_limit_per_job_bytes*parallelism]"
+        );
+        let line = crate::sizing::result_line(&state, request, &config, 1_000)?;
+        assert!(
+            line.contains(" size_basis=policy_default_capped "),
+            "{line}"
+        );
+        // A named size above the maximum is still refused.
+        assert!(submit(&store, &["bash", "script"], Some(20 * GB + 1)).is_err());
+    }
+    Ok(())
+}
+
 #[trace("FR-017-AC-13")]
 #[test]
 fn few_runs_at_the_requested_jobs_do_not_replace_the_scaled_estimate() -> Result<()> {
@@ -801,19 +846,9 @@ impl Replay {
         request
     }
 
-    /// A request without a size. It names the maximum when policy refuses its default:
-    /// the class default for each unit of a non-Cargo command can exceed that maximum.
-    fn unnamed(&mut self, config: &Config, row: &Recorded) -> Request {
-        let request = self.request(row, None);
-        if allocation(&self.state, &request, config, 1).is_ok() {
-            return request;
-        }
-        self.request(row, config.max_request_memory)
-    }
-
     /// Run one lease to its end; `false` when its peak exceeded the cap it was granted.
     fn attempt(&mut self, config: &Config, row: &Recorded) -> Result<(bool, Request)> {
-        let request = self.unnamed(config, row);
+        let request = self.request(row, None);
         let id = request.id.clone();
         let now = 100 + request.sequence;
         self.state.requests = vec![request];
@@ -846,10 +881,7 @@ impl Replay {
     ) -> Result<()> {
         self.state.requests.clear();
         for row in rows {
-            let request = match named {
-                Some(_) => self.request(row, named),
-                None => self.unnamed(config, row),
-            };
+            let request = self.request(row, named);
             self.state.requests.push(request);
         }
         let sample = HostSample {
@@ -914,7 +946,7 @@ fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() 
             .flat_map(|mode| sizes.map(|named| (mode, named, Admitted::default())))
             .collect();
         let mut replay = Replay::new(&store)?;
-        let (mut kills, mut killed, mut sized, mut over, mut refused) = (0, 0, 0, 0, 0);
+        let (mut kills, mut killed, mut sized, mut over, mut capped) = (0, 0, 0, 0, 0);
         for (index, row) in rows.iter().enumerate() {
             if index > 0 && index % 200 == 0 {
                 let queue = rows.get(index..index + QUEUE).unwrap_or_default();
@@ -935,7 +967,7 @@ fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() 
                     let measured = source.starts_with("history.");
                     sized += usize::from(measured);
                     over += usize::from(measured && granted.reservation_bytes() < row.peak);
-                    refused += usize::from(source == Source::Named.to_string());
+                    capped += usize::from(matches!(Source::parse(source), Source::Capped { .. }));
                 }
                 if finished {
                     break;
@@ -947,7 +979,7 @@ fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() 
             killed += usize::from(attempts > 0);
         }
         eprintln!(
-            "replay headroom={headroom}% overcommit={overcommit}% leases={} sized={sized} default_refused={refused} over_reservation={over} killed_leases={killed} kills={kills}",
+            "replay headroom={headroom}% overcommit={overcommit}% leases={} sized={sized} default_capped={capped} over_reservation={over} killed_leases={killed} kills={kills}",
             rows.len()
         );
         for (mode, named, total) in &admitted {

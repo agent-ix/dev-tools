@@ -274,6 +274,8 @@ pub enum SizeBasis {
     RaisedAfterKill,
     /// The host policy default for the class; the kind has too little history.
     PolicyDefault,
+    /// The host policy default exceeded a policy maximum, which was applied instead.
+    PolicyDefaultCapped,
 }
 
 impl SizeBasis {
@@ -284,6 +286,7 @@ impl SizeBasis {
             Self::History => "history",
             Self::RaisedAfterKill => "raised_after_kill",
             Self::PolicyDefault => "policy_default",
+            Self::PolicyDefaultCapped => "policy_default_capped",
         }
     }
 }

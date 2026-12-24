@@ -403,7 +403,10 @@ pub(crate) fn enqueue_with_memory_and_notification(
                 measured.reservation
             } else {
                 memory_cap_bytes
-                    .map(|_| estimate_memory_reservation(config, class_name, memory_parallelism))
+                    .map(|cap| {
+                        estimate_memory_reservation(config, class_name, memory_parallelism)
+                            .map(|bytes| bounded_reservation(config, bytes, cap))
+                    })
                     .transpose()?
             };
             if memory.is_none()
@@ -458,7 +461,7 @@ pub(crate) fn enqueue_with_memory_and_notification(
                     } else if let Some(measured) = &measured {
                         measured.source.to_string()
                     } else {
-                        policy_limit_key(config, class_name)
+                        default_source(config, class_name, memory_parallelism).to_string()
                     }
                 }),
                 memory_cargo_jobs,
@@ -601,51 +604,49 @@ fn requested_trace(
     }
 }
 
-fn estimate_memory_lease(
-    config: &crate::config::Config,
-    class: &str,
-    parallelism: u32,
-) -> Result<u64> {
+/// Largest hard cap policy grants one request of a class, and the key that sets it.
+fn maximum_request(config: &Config, class: &str) -> (u64, String) {
+    let request = config.request_memory_cap().unwrap_or(0);
+    match config.memory_cap_by_class.get(class) {
+        Some(cap) if *cap < request => (*cap, format!("policy.memory_cap_by_class.{class}")),
+        _ => (request, "policy.max_request_memory".to_owned()),
+    }
+}
+
+/// Class default for `parallelism` jobs, before any maximum applies.
+fn default_memory(config: &Config, class: &str, parallelism: u32) -> u64 {
     let per_job = config
         .memory_per_job_by_class
         .get(class)
         .copied()
         .unwrap_or(config.memory_limit_per_job_bytes);
-    let lease_bytes = u64::from(parallelism).checked_mul(per_job).ok_or_else(|| {
-        Error::new(
-            ErrorCode::Request,
-            "requested memory lease size overflows the supported range",
-        )
-    })?;
-    validate_request_memory_cap(config, class, lease_bytes)?;
-    if config
-        .memory_cap_by_class
-        .get(class)
-        .is_some_and(|cap| lease_bytes > *cap)
-    {
+    per_job.saturating_mul(u64::from(parallelism))
+}
+
+/// Hard cap of a request that names no size: the class default, capped at the maximum.
+/// Refused only when policy or the host leaves no memory for any request.
+#[implements("FR-017-AC-15")]
+fn estimate_memory_lease(config: &Config, class: &str, parallelism: u32) -> Result<u64> {
+    let bytes = default_memory(config, class, parallelism);
+    let (maximum, key) = maximum_request(config, class);
+    if maximum == 0 {
         return Err(Error::new(
             ErrorCode::Request,
-            format!("requested memory lease {lease_bytes} exceeds class `{class}` memory cap"),
+            format!("no request memory is available for class `{class}`"),
         )
         .with_failure(crate::diagnostics::Failure::refused(
             ix_build::wire::Code::RefusedClassCap,
             class,
-            &format!("policy.memory_cap_by_class.{class}"),
-            config
-                .memory_cap_by_class
-                .get(class)
-                .copied()
-                .unwrap_or(0)
-                .into(),
-            lease_bytes.into(),
-            "requested memory bytes",
+            &key,
+            maximum.into(),
+            bytes.into(),
+            "default hard cap bytes; policy or the host leaves no memory for a request",
         )));
     }
-    estimate_memory_reservation(config, class, parallelism)?;
-    Ok(lease_bytes)
+    Ok(bytes.min(maximum))
 }
 
-/// Apply the same per-request ceiling to explicit and automatic allocations.
+/// Refuse a named size above the per-request ceiling.
 /// Implements: FR-005-AC-4, FR-015-AC-8. Provenance: SWM-559.
 fn validate_request_memory_cap(config: &Config, class: &str, bytes: u64) -> Result<()> {
     let cap = config.request_memory_cap().unwrap_or(0);
@@ -767,11 +768,19 @@ pub(crate) struct Allocation {
     pub source: Source,
 }
 
-fn policy_limit_key(config: &Config, class: &str) -> String {
-    if config.memory_per_job_by_class.contains_key(class) {
+/// The policy key behind a default hard cap, and the maximum that capped it, if any.
+#[implements("FR-017-AC-15")]
+fn default_source(config: &Config, class: &str, parallelism: u32) -> Source {
+    let default = if config.memory_per_job_by_class.contains_key(class) {
         format!("policy.memory_per_job_by_class.{class}*parallelism")
     } else {
         "policy.memory_limit_per_job_bytes*parallelism".to_owned()
+    };
+    let (maximum, limit) = maximum_request(config, class);
+    if default_memory(config, class, parallelism) > maximum {
+        Source::Capped { limit, default }
+    } else {
+        Source::Policy(default)
     }
 }
 
@@ -883,7 +892,7 @@ pub(crate) fn allocation(
         source: if named {
             Source::Named
         } else {
-            Source::Policy(policy_limit_key(config, &request.class))
+            default_source(config, &request.class, parallelism)
         },
     })
 }
@@ -1036,14 +1045,8 @@ fn resolve_memory_parallelism(
         .get(class)
         .copied()
         .unwrap_or(config.memory_limit_per_job_bytes);
-    let ceiling = config.request_memory_cap().unwrap_or(0).min(
-        config
-            .memory_cap_by_class
-            .get(class)
-            .copied()
-            .unwrap_or(u64::MAX),
-    );
-    // Keep one worker so the normal validator reports the precise impossible limit.
+    let (ceiling, _) = maximum_request(config, class);
+    // Keep one worker; its default is then capped at the ceiling.
     let maximum = u32::try_from(ceiling / per_job.max(1))
         .unwrap_or(u32::MAX)
         .max(1);
@@ -1104,11 +1107,20 @@ fn measured_reservation(
     class: &str,
     jobs: u32,
 ) -> Result<u64> {
-    state
+    let bytes = state
         .memory_history
         .per_job(class, config)
-        .checked_mul(u64::from(jobs))
-        .ok_or_else(|| Error::new(ErrorCode::Request, "measured reservation overflows"))
+        .saturating_mul(u64::from(jobs));
+    let cap = estimate_memory_lease(config, class, jobs)?;
+    Ok(bounded_reservation(config, bytes, cap))
+}
+
+/// A default reservation never exceeds its hard cap or the whole budget.
+#[implements("FR-017-AC-15")]
+fn bounded_reservation(config: &Config, bytes: u64, cap: u64) -> u64 {
+    bytes
+        .min(cap)
+        .min(config.memory_budget_bytes.unwrap_or(u64::MAX))
 }
 
 fn validate_parallelism_input(

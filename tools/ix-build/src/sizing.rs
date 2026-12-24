@@ -19,6 +19,8 @@ const NAMED: &str = "request.memory_bytes";
 const MEASURED: &str = "history.measured_peak";
 const RAISED: &str = "history.raised_after_kill";
 
+/// Separates the maximum that applied from the default key it capped.
+const CAPPED: &str = "[caps=";
 /// A kill counts against the run's own cap from this share of the cap: the kernel can
 /// refuse the last charge slightly below the limit.
 const OWN_CAP_PERCENT: u64 = 99;
@@ -173,6 +175,8 @@ pub(crate) enum Source {
     Named,
     /// The host policy key that supplied the default.
     Policy(String),
+    /// The default behind `default` exceeded the maximum in `limit`, which applies instead.
+    Capped { limit: String, default: String },
     /// Measured peaks of `runs` earlier runs; `raised` when a memory kill set the size.
     Measured { runs: u32, raised: bool },
 }
@@ -196,6 +200,13 @@ impl Source {
             }
         } else if let Some(runs) = measured(RAISED) {
             Self::Measured { runs, raised: true }
+        } else if let Some((limit, default)) =
+            key.strip_suffix(']').and_then(|key| key.split_once(CAPPED))
+        {
+            Self::Capped {
+                limit: limit.to_owned(),
+                default: default.to_owned(),
+            }
         } else {
             Self::Policy(key.to_owned())
         }
@@ -211,6 +222,7 @@ impl fmt::Display for Source {
         match self {
             Self::Named => out.write_str(NAMED),
             Self::Policy(key) => out.write_str(key),
+            Self::Capped { limit, default } => write!(out, "{limit}{CAPPED}{default}]"),
             Self::Measured { runs, raised } => {
                 let key = if *raised { RAISED } else { MEASURED };
                 write!(out, "{key}[runs={runs}]")
@@ -565,6 +577,7 @@ pub(crate) fn decision(
     let (basis, runs) = match &source {
         Source::Named => (SizeBasis::Request, 0),
         Source::Policy(_) => (SizeBasis::PolicyDefault, 0),
+        Source::Capped { .. } => (SizeBasis::PolicyDefaultCapped, 0),
         Source::Measured { runs, raised: true } => (SizeBasis::RaisedAfterKill, *runs),
         Source::Measured { runs, .. } => (SizeBasis::History, *runs),
     };

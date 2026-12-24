@@ -813,7 +813,8 @@ A kind is the priority class, the repository, and the command shape.
 | One unanswered kill by its own cap | At least that cap plus `memory_kill_raise_percent`, and at least the policy default | The whole cap |
 | Two unanswered kills by its own cap | The maximum size | The whole cap |
 | Too few runs, none killed | Policy default for the class | Policy default |
-| `--memory` given | The named size | The named size |
+| The policy default exceeds `max_request_memory` or the class cap | The smaller of those limits | Policy default, at most the hard cap |
+| `--memory` given | The named size; refused above a maximum | The named size |
 
 A kill is answered when a later run finishes with a peak at or above the killed cap.
 
@@ -896,7 +897,7 @@ the enforced slice ceiling then provides the final aggregate limit.
 
 The effective request ceiling also fits the cap-sum and growth gates on an idle host.
 Automatic Cargo jobs shrink to fit that ceiling before admission.
-Fixed caps and explicit total-memory requests above it are refused with requested and permitted bytes.
+Explicit total-memory requests above it are refused with requested and permitted bytes.
 An impossible head is removed before selecting the next request.
 Smaller requests can backfill behind memory-blocked heads in both admission modes.
 Lease-accounted backfill continues through the aging reservation until `max_wait_ms`.
@@ -935,7 +936,8 @@ are reduced to fit the effective per-request and class hard-cap ceilings.
 The fitted count is frozen at grant and applied to Cargo arguments and its
 worker environment, including nextest and test-thread limits. The caller sees
 `jobs requested=N granted=M` with the effective ceiling when jobs are reduced.
-Only a ceiling smaller than one automatic job causes a hard-cap refusal.
+A default that still exceeds the ceiling is capped at it, and `size_basis` reports `policy_default_capped`.
+In `lease_accounted` mode its reservation is also at most `memory_budget_bytes`.
 An explicit `--memory` remains a total reservation and cap independent of
 per-job estimates. It is accepted in both admission modes. In
 `live_available`, it is bounded by `max_request_memory`, class caps, aggregate

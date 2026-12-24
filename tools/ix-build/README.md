@@ -114,7 +114,7 @@ kind: the same class, repository and command shape.
 The shape includes Cargo's package and target selection, so `cargo test --workspace` and `cargo test -p parser` are different kinds.
 The hard cap is the largest retained peak plus headroom. The reservation is a typical peak plus headroom.
 After one kill by its own cap, the next run of the kind gets at least the policy default. After a second kill it gets the maximum.
-A kind with fewer than `memory_history_min_runs` runs gets the policy default for its class.
+A kind with fewer than `memory_history_min_runs` runs gets the policy default for its class, capped at the maximum size.
 
 The run's final result states the decision, and `status` reports the same facts in each request's `size`:
 
@@ -123,7 +123,7 @@ result request=store-a:r42 state=succeeded class=point waited=4.0s waited_for=me
 ```
 
 A memory kill adds `killed_by`: `own_cap`, `nested_scope`, `shared_limit` or `unknown`.
-`size_basis` is `history`, `raised_after_kill`, `policy_default` or `request`.
+`size_basis` is `history`, `raised_after_kill`, `policy_default`, `policy_default_capped` or `request`.
 The [size and order reference](reference.md#sizes-from-measured-history) lists the rules and policy keys.
 
 A named size is optional and overrides history.
