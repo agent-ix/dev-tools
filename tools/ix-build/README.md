@@ -113,8 +113,8 @@ ix-build sizes the request from the measured peaks of earlier runs of the same
 kind: the same class, repository and command shape.
 The shape includes Cargo's package and target selection, so `cargo test --workspace` and `cargo test -p parser` are different kinds.
 The hard cap is the largest retained peak plus headroom. The reservation is a typical peak plus headroom.
-After one kill by its own cap, the next run of the kind gets at least the policy default. After a second kill it gets the maximum.
-Three finished runs without another such kill return the kind to its measured size.
+After a kill by its own cap, the next run of the kind gets twice that cap, up to the maximum.
+The killed cap stays in history as a peak, so small runs in between do not shrink the next size.
 A kind with fewer than `memory_history_min_runs` runs gets the policy default for its class, capped at the maximum size.
 
 The run's final result states the decision, and `status` reports the same facts in each request's `size`:

@@ -177,7 +177,7 @@ pub(crate) enum Source {
     Policy(String),
     /// The default behind `default` exceeded the maximum in `limit`, which applies instead.
     Capped { limit: String, default: String },
-    /// Measured peaks of `runs` earlier runs; `raised` when a memory kill set the size.
+    /// Measured peaks of `runs` earlier runs; `raised` when a killed one set the cap.
     Measured { runs: u32, raised: bool },
 }
 
@@ -259,6 +259,8 @@ pub(crate) struct Run {
     /// Peak bytes, or at least the cap when the run was killed for exceeding it.
     pub bytes: u64,
     pub killed: bool,
+    /// A later run finished at this killed run's raised size.
+    pub proven: bool,
     /// Within the policy window; older runs are retained only as the largest peaks.
     pub recent: bool,
 }
@@ -347,57 +349,42 @@ fn proportional(bytes: u64, from: u32, to: u32) -> u64 {
     u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
+/// Percent of a killed run's cap that its raised size has: above the cap itself, because
+/// policy validation keeps the raise positive.
+fn raise_percent(config: &Config) -> u64 {
+    100 + u64::from(
+        config
+            .memory_kill_raise_percent
+            .max(config.memory_history_headroom_percent),
+    )
+}
+
+/// The size a kind of `class` gets after a run was killed at `killed_cap`.
+#[implements("FR-017-AC-2")]
+pub(crate) fn raised_cap(config: &Config, class: &str, killed_cap: u64) -> u64 {
+    percent(killed_cap, raise_percent(config)).min(ceiling(config, class))
+}
+
 /// Retained runs that decide a kind's size, with the policy percentages applied to them.
 struct Evidence {
-    /// Finished runs, and the kills no later run has answered, newest first.
+    /// Newest first. A killed run stands as a peak at its cap.
     runs: Vec<Run>,
-    unanswered_kills: usize,
-    /// Leading `runs` that finished after the kind's last kill.
-    since_kill: usize,
+    /// A run was killed and none has finished at its raised size since.
+    unproven_kill: bool,
     min_runs: usize,
     headroom: u64,
     raise: u64,
 }
 
 impl Evidence {
-    /// `runs` are newest first. A kill is answered once a later run finished with a peak
-    /// at or above the killed cap; that peak then speaks for the kind.
-    #[implements("FR-017-AC-2")]
     fn new(runs: Vec<Run>, config: &Config) -> Self {
-        let since_kill = runs.iter().take_while(|run| !run.killed).count();
-        let mut largest_later = 0;
-        let runs: Vec<_> = runs
-            .into_iter()
-            .filter(|run| {
-                if run.killed {
-                    return run.bytes > largest_later;
-                }
-                largest_later = largest_later.max(run.bytes);
-                true
-            })
-            .collect();
-        let headroom = 100 + u64::from(config.memory_history_headroom_percent);
         Self {
-            unanswered_kills: runs.iter().filter(|run| run.killed).count(),
-            since_kill,
+            unproven_kill: runs.iter().any(|run| run.killed && !run.proven),
             min_runs: config.memory_history_min_runs,
-            headroom,
-            raise: headroom.max(100 + u64::from(config.memory_kill_raise_percent)),
+            headroom: 100 + u64::from(config.memory_history_headroom_percent),
+            raise: raise_percent(config),
             runs,
         }
-    }
-
-    /// Enough runs with at least `jobs` finished since the last kill to size the kind
-    /// from finished runs again.
-    #[implements("FR-017-AC-16")]
-    fn recovered(&self, jobs: u32) -> bool {
-        let clean = self.runs.iter().take(self.since_kill);
-        clean.filter(|run| run.jobs >= jobs).count() >= self.min_runs
-    }
-
-    fn forget_kills(&mut self) {
-        self.runs.retain(|run| !run.killed);
-        self.unanswered_kills = 0;
     }
 
     /// Jobs to grant: the largest count up to the requested one that fits, if ix-build
@@ -411,10 +398,11 @@ impl Evidence {
         counts.find(|n| self.fits(*n, ceiling)).unwrap_or(1)
     }
 
-    /// Enough runs used at least `jobs` to bound that count directly.
+    /// Enough runs finished with at least `jobs` to bound that count directly.
     #[implements("FR-017-AC-13")]
     fn covers(&self, jobs: u32) -> bool {
-        self.runs.iter().filter(|run| run.jobs >= jobs).count() >= self.min_runs
+        let finished = self.runs.iter().filter(|run| !run.killed);
+        finished.filter(|run| run.jobs >= jobs).count() >= self.min_runs
     }
 
     /// Bytes a run predicts for `jobs`. A run with at least as many jobs is a direct
@@ -438,23 +426,26 @@ impl Evidence {
         )
     }
 
-    fn cap(&self, jobs: u32) -> u64 {
+    /// The largest allowance, and whether a killed run set it.
+    #[implements("FR-017-AC-2")]
+    fn cap(&self, jobs: u32) -> (u64, bool) {
         let sizes = self.runs.iter();
         sizes
-            .map(|run| self.allowance(run, self.demand(run, jobs)))
+            .map(|run| (self.allowance(run, self.demand(run, jobs)), run.killed))
             .max()
-            .unwrap_or(0)
+            .unwrap_or((0, false))
     }
 
     /// Whether `jobs` can run below `ceiling`: enough runs already did, or the size in
-    /// proportion to the job count fits.
-    #[implements("FR-017-AC-10")]
+    /// proportion to the job count fits. A kill no longer counts once its raised size is
+    /// proven.
+    #[implements("FR-017-AC-10", "FR-017-AC-16")]
     fn fits(&self, jobs: u32, ceiling: u64) -> bool {
-        let proven = self.unanswered_kills == 0
+        let proven = !self.unproven_kill
             && self.covers(jobs)
             && self.runs.iter().all(|run| run.bytes <= ceiling);
         proven
-            || self.runs.iter().all(|run| {
+            || self.runs.iter().filter(|run| !run.proven).all(|run| {
                 let bytes = if run.jobs > jobs {
                     proportional(run.bytes, run.jobs, jobs)
                 } else {
@@ -520,26 +511,19 @@ pub(crate) fn measure(
     if ceiling == 0 || config.memory_history_min_runs > config.memory_rss_window_requests {
         return None;
     }
-    let mut evidence = Evidence::new(history.runs(&demand.kind, config), config);
-    let mut jobs = evidence.jobs(demand, ceiling);
-    if evidence.unanswered_kills > 0 && evidence.recovered(jobs) {
-        evidence.forget_kills();
-        jobs = evidence.jobs(demand, ceiling);
-    }
+    let evidence = Evidence::new(history.runs(&demand.kind, config), config);
+    let jobs = evidence.jobs(demand, ceiling);
     let recent = evidence.runs.iter().filter(|run| run.recent).count();
-    let kills = evidence.unanswered_kills;
-    if recent < config.memory_history_min_runs && kills == 0 {
-        return None;
-    }
-    let mut cap = evidence.cap(jobs).max(config.memory_history_min_bytes);
-    if kills > 0 {
+    let (mut cap, raised) = evidence.cap(jobs);
+    if recent < config.memory_history_min_runs {
+        if !evidence.runs.iter().any(|run| run.killed) {
+            return None;
+        }
+        // The killed run may have named a size below the default.
         cap = cap.max(demand.default_cap.unwrap_or(ceiling));
     }
-    if kills > 1 {
-        cap = ceiling;
-    }
-    let cap = cap.min(ceiling);
-    let reservation = if kills > 0 {
+    let cap = cap.max(config.memory_history_min_bytes).min(ceiling);
+    let reservation = if evidence.unproven_kill {
         cap
     } else {
         let typical = evidence.typical(jobs, config.memory_history_reserve_percentile);
@@ -561,7 +545,7 @@ pub(crate) fn measure(
         cap,
         reservation,
         runs: u32::try_from(evidence.runs.len()).unwrap_or(u32::MAX),
-        raised: kills > 0,
+        raised,
         jobs,
     })
 }

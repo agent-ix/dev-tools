@@ -421,7 +421,7 @@ impl Default for Config {
             memory_history_peak_days: 7,
             memory_history_min_bytes: 2_000_000_000,
             memory_history_kinds: 256,
-            memory_kill_raise_percent: 50,
+            memory_kill_raise_percent: 100,
             first_project: None,
             memory_per_unit_bytes: 0,
             memory_reserve_bytes,

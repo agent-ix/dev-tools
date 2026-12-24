@@ -3,13 +3,15 @@
 
 use crate::config::Config;
 use crate::model::{Phase, Request};
-use crate::sizing::{KillCause, Kind, Run};
+use crate::sizing::{KillCause, Kind, Run, raised_cap};
 use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Separates a kind from the job count of its runs in a history key; class keys never contain it.
 const JOBS: &str = "#j";
+/// `reason` of a run that exceeded its own cap.
+const KILLED: &str = "rss_cap";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +19,9 @@ struct Observation {
     request_id: String,
     generation: u64,
     finished_at_ms: u64,
+    /// How the run ended. For a killed run, whose peak is its cap: `Failed` until a run
+    /// that started later finishes at the raised size, then `Succeeded`. ix-build 0.2.0
+    /// refuses unknown fields, so the record states this here.
     phase: Phase,
     exit_code: Option<i32>,
     signal: Option<i32>,
@@ -26,14 +31,18 @@ struct Observation {
 
 impl Observation {
     fn killed(&self) -> bool {
-        self.reason.as_deref() == Some("rss_cap")
+        self.reason.as_deref() == Some(KILLED)
+    }
+
+    fn proven(&self) -> bool {
+        self.killed() && self.phase == Phase::Succeeded
     }
 
     fn matches(&self, request: &Request) -> bool {
         self.request_id == request.id.0
             && self.generation == request.worker_generation
             && request.ended_at_ms == Some(self.finished_at_ms)
-            && self.phase == request.phase
+            && (self.killed() || self.phase == request.phase)
             && self.exit_code == request.exit_code
             && self.signal == request.signal
             && self.reason == request.reason
@@ -44,8 +53,8 @@ fn peak_period_ms(config: &Config) -> u64 {
     u64::from(config.memory_history_peak_days).saturating_mul(24 * 60 * 60 * 1000)
 }
 
-/// Keep the newest `window` runs, and older finished runs of the period that peaked above
-/// every later finished run. At most `window` older runs stay, the smallest going first.
+/// Keep the newest `window` runs, and older runs of the period that peaked above every
+/// later run. At most `window` older runs stay, the smallest going first.
 #[implements("FR-017-AC-12")]
 fn retain_peaks(samples: &mut Vec<Observation>, window: usize, period_ms: u64) {
     let newest = samples.last().map_or(0, |sample| sample.finished_at_ms);
@@ -53,7 +62,7 @@ fn retain_peaks(samples: &mut Vec<Observation>, window: usize, period_ms: u64) {
     let mut older = Vec::new();
     let mut recent = Vec::new();
     for (age, sample) in std::mem::take(samples).into_iter().rev().enumerate() {
-        let peak = !sample.killed() && sample.per_job > largest_later;
+        let peak = sample.per_job > largest_later;
         if peak {
             largest_later = sample.per_job;
         }
@@ -93,7 +102,7 @@ impl MemoryHistory {
 
     /// Retain a run that shows what its kind needs: one that ended by itself, or one
     /// killed by its own cap, which needed at least that cap.
-    #[implements("FR-017-AC-1", "FR-017-AC-2")]
+    #[implements("FR-017-AC-1", "FR-017-AC-2", "FR-017-AC-16")]
     fn record_kind(&mut self, request: &Request, config: &Config) {
         let ended = request.stop.is_none() && request.exit_code.is_some();
         let peak = request.peak_rss_bytes.unwrap_or(0);
@@ -116,8 +125,34 @@ impl MemoryHistory {
             bytes,
         ) {
             retain_peaks(samples, window, period_ms);
+            if ended {
+                self.prove_raised_sizes(request, config);
+            }
         }
         self.bound_kinds(config.memory_history_kinds);
+    }
+
+    /// Mark the killed runs of a kind whose raised size this finished run had, if it
+    /// started after them.
+    #[implements("FR-017-AC-16")]
+    fn prove_raised_sizes(&mut self, request: &Request, config: &Config) {
+        let (Some(started), Some(cap)) = (request.started_at_ms, request.memory_cap_bytes) else {
+            return;
+        };
+        let prefix = format!("{}{JOBS}", Kind::of(request).as_str());
+        for (key, samples) in self.0.range_mut(prefix.clone()..) {
+            let Some(jobs) = key.strip_prefix(&prefix) else {
+                break;
+            };
+            let jobs = jobs.parse::<u64>().unwrap_or(1);
+            for sample in samples.iter_mut().filter(|sample| sample.killed()) {
+                let raised =
+                    raised_cap(config, &request.class, sample.per_job.saturating_mul(jobs));
+                if started >= sample.finished_at_ms && cap >= raised {
+                    sample.phase = Phase::Succeeded;
+                }
+            }
+        }
     }
 
     /// Append one run and return the key's runs for trimming; `None` when it is not usable.
@@ -164,7 +199,7 @@ impl MemoryHistory {
     }
 
     /// Runs of a kind at any job count, newest first: the recent window, and older
-    /// finished runs inside the peak retention period.
+    /// runs inside the peak retention period.
     #[implements("FR-017-AC-1", "FR-017-AC-12")]
     pub(crate) fn runs(&self, kind: &Kind, config: &Config) -> Vec<Run> {
         let prefix = format!("{}{JOBS}", kind.as_str());
@@ -179,6 +214,7 @@ impl MemoryHistory {
                     jobs,
                     bytes: sample.per_job.saturating_mul(u64::from(jobs)),
                     killed: sample.killed(),
+                    proven: sample.proven(),
                     recent: false,
                 })
             })
@@ -189,10 +225,7 @@ impl MemoryHistory {
             run.recent = true;
         }
         let period_ms = peak_period_ms(config);
-        runs.retain(|run| {
-            let retained = newest.saturating_sub(run.finished_at_ms) <= period_ms;
-            run.recent || (retained && !run.killed)
-        });
+        runs.retain(|run| run.recent || newest.saturating_sub(run.finished_at_ms) <= period_ms);
         runs
     }
 

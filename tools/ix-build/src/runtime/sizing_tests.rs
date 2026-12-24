@@ -75,10 +75,27 @@ enum End {
 
 /// Grant a request, end it, and return the cap and reservation it was granted.
 fn run(store: &Store, id: &RequestId, end: End) -> Result<(u64, u64)> {
+    start(store, id)?;
+    finish(store, id, end)
+}
+
+fn start(store: &Store, id: &RequestId) -> Result<()> {
     store.transaction(|state, config| {
         let now = 100 + state.next_event;
         grant_request(state, config, id, now, now)?;
+        // A stored running request has a worker.
         let request = state.find_mut(id)?;
+        request.worker = Some(Processes::self_identity()?);
+        request.worker_generation = 1;
+        Ok(())
+    })
+}
+
+fn finish(store: &Store, id: &RequestId, end: End) -> Result<(u64, u64)> {
+    store.transaction(|state, config| {
+        let now = 100 + state.next_event;
+        let request = state.find_mut(id)?;
+        request.worker = None;
         let granted = (
             request.memory_cap_bytes.unwrap_or(0),
             request.memory_reservation_bytes.unwrap_or(0),
@@ -310,77 +327,166 @@ fn runs_that_finished_below_the_maximum_keep_their_job_count() -> Result<()> {
     Ok(())
 }
 
-#[trace("FR-017-AC-2")]
+/// The Cargo jobs a request was granted.
+fn jobs(store: &Store, id: &RequestId) -> Result<Option<u32>> {
+    Ok(store.snapshot()?.0.find(id)?.memory_cargo_jobs)
+}
+
+#[trace("FR-017-AC-2", "FR-017-AC-16")]
 #[test]
-fn a_large_run_after_many_small_ones_is_killed_at_most_twice() -> Result<()> {
+fn a_killed_cap_is_a_peak_that_small_runs_do_not_clear() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (store, mut config) = fixture(root.path())?;
-    // Default 8 GB, maximum 20 GB.
-    config.memory_limit_per_job_bytes = 2 * GB;
-    save(&store, &config)?;
-    learn(&store, &[GB; 20])?;
-    let first = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &first, End::Killed)?.0, 1_500_000_000);
-    // One kill: the class default, held in full, though the raise alone gives 3 GB.
-    let second = submit(&store, CHECK, None)?;
-    assert_eq!(size(&store, &second)?.basis, SizeBasis::RaisedAfterKill);
-    assert_eq!(run(&store, &second, End::Killed)?, (8 * GB, 8 * GB));
-    // Two small runs in between do not end the raise; the next size is the maximum.
-    learn(&store, &[GB; 2])?;
-    let third = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &third, End::Peak(10 * GB))?.0, 20 * GB);
-    // Its 10 GB peak answers both kills.
-    let after = submit(&store, CHECK, None)?;
-    let decision = size(&store, &after)?;
-    assert_eq!(decision.basis, SizeBasis::History);
-    assert_eq!(decision.granted_memory_bytes, Some(15 * GB));
+    let (store, _) = fixture(root.path())?;
+    learn(&store, &[GB; 3])?;
+    for killed_cap in [1_500_000_000, 3 * GB] {
+        let id = submit(&store, CHECK, None)?;
+        assert_eq!(run(&store, &id, End::Killed)?, (killed_cap, killed_cap));
+    }
+    // The first small run proves the raised size; the other 99 leave both kills outside
+    // the 20-run window. One step above 3 GB remains, not the 20 GB maximum.
+    learn(&store, &[GB; 100])?;
+    let id = submit(&store, CHECK, None)?;
+    assert_eq!(size(&store, &id)?.basis, SizeBasis::RaisedAfterKill);
+    // 3 GB is within the spread limit of 3 times 1 GB, so the typical peak is reserved.
+    assert_eq!(run(&store, &id, End::Peak(GB))?, (6 * GB, 1_500_000_000));
+    assert_eq!(jobs(&store, &id)?, Some(4));
     Ok(())
 }
 
-#[trace("FR-017-AC-16")]
+#[trace("FR-017-AC-11", "FR-017-AC-16")]
 #[test]
-fn two_kills_hold_the_maximum_only_until_three_runs_finish() -> Result<()> {
-    // The first run after the kills peaks at 1 GB or 12 GB.
-    for (first_peak, cap) in [(GB, 1_500_000_000), (12 * GB, 18 * GB)] {
-        let root = tempfile::tempdir()?;
-        let (store, _) = fixture(root.path())?;
-        let jobs = |id: &RequestId| -> Result<Option<u32>> {
-            Ok(store.snapshot()?.0.find(id)?.memory_cargo_jobs)
-        };
-        learn(&store, &[GB; 3])?;
-        for killed_cap in [1_500_000_000, 16 * GB] {
-            let id = submit(&store, CHECK, None)?;
-            assert_eq!(run(&store, &id, End::Killed)?.0, killed_cap);
-        }
-        for peak in [first_peak, GB, GB] {
-            let id = submit(&store, CHECK, None)?;
-            assert_eq!(size(&store, &id)?.basis, SizeBasis::RaisedAfterKill);
-            assert_eq!(run(&store, &id, End::Peak(peak))?, (20 * GB, 20 * GB));
-            assert_eq!(jobs(&id)?, Some(2));
-        }
-        // Finished runs alone decide now; the 12 GB peak exceeds the spread limit.
+fn a_killed_peak_above_the_spread_limit_is_reserved_like_a_measured_one() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, _) = fixture(root.path())?;
+    let killed = submit(&store, CHECK, Some(4 * GB))?;
+    run(&store, &killed, End::Killed)?;
+    learn(&store, &[GB; 100])?;
+    let id = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &id, End::Peak(GB))?, (8 * GB, 6 * GB));
+    Ok(())
+}
+
+#[trace("FR-017-AC-2", "FR-017-AC-16")]
+#[test]
+fn only_a_later_run_at_the_raised_size_lifts_the_cut_after_a_kill() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, _) = fixture(root.path())?;
+    learn(&store, &[8 * GB; 3])?;
+    let killed = submit(&store, CHECK, None)?;
+    // Two runs start before the kill, one with the old size and one with the maximum.
+    let before = submit(&store, CHECK, None)?;
+    let before_at_maximum = submit(&store, CHECK, Some(20 * GB))?;
+    for id in [&killed, &before, &before_at_maximum] {
+        start(&store, id)?;
+    }
+    assert_eq!(finish(&store, &killed, End::Killed)?.0, 12 * GB);
+    let raised = |step: &str| -> Result<()> {
         let id = submit(&store, CHECK, None)?;
-        assert_eq!(size(&store, &id)?.basis, SizeBasis::History);
-        assert_eq!(run(&store, &id, End::Peak(GB))?, (cap, cap));
-        assert_eq!(jobs(&id)?, Some(4));
+        let decision = size(&store, &id)?;
+        assert_eq!(decision.basis, SizeBasis::RaisedAfterKill, "{step}");
+        assert_eq!(decision.granted_memory_bytes, Some(20 * GB), "{step}");
+        assert_eq!(decision.reserved_memory_bytes, Some(20 * GB), "{step}");
+        // 24 GB for four jobs is above the maximum, 18 GB for three is not.
+        let (mut state, config) = store.snapshot()?;
+        grant_request(&mut state, &config, &id, 1_000, 1_000)?;
+        assert_eq!(state.find(&id)?.memory_cargo_jobs, Some(3), "{step}");
+        Ok(())
+    };
+    raised("after the kill")?;
+    finish(&store, &before, End::Peak(GB))?;
+    raised("a run with the old size that started before the kill")?;
+    finish(&store, &before_at_maximum, End::Peak(GB))?;
+    raised("a run with the maximum that started before the kill")?;
+    for _ in 0..3 {
+        let small = submit(&store, CHECK, Some(12 * GB))?;
+        run(&store, &small, End::Peak(GB))?;
+    }
+    raised("later runs that named a smaller size")?;
+    let rerun = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &rerun, End::Peak(GB))?, (20 * GB, 20 * GB));
+    // The size stays raised; the jobs return and the reservation is measured again.
+    let after = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &after, End::Peak(GB))?, (20 * GB, 18 * GB));
+    assert_eq!(jobs(&store, &after)?, Some(4));
+    Ok(())
+}
+
+#[trace("FR-017-AC-2")]
+#[test]
+fn small_runs_between_a_kill_and_its_rerun_do_not_shrink_the_rerun() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, _) = fixture(root.path())?;
+    learn(&store, &[GB; 20])?;
+    for killed_cap in [1_500_000_000, 3 * GB, 6 * GB] {
+        // Other requests of the kind start before the kill and finish after it.
+        let mut others = Vec::new();
+        for _ in 0..3 {
+            others.push(submit(&store, CHECK, None)?);
+        }
+        let large = submit(&store, CHECK, None)?;
+        for id in others.iter().chain([&large]) {
+            start(&store, id)?;
+        }
+        assert_eq!(finish(&store, &large, End::Killed)?.0, killed_cap);
+        for id in &others {
+            finish(&store, id, End::Peak(GB))?;
+        }
+        // Three more start after it.
+        learn(&store, &[GB; 3])?;
+    }
+    let rerun = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &rerun, End::Peak(10 * GB))?.0, 12 * GB);
+    Ok(())
+}
+
+#[trace("FR-017-AC-2")]
+#[test]
+fn repeated_kills_step_up_to_the_maximum_and_stop_there() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (store, _) = fixture(root.path())?;
+    learn(&store, &[GB; 3])?;
+    for (cap, count) in [
+        (1_500_000_000, 4),
+        (3 * GB, 4),
+        (6 * GB, 4),
+        (12 * GB, 4),
+        // The step to 24 GB is bounded; the job count goes down instead.
+        (20 * GB, 3),
+        (20 * GB, 1),
+        (20 * GB, 1),
+    ] {
+        let id = submit(&store, CHECK, None)?;
+        assert_eq!(run(&store, &id, End::Killed)?, (cap, cap));
+        assert_eq!(jobs(&store, &id)?, Some(count), "{cap}");
     }
     Ok(())
 }
 
 #[trace("FR-017-AC-12", "FR-017-AC-16")]
 #[test]
-fn a_kill_does_not_remove_an_older_finished_peak() -> Result<()> {
+fn a_killed_peak_leaves_history_like_a_measured_one() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let (store, _) = fixture(root.path())?;
-    learn(&store, &[8 * GB, 8 * GB, 8 * GB])?;
-    let id = submit(&store, CHECK, None)?;
-    assert_eq!(run(&store, &id, End::Killed)?.0, 12 * GB);
-    // The kill and the 8 GB runs all leave the 20-run window; one peak is retained.
+    let (store, mut config) = fixture(root.path())?;
+    learn(&store, &[GB; 3])?;
+    let killed = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &killed, End::Killed)?.0, 1_500_000_000);
     learn(&store, &[GB; 25])?;
     let id = submit(&store, CHECK, None)?;
+    assert_eq!(size(&store, &id)?.granted_memory_bytes, Some(3 * GB));
+    // With the retention period over, only the window counts.
+    config.memory_history_peak_days = 0;
+    save(&store, &config)?;
     let decision = size(&store, &id)?;
     assert_eq!(decision.basis, SizeBasis::History);
-    assert_eq!(decision.granted_memory_bytes, Some(12 * GB));
+    assert_eq!(decision.granted_memory_bytes, Some(1_500_000_000));
+    // A larger later peak replaces it once both have left the window.
+    config.memory_history_peak_days = 7;
+    save(&store, &config)?;
+    learn(&store, &[1_800_000_000])?;
+    learn(&store, &[GB; 25])?;
+    let decision = size(&store, &id)?;
+    assert_eq!(decision.basis, SizeBasis::History);
+    assert_eq!(decision.granted_memory_bytes, Some(2_700_000_000));
     Ok(())
 }
 
@@ -401,7 +507,7 @@ fn the_raise_after_a_kill_is_its_own_policy_value() -> Result<()> {
     Ok(())
 }
 
-#[trace("FR-017-AC-2")]
+#[trace("FR-017-AC-2", "FR-017-AC-16")]
 #[test]
 fn one_kill_raises_a_kind_that_has_too_few_runs_to_be_sized() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -413,6 +519,12 @@ fn one_kill_raises_a_kind_that_has_too_few_runs_to_be_sized() -> Result<()> {
     let decision = size(&store, &second)?;
     assert_eq!(decision.basis, SizeBasis::RaisedAfterKill);
     assert_eq!(decision.granted_memory_bytes, Some(20 * GB));
+    // 32 GB for four jobs is above the maximum; two jobs fit until a run has finished there.
+    run(&store, &second, End::Peak(GB))?;
+    assert_eq!(jobs(&store, &second)?, Some(2));
+    let third = submit(&store, CHECK, None)?;
+    assert_eq!(run(&store, &third, End::Peak(GB))?.0, 20 * GB);
+    assert_eq!(jobs(&store, &third)?, Some(4));
     Ok(())
 }
 
@@ -435,7 +547,7 @@ fn only_a_kill_by_the_runs_own_cap_raises_and_the_result_names_the_cause() -> Re
         assert!(line.contains(&format!(" killed_by={cause} ")), "{line}");
         let next = submit(&store, CHECK, None)?;
         let decision = size(&store, &next)?;
-        let expected = Some(if raised { 16 * GB } else { 3 * GB });
+        let expected = Some(if raised { 6 * GB } else { 3 * GB });
         assert_eq!(decision.granted_memory_bytes, expected, "{cause}");
         assert_eq!(decision.reserved_memory_bytes, expected, "{cause}");
     }
@@ -838,7 +950,6 @@ fn recorded_host(root: &Path) -> Config {
         memory_limit_per_job_bytes: 8 * GB,
         memory_per_job_by_class: per_job.map(|(c, gb)| (c.to_owned(), gb * GB)).into(),
         memory_history_min_bytes: 2 * GB,
-        memory_kill_raise_percent: 50,
         ..policy(root)
     }
 }
