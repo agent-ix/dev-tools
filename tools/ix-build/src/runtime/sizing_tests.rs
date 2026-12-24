@@ -753,6 +753,17 @@ fn recorded_host(root: &Path) -> Config {
     }
 }
 
+/// Leases admitted at once from the replayed queues under one setting.
+#[derive(Default)]
+struct Admitted {
+    leases: usize,
+    caps: u64,
+    /// Sum of the recorded peaks admitted together, for the queue where it is largest.
+    largest_peaks: u64,
+    /// What stopped each queue.
+    stopped_by: std::collections::BTreeMap<&'static str, usize>,
+}
+
 struct Replay {
     state: State,
     template: Request,
@@ -790,9 +801,19 @@ impl Replay {
         request
     }
 
+    /// A request without a size. It names the maximum when policy refuses its default:
+    /// the class default for each unit of a non-Cargo command can exceed that maximum.
+    fn unnamed(&mut self, config: &Config, row: &Recorded) -> Request {
+        let request = self.request(row, None);
+        if allocation(&self.state, &request, config, 1).is_ok() {
+            return request;
+        }
+        self.request(row, config.max_request_memory)
+    }
+
     /// Run one lease to its end; `false` when its peak exceeded the cap it was granted.
     fn attempt(&mut self, config: &Config, row: &Recorded) -> Result<(bool, Request)> {
-        let request = self.request(row, None);
+        let request = self.unnamed(config, row);
         let id = request.id.clone();
         let now = 100 + request.sequence;
         self.state.requests = vec![request];
@@ -821,10 +842,14 @@ impl Replay {
         config: &Config,
         rows: &[Recorded],
         named: Option<u64>,
-    ) -> Result<(usize, u64)> {
+        total: &mut Admitted,
+    ) -> Result<()> {
         self.state.requests.clear();
         for row in rows {
-            let request = self.request(row, named);
+            let request = match named {
+                Some(_) => self.request(row, named),
+                None => self.unnamed(config, row),
+            };
             self.state.requests.push(request);
         }
         let sample = HostSample {
@@ -838,27 +863,29 @@ impl Replay {
         };
         let first = self.state.requests.first().map_or(0, |r| r.sequence);
         let clock = self.template.enqueued_clock_ms;
-        let (mut count, mut peaks) = (0, 0);
+        let mut peaks = 0;
         while let Some((id, sequence)) = self
             .state
             .next(config, clock)
             .map(|r| (r.id.clone(), r.sequence))
         {
-            if self
-                .state
-                .admission_reason(&id, config, Some(&sample), 100, clock)?
-                .is_some()
+            if let Some(reason) =
+                self.state
+                    .admission_reason(&id, config, Some(&sample), 100, clock)?
             {
+                *total.stopped_by.entry(reason).or_default() += 1;
                 break;
             }
             grant_request(&mut self.state, config, &id, 100, clock)?;
-            count += 1;
+            total.leases += 1;
+            total.caps += self.state.find(&id)?.memory_cap_bytes.unwrap_or(0);
             let row = usize::try_from(sequence - first).unwrap_or(usize::MAX);
             peaks += rows.get(row).map_or(0, |row| row.peak);
         }
         self.state.requests.clear();
         self.state.events.clear();
-        Ok((count, peaks))
+        total.largest_peaks = total.largest_peaks.max(peaks);
+        Ok(())
     }
 }
 
@@ -868,53 +895,47 @@ const QUEUE: usize = 40;
 #[trace("FR-017-AC-9")]
 #[test]
 fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() -> Result<()> {
+    use MemoryAdmissionMode::{LeaseAccounted, LiveAvailable};
+
     let root = tempfile::tempdir()?;
     let (store, _) = fixture(root.path())?;
     let rows = recorded()?;
     let host = recorded_host(root.path());
-    let mut admitted = std::collections::BTreeMap::new();
-    for headroom in [50, 25, 10, 0] {
+    // Reservation headroom and cap overcommit; the first pair is the recorded host's policy.
+    for (headroom, overcommit) in [(50, 200), (25, 200), (0, 200), (50, 300), (0, 300)] {
         let config = Config {
             memory_history_reserve_headroom_percent: headroom,
+            memory_cap_overcommit_percent: overcommit,
             ..host.clone()
         };
+        let sizes = [None, Some(16 * GB), Some(8 * GB)];
+        let mut admitted: Vec<_> = [LeaseAccounted, LiveAvailable]
+            .into_iter()
+            .flat_map(|mode| sizes.map(|named| (mode, named, Admitted::default())))
+            .collect();
         let mut replay = Replay::new(&store)?;
-        let (mut kills, mut killed, mut most) = (0, 0, 0);
-        let (mut sized, mut over) = (0, 0);
+        let (mut kills, mut killed, mut sized, mut over, mut refused) = (0, 0, 0, 0, 0);
         for (index, row) in rows.iter().enumerate() {
             if index > 0 && index % 200 == 0 {
                 let queue = rows.get(index..index + QUEUE).unwrap_or_default();
-                for mode in [
-                    MemoryAdmissionMode::LeaseAccounted,
-                    MemoryAdmissionMode::LiveAvailable,
-                ] {
+                for (mode, named, total) in &mut admitted {
                     let config = Config {
-                        memory_admission: mode,
+                        memory_admission: *mode,
                         ..config.clone()
                     };
-                    for named in [Some(16 * GB), Some(8 * GB), None] {
-                        let (count, peaks) = replay.admitted(&config, queue, named)?;
-                        let total = admitted
-                            .entry((headroom, mode == MemoryAdmissionMode::LiveAvailable, named))
-                            .or_insert((0, 0, 0));
-                        total.0 += count;
-                        total.1 += peaks;
-                        total.2 = total.2.max(peaks);
-                    }
+                    replay.admitted(&config, queue, *named, total)?;
                 }
             }
             // Sized only from the leases before it, and rerun until it finishes.
             let mut attempts = 0;
             loop {
                 let (finished, granted) = replay.attempt(&config, row)?;
-                if attempts == 0
-                    && granted
-                        .memory_limit_key
-                        .as_deref()
-                        .is_some_and(|key| key.starts_with("history."))
-                {
-                    sized += 1;
-                    over += usize::from(granted.reservation_bytes() < row.peak);
+                if attempts == 0 {
+                    let source = granted.memory_limit_key.as_deref().unwrap_or_default();
+                    let measured = source.starts_with("history.");
+                    sized += usize::from(measured);
+                    over += usize::from(measured && granted.reservation_bytes() < row.peak);
+                    refused += usize::from(source == Source::Named.to_string());
                 }
                 if finished {
                     break;
@@ -924,13 +945,27 @@ fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() 
             }
             kills += attempts;
             killed += usize::from(attempts > 0);
-            most = most.max(attempts);
         }
         eprintln!(
-            "replay reserve_headroom={headroom}% leases={} sized={sized} over_reservation={over} killed_leases={killed} kills={kills} most_per_lease={most}",
+            "replay headroom={headroom}% overcommit={overcommit}% leases={} sized={sized} default_refused={refused} over_reservation={over} killed_leases={killed} kills={kills}",
             rows.len()
         );
+        for (mode, named, total) in &admitted {
+            eprintln!(
+                "replay headroom={headroom}% overcommit={overcommit}% {mode:?} size={named:?} admitted={} mean_cap={} largest_peak_sum={} stopped_by={:?}",
+                total.leases,
+                total.caps / u64::try_from(total.leases.max(1)).unwrap_or(1),
+                total.largest_peaks,
+                total.stopped_by
+            );
+        }
         assert!(killed * 50 <= rows.len(), "{killed} leases were killed");
+        for mode in admitted.chunks(sizes.len()) {
+            let [(_, _, measured), (_, _, flat_16), _] = mode else {
+                return Err(Error::new(ErrorCode::State, "missing replay sizes"));
+            };
+            assert!(measured.leases > flat_16.leases, "{headroom} {overcommit}");
+        }
     }
     let above = |size: u64| rows.iter().filter(|row| row.peak > size).count();
     eprintln!(
@@ -938,15 +973,5 @@ fn recorded_replay_bounds_kills_and_admits_more_than_flat_16_gb_not_flat_8_gb() 
         above(16 * GB),
         above(8 * GB)
     );
-    for ((headroom, live, named), (count, peaks, most)) in &admitted {
-        eprintln!(
-            "replay reserve_headroom={headroom}% live={live} flat={named:?} admitted={count} mean_peak_sum={} largest_peak_sum={most}",
-            peaks / 6
-        );
-    }
-    for live in [false, true] {
-        let count = |named| admitted.get(&(50, live, named)).map_or(0, |total| total.0);
-        assert!(count(None) > count(Some(16 * GB)), "live={live}");
-    }
     Ok(())
 }
