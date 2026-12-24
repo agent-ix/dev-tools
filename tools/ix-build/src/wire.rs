@@ -262,6 +262,54 @@ pub struct RequestTrace {
     pub granted_memory_reservation_bytes: Option<u64>,
 }
 
+/// Why a request got its memory size.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizeBasis {
+    /// The caller named the size.
+    Request,
+    /// Measured peaks of earlier runs of the same kind.
+    History,
+    /// A run of the same kind was killed for exceeding its cap.
+    RaisedAfterKill,
+    /// The host policy default for the class; the kind has too little history.
+    PolicyDefault,
+}
+
+impl SizeBasis {
+    /// Stable wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::History => "history",
+            Self::RaisedAfterKill => "raised_after_kill",
+            Self::PolicyDefault => "policy_default",
+        }
+    }
+}
+
+/// The memory size asked for and granted to one request, with the reason for it.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeDecision {
+    /// Class, repository and command shape whose history applies.
+    pub kind: String,
+    /// Reason for the size.
+    pub basis: SizeBasis,
+    /// Request field, policy key or history that supplied the hard cap.
+    pub source: String,
+    /// Measured runs the size was computed from; zero for other bases.
+    pub runs: u32,
+    /// Size the caller named, absent when it named none.
+    pub asked_memory_bytes: Option<u64>,
+    /// Hard cap; for a queued request, the cap it would be granted now.
+    pub granted_memory_bytes: Option<u64>,
+    /// Admission reservation; for a queued request, the one it would hold now.
+    pub reserved_memory_bytes: Option<u64>,
+    /// Largest resident memory observed so far.
+    pub peak_memory_bytes: Option<u64>,
+}
+
 /// Shared status representation of the existing metric families.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -300,6 +348,8 @@ pub struct RequestProjection {
     pub priority: u32,
     /// Lifecycle phase.
     pub state: String,
+    /// Memory size asked and granted, with its reason.
+    pub size: Option<SizeDecision>,
     /// Canonical trace fields, flattened on the wire.
     #[serde(flatten)]
     pub trace: RequestTrace,

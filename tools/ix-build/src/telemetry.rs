@@ -5,7 +5,9 @@ use crate::config::Config;
 use crate::error::{Error, ErrorCode, Result};
 use crate::metrics::{BUCKETS_SECONDS, PriorityClass};
 use crate::model::{Event, MemorySample, Phase, Request, State};
+use crate::sizing::Kind;
 use ix_build::wire::{Code, MetricFamily, MetricKind, MetricSample, MetricValue};
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,6 +20,8 @@ const BYTES: &[f64] = &[
 ];
 const MAX_REPOS: usize = 30;
 const MAX_LANES: usize = 64;
+/// Kinds exported one by one; the rest share the `other` kind.
+const MAX_KINDS: usize = 10;
 const REASONS: &[&str] = &[
     "memory_budget",
     "fifo_or_priority_reservation",
@@ -64,19 +68,9 @@ impl EventTelemetry {
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "other".into());
-        let args: Vec<std::ffi::OsString> = command.iter().map(Into::into).collect();
-        let subcommand = crate::sample::cargo_subcommand(&args, "cargo");
         Self {
             repo,
-            subcommand: match subcommand {
-                Some("build") => "build",
-                Some("test") => "test",
-                Some("check") => "check",
-                Some("clippy") => "clippy",
-                Some("xtask") => "xtask",
-                _ => "other",
-            }
-            .into(),
+            subcommand: command_shape(command),
             ..Self::default()
         }
     }
@@ -92,6 +86,61 @@ impl EventTelemetry {
         data.exit_code = request.exit_code;
         data.signal = request.signal;
         data
+    }
+}
+
+/// Cargo subcommand, or `exec:<program>` for any other command, behind `env`,
+/// `timeout` and `nice`. Arguments are never included.
+#[implements("FR-017-AC-1")]
+fn command_shape(command: &[String]) -> String {
+    let name = |value: &String| {
+        Path::new(value)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    };
+    let mut rest = command;
+    while let Some(prefix) = rest.first().and_then(name) {
+        let skip = match prefix.as_str() {
+            "env" => crate::runtime::env_prefix_length(rest),
+            // `timeout [option]... duration command` and `nice [option]... command`.
+            "timeout" | "nice" => {
+                let mut index = 1;
+                while let Some(option) = rest.get(index).filter(|a| a.starts_with('-')) {
+                    let separate = matches!(
+                        option.as_str(),
+                        "-k" | "--kill-after" | "-s" | "--signal" | "-n" | "--adjustment"
+                    );
+                    index += 1 + usize::from(separate);
+                }
+                Some(index + usize::from(prefix == "timeout"))
+            }
+            _ => None,
+        };
+        match skip
+            .filter(|skip| *skip > 0)
+            .and_then(|skip| rest.get(skip..))
+        {
+            Some(inner) if !inner.is_empty() => rest = inner,
+            _ => break,
+        }
+    }
+    let label = |prefix: &str, value: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        if !value.is_empty() && value.len() <= 64 && value.chars().all(plain) {
+            format!("{prefix}:{value}")
+        } else {
+            "other".to_owned()
+        }
+    };
+    let arguments: Vec<std::ffi::OsString> = rest.iter().map(Into::into).collect();
+    match (
+        crate::sample::cargo_subcommand(&arguments, "cargo"),
+        rest.first().and_then(name),
+    ) {
+        (Some(known @ ("build" | "test" | "check" | "clippy" | "xtask")), _) => known.to_owned(),
+        (Some(subcommand), _) => label("cargo", subcommand),
+        (None, Some(program)) => label("exec", &program),
+        (None, None) => "other".to_owned(),
     }
 }
 
@@ -683,6 +732,33 @@ impl Ledger {
                 );
             }
         }
+        for (kind, sizes) in kind_sizes(state) {
+            let [class, repo, command] = kind.parts();
+            for (name, help, value) in [
+                (
+                    "ix_build_kind_finished_leases",
+                    "Retained finished leases with a measured peak, by kind.",
+                    sizes.leases as f64,
+                ),
+                (
+                    "ix_build_kind_reserved_bytes",
+                    "Mean admission reservation of those leases.",
+                    sizes.reserved / sizes.leases as f64,
+                ),
+                (
+                    "ix_build_kind_peak_bytes",
+                    "Mean measured peak resident memory of those leases.",
+                    sizes.peak / sizes.leases as f64,
+                ),
+            ] {
+                gauge(
+                    name,
+                    help,
+                    labels(&[("class", class), ("repo", repo), ("command", command)]),
+                    value,
+                );
+            }
+        }
         let policy_hash = policy_hash(config);
         gauge(
             "ix_build_info",
@@ -703,10 +779,47 @@ impl Ledger {
         Ok(families)
     }
 }
+/// Reservation and measured peak of the retained finished leases of one kind.
+#[derive(Clone, Copy, Default)]
+struct KindSizes {
+    leases: u64,
+    reserved: f64,
+    peak: f64,
+}
+
+/// The kinds with the most finished leases, with the remainder folded into one.
+#[implements("FR-017-AC-8")]
+fn kind_sizes(state: &State) -> Vec<(Kind, KindSizes)> {
+    let mut kinds = BTreeMap::<Kind, KindSizes>::new();
+    for request in state.requests.iter().filter(|r| r.phase.terminal()) {
+        let Some(peak) = request.peak_rss_bytes.filter(|peak| *peak > 0) else {
+            continue;
+        };
+        let sizes = kinds.entry(Kind::of(request)).or_default();
+        sizes.leases += 1;
+        sizes.reserved += request.reservation_bytes() as f64;
+        sizes.peak += peak as f64;
+    }
+    let mut kinds: Vec<_> = kinds.into_iter().collect();
+    kinds.sort_by_key(|(_, sizes)| std::cmp::Reverse(sizes.leases));
+    let rest = kinds.split_off(kinds.len().min(MAX_KINDS));
+    if !rest.is_empty() {
+        let folded = rest
+            .iter()
+            .fold(KindSizes::default(), |sum, (_, sizes)| KindSizes {
+                leases: sum.leases + sizes.leases,
+                reserved: sum.reserved + sizes.reserved,
+                peak: sum.peak + sizes.peak,
+            });
+        kinds.push((Kind::folded(), folded));
+    }
+    kinds
+}
 fn queue_reason(value: &str) -> &str {
     match value {
         "priority_reservation" => "fifo_or_priority_reservation",
         "capacity_occupied" | "capacity_shrunk" => "units",
+        "memory_growth_headroom" | "memory_cap_sum" => "memory_reserve",
         v if REASONS.contains(&v) => v,
         _ => "telemetry_unavailable",
     }

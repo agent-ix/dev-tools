@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Disks, MemoryRefreshKind, System};
 
@@ -287,6 +288,20 @@ pub struct Config {
     pub memory_available_floor_bytes: u64,
     /// Recent completed requests per class used for nearest-rank p95 RSS.
     pub memory_rss_window_requests: usize,
+    /// Percent added to measured peaks when sizing a request from history.
+    pub memory_history_headroom_percent: u32,
+    /// Nearest-rank percentile of measured peaks reserved for admission, before headroom.
+    pub memory_history_reserve_percentile: u32,
+    /// Measured runs a kind needs before history sizes it; more than the window turns sizing off.
+    pub memory_history_min_runs: usize,
+    /// Smallest hard cap and reservation computed from history.
+    pub memory_history_min_bytes: u64,
+    /// Kinds, counted once per job count, whose history is retained.
+    pub memory_history_kinds: usize,
+    /// Percent added to a killed run's cap for the next run of its kind.
+    pub memory_kill_raise_percent: u32,
+    /// Ticket team key or repository whose requests rank first within their class.
+    pub first_project: Option<String>,
     /// Memory budget charged for each resource unit.
     pub memory_per_unit_bytes: u64,
     /// Free memory kept outside build leases.
@@ -297,7 +312,7 @@ pub struct Config {
     pub disk_path: PathBuf,
     /// Maximum observed one-minute host load for new admission.
     pub maximum_load: f64,
-    /// Priority aging step; reservation starts after (P+1) steps.
+    /// Aging step; a request reserves its turn after (maximum priority + 1) steps.
     pub aging_ms: u64,
     /// Wait before the oldest eligible request reserves capacity across all classes.
     pub max_wait_ms: u64,
@@ -392,6 +407,13 @@ impl Default for Config {
             swap_io_window_ms: 10_000,
             memory_available_floor_bytes: 8_000_000_000,
             memory_rss_window_requests: 20,
+            memory_history_headroom_percent: 50,
+            memory_history_reserve_percentile: 50,
+            memory_history_min_runs: 3,
+            memory_history_min_bytes: 2_000_000_000,
+            memory_history_kinds: 256,
+            memory_kill_raise_percent: 50,
+            first_project: None,
             memory_per_unit_bytes: 0,
             memory_reserve_bytes,
             disk_reserve_bytes: 0,
@@ -684,6 +706,52 @@ impl Config {
                 "must be between 1 and 1000",
             ));
         }
+        for (key, value, range) in [
+            (
+                "memory_history_headroom_percent",
+                self.memory_history_headroom_percent,
+                0..=1000,
+            ),
+            (
+                "memory_history_reserve_percentile",
+                self.memory_history_reserve_percentile,
+                1..=100,
+            ),
+            (
+                "memory_kill_raise_percent",
+                self.memory_kill_raise_percent,
+                1..=1000,
+            ),
+        ] {
+            if !range.contains(&value) {
+                return Err(invalid(
+                    key,
+                    &format!("must be between {} and {}", range.start(), range.end()),
+                ));
+            }
+        }
+        if self.memory_history_min_runs == 0 {
+            return Err(invalid("memory_history_min_runs", "must be positive"));
+        }
+        if self.memory_history_min_bytes == 0 {
+            return Err(invalid("memory_history_min_bytes", "must be positive"));
+        }
+        if !(1..=4096).contains(&self.memory_history_kinds) {
+            return Err(invalid(
+                "memory_history_kinds",
+                "must be between 1 and 4096",
+            ));
+        }
+        if self
+            .first_project
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty() || name.len() > 128)
+        {
+            return Err(invalid(
+                "first_project",
+                "must contain 1 to 128 characters when set",
+            ));
+        }
         if !self.swap_io_rate_max.is_finite() || self.swap_io_rate_max < 0.0 {
             return Err(invalid(
                 "swap_io_rate_max",
@@ -839,6 +907,20 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Whether policy ranks this request's project first within its class. A project is
+    /// the team key of the ticket or the repository name.
+    #[implements("FR-017-AC-5")]
+    pub(crate) fn is_first_project(&self, request: &crate::model::Request) -> bool {
+        self.first_project.as_ref().is_some_and(|project| {
+            let team = request
+                .ticket
+                .rsplit_once('-')
+                .map_or(request.ticket.as_str(), |(team, _)| team);
+            project.eq_ignore_ascii_case(team)
+                || project.eq_ignore_ascii_case(&request.telemetry.repo)
+        })
     }
 
     pub(crate) fn max_priority(&self) -> u32 {

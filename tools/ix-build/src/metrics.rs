@@ -81,6 +81,9 @@ impl BlockReason {
     fn from_admission_reason(reason: &str) -> Option<Self> {
         match reason {
             "memory_reserve"
+            | "memory_growth_headroom"
+            | "memory_cap_sum"
+            | "memory_budget"
             | "memory_available_floor"
             | "memory_pressure_full_avg60"
             | "memory_pressure_some_avg10"

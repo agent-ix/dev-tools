@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use ix_trace_rs::implements;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, HostSample, MemoryAdmissionMode};
@@ -552,6 +553,25 @@ struct OwnerWork {
     last_grant: (u64, u64),
 }
 
+/// Groups of waiting requests, in admission order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Stage {
+    Starved,
+    MustFix,
+    Aged,
+    Classed,
+}
+
+/// Admission order key; fields compare in declaration order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Rank {
+    stage: Stage,
+    priority: std::cmp::Reverse<u32>,
+    outside_first_project: bool,
+    last_grant: (u64, u64),
+    sequence: u64,
+}
+
 struct OwnerAdmission<'state> {
     owners: std::collections::BTreeMap<&'state str, OwnerWork>,
     share: u32,
@@ -596,6 +616,44 @@ impl<'state> OwnerAdmission<'state> {
             owners,
             share,
             waiting_under_share,
+        }
+    }
+
+    /// Admission order among waiting requests; the smallest rank goes first.
+    /// Requests that waited `max_wait_ms` lead, oldest first. Must-fix work follows,
+    /// then requests old enough for the aging reservation, oldest first. The rest are
+    /// ordered by class priority, first project, least recently granted owner, arrival.
+    #[implements("FR-017-AC-5", "FR-017-AC-6")]
+    fn rank(&self, request: &Request, config: &Config, clock: u64) -> Rank {
+        let waited = clock.saturating_sub(request.enqueued_clock_ms);
+        let reservation_ms = (u64::from(config.max_priority()) + 1).saturating_mul(config.aging_ms);
+        let by_arrival = |stage| Rank {
+            stage,
+            priority: std::cmp::Reverse(0),
+            outside_first_project: false,
+            last_grant: (0, 0),
+            sequence: request.sequence,
+        };
+        let outside_first_project = !config.is_first_project(request);
+        if waited >= config.max_wait_ms {
+            by_arrival(Stage::Starved)
+        } else if request.class == "must-fix" {
+            Rank {
+                outside_first_project,
+                ..by_arrival(Stage::MustFix)
+            }
+        } else if waited >= reservation_ms {
+            by_arrival(Stage::Aged)
+        } else {
+            Rank {
+                priority: std::cmp::Reverse(request.priority),
+                outside_first_project,
+                last_grant: self
+                    .owners
+                    .get(request.owner.as_str())
+                    .map_or((0, 0), |owner| owner.last_grant),
+                ..by_arrival(Stage::Classed)
+            }
         }
     }
 
@@ -768,6 +826,33 @@ impl State {
             })
     }
 
+    /// Hard cap and expected peak a queued request would be granted now.
+    #[implements("FR-017-AC-1")]
+    fn charge(&self, request: &Request, config: &Config) -> Result<(u64, u64)> {
+        let active = self.used().saturating_add(request.units);
+        let granted = crate::runtime::allocation(self, request, config, active)?;
+        Ok(match (&granted.source, granted.reservation) {
+            (crate::sizing::Source::Measured { .. }, Some(reservation)) => {
+                (granted.cap, reservation)
+            }
+            _ => (granted.cap, config.expected_memory_peak(granted.cap)),
+        })
+    }
+
+    /// Units charged to the live per-unit memory estimate. A measured request charges
+    /// none: its measured growth is checked against available memory instead.
+    fn estimated_units(&self, request: &Request, config: &Config) -> (u32, u32) {
+        let active = self.used().saturating_add(request.units);
+        let measured = config.memory_admission == MemoryAdmissionMode::LiveAvailable
+            && crate::runtime::allocation(self, request, config, active)
+                .is_ok_and(|a| matches!(a.source, crate::sizing::Source::Measured { .. }));
+        if measured {
+            (0, 0)
+        } else {
+            (self.used(), request.units)
+        }
+    }
+
     /// Charge future growth against live RAM and bound aggregate hard-cap exposure.
     /// Implements: FR-005-AC-4. Provenance: SWM-559.
     fn live_memory_blocks(
@@ -776,12 +861,8 @@ impl State {
         config: &Config,
         sample: &HostSample,
     ) -> Result<Vec<ix_build::wire::BlockObservation>> {
-        let cap = match crate::runtime::admission_memory_cap(
-            request,
-            config,
-            self.used().saturating_add(request.units),
-        ) {
-            Ok(cap) => cap,
+        let (cap, expected) = match self.charge(request, config) {
+            Ok(charge) => charge,
             Err(error) if error.code == ErrorCode::Request => {
                 // An impossible non-head request must not abort the queue's
                 // transaction while its head is temporarily blocked.
@@ -820,7 +901,9 @@ impl State {
             } else {
                 0
             };
-            headroom += u128::from(config.expected_memory_peak(cap).saturating_sub(usage));
+            headroom += u128::from(
+                crate::sizing::expected_peak(running, config, cap).saturating_sub(usage),
+            );
         }
         let mut blocks = Vec::new();
         let cap_limit = config.memory_cap_sum_limit();
@@ -835,7 +918,7 @@ impl State {
         let reserve = config
             .memory_reserve_bytes
             .max(config.memory_available_floor_bytes);
-        let needed = headroom + u128::from(config.expected_memory_peak(cap)) + u128::from(reserve);
+        let needed = headroom + u128::from(expected) + u128::from(reserve);
         // Missing available-memory telemetry must not authorize future growth.
         let available = sample.memory_available_bytes.unwrap_or(0);
         if needed > u128::from(available) {
@@ -909,55 +992,20 @@ impl State {
         OwnerAdmission::new(self, config).holds(request)
     }
 
+    /// The waiting request to admit next, by [`OwnerAdmission::rank`].
     /// Implements: FR-005-AC-4. Provenance: SWM-580, SWM-601.
+    #[implements("FR-017-AC-5", "FR-017-AC-6")]
     pub(crate) fn next<'a>(&'a self, config: &Config, clock: u64) -> Option<&'a Request> {
         let owners = OwnerAdmission::new(self, config);
-        let feasible = || {
-            self.requests.iter().filter(|request| {
+        self.requests
+            .iter()
+            .filter(|request| {
                 request.phase == Phase::Queued
                     && request.units <= config.capacity_units
                     && request.stop.is_none()
                     && !owners.holds(request)
             })
-        };
-        // Bound class starvation without bypassing owner or resource gates.
-        if let Some(starved) = feasible()
-            .filter(|r| clock.saturating_sub(r.enqueued_clock_ms) >= config.max_wait_ms)
-            .min_by_key(|r| r.sequence)
-        {
-            return Some(starved);
-        }
-        // Urgent work wins until an eligible request reaches the maximum wait.
-        if let Some(urgent) = feasible()
-            .filter(|r| r.class == "must-fix")
-            .min_by_key(|r| r.sequence)
-        {
-            return Some(urgent);
-        }
-        let reservation_ms = (u64::from(config.max_priority()) + 1).saturating_mul(config.aging_ms);
-        if let Some(reserved) = feasible()
-            .filter(|request| clock.saturating_sub(request.enqueued_clock_ms) >= reservation_ms)
-            .min_by_key(|request| request.sequence)
-        {
-            return Some(reserved);
-        }
-        // Unaged work takes owner turns; an aged eligible request must not
-        // lose its reservation to a stream of owners with older grant times.
-        let last_grant = |owner: &str| owners.owners.get(owner).map_or((0, 0), |o| o.last_grant);
-        let turn = feasible().map(|r| last_grant(&r.owner)).min()?;
-        let feasible = || feasible().filter(|r| last_grant(&r.owner) == turn);
-        feasible().max_by(|left, right| {
-            let priority = |request: &Request| {
-                u64::from(request.priority)
-                    .saturating_add(
-                        clock.saturating_sub(request.enqueued_clock_ms) / config.aging_ms,
-                    )
-                    .min(u64::from(config.max_priority()))
-            };
-            priority(left)
-                .cmp(&priority(right))
-                .then_with(|| right.sequence.cmp(&left.sequence))
-        })
+            .min_by_key(|request| owners.rank(request, config, clock))
     }
 
     /// Provenance: SWM-437. Trace: FR-005-AC-4, FR-015-AC-8
@@ -1017,8 +1065,9 @@ impl State {
                     }
                     MemoryAdmissionMode::LiveAvailable => {
                         if let Some(sample) = sample {
+                            let (used, units) = self.estimated_units(next, config);
                             !self.live_memory_blocks(next, config, sample)?.is_empty()
-                                || sample.block_reason(config, now, self.used(), next.units)
+                                || sample.block_reason(config, now, used, units)
                                     == Some("memory_reserve")
                         } else {
                             false
@@ -1037,7 +1086,8 @@ impl State {
         let Some(sample) = sample else {
             return Ok(Some("host_sample_unavailable"));
         };
-        if let Some(reason) = sample.block_reason(config, now, used, request.units) {
+        let (estimated, requested) = self.estimated_units(request, config);
+        if let Some(reason) = sample.block_reason(config, now, estimated, requested) {
             return Ok(Some(reason));
         }
         if config.memory_admission == MemoryAdmissionMode::LeaseAccounted {
@@ -1080,17 +1130,8 @@ impl State {
             .iter()
             .filter(|r| r.phase == Phase::Queued && r.stop.is_none())
             .collect();
-        let score = |r: &Request| {
-            u64::from(r.priority)
-                .saturating_add(clock.saturating_sub(r.enqueued_clock_ms) / config.aging_ms)
-                .min(u64::from(config.max_priority()))
-        };
-        queued.sort_by(|a, b| {
-            (b.class == "must-fix")
-                .cmp(&(a.class == "must-fix"))
-                .then_with(|| score(b).cmp(&score(a)))
-                .then_with(|| a.sequence.cmp(&b.sequence))
-        });
+        let owners = OwnerAdmission::new(self, config);
+        queued.sort_by_key(|request| owners.rank(request, config, clock));
         if let Some(head) = self.next(config, clock)
             && let Some(index) = queued.iter().position(|r| r.id == head.id)
         {
@@ -1173,9 +1214,11 @@ impl State {
                 );
             }
             if config.memory_admission == MemoryAdmissionMode::LiveAvailable {
+                let (used, requested) = self.estimated_units(request, config);
+                let estimated = u64::from(used) + u64::from(requested);
                 let limit = config
                     .memory_reserve_bytes
-                    .saturating_add(config.memory_per_unit_bytes.saturating_mul(units));
+                    .saturating_add(config.memory_per_unit_bytes.saturating_mul(estimated));
                 if let Some(available) =
                     sample.memory_available_bytes.filter(|bytes| *bytes < limit)
                 {
@@ -1307,8 +1350,7 @@ impl State {
             .iter()
             .find(|request| request.id == *id)
             .ok_or_else(|| Error::new(ErrorCode::Request, "unknown request"))?;
-        self.memory_history
-            .record(request, config.memory_rss_window_requests);
+        self.memory_history.record(request, config);
         self.event(id, config, now, clock)?;
         let children: Vec<_> = self
             .requests

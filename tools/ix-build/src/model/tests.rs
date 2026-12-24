@@ -1635,3 +1635,70 @@ fn parent_exit_withdraws_queued_children_without_touching_unrelated_requests() -
     assert_eq!(state.find(&other_id)?.phase, Phase::Queued);
     Ok(())
 }
+
+fn classed(sequence: u64, class: &str, priority: u32, owner: &str) -> Request {
+    let mut row = request(sequence, priority, 1, 0);
+    row.class = class.into();
+    row.owner = owner.into();
+    row
+}
+
+fn order(state: &State, config: &Config, clock: u64) -> Vec<u64> {
+    let positions = state.queue_positions(config, clock);
+    let mut rows: Vec<_> = state
+        .requests
+        .iter()
+        .filter(|r| r.phase == Phase::Queued)
+        .map(|r| (positions.get(&r.id.0).copied(), r.sequence))
+        .collect();
+    rows.sort_unstable();
+    rows.into_iter().map(|(_, sequence)| sequence).collect()
+}
+
+#[trace("FR-017-AC-5")]
+#[test]
+fn waiting_requests_go_by_class_then_first_project_then_owner_turn_then_arrival() {
+    let mut config = policy();
+    config.owner_running_share = Some(2);
+    // Owner `recent` was granted last, so its same-class work goes after `idle`'s.
+    let mut granted = classed(1, "point", 2, "recent");
+    granted.phase = Phase::Succeeded;
+    granted.started_at_ms = Some(50);
+    let rows = vec![
+        granted,
+        classed(2, "periodic", 0, "never"),
+        classed(3, "block", 1, "recent"),
+        classed(4, "block", 1, "idle"),
+        classed(5, "block", 1, "idle"),
+        classed(6, "point", 2, "recent"),
+        classed(7, "must-fix", 3, "recent"),
+    ];
+    let mut state = state(rows);
+    assert_eq!(order(&state, &config, 10), [7, 6, 4, 5, 3, 2]);
+    assert_eq!(state.next(&config, 10).map(|r| r.sequence), Some(7));
+    // The first project leads its own class only, by ticket team or by repository.
+    config.first_project = Some("swm".into());
+    state.requests[2].ticket = "SWM-1017".into();
+    assert_eq!(order(&state, &config, 10), [7, 6, 3, 4, 5, 2]);
+    state.requests[2].ticket = "TEST-1".into();
+    state.requests[4].telemetry.repo = "SWM".into();
+    assert_eq!(order(&state, &config, 10), [7, 6, 5, 4, 3, 2]);
+}
+
+#[trace("FR-017-AC-6")]
+#[test]
+fn an_aged_low_class_request_outranks_newer_first_project_and_must_fix_work() {
+    let mut config = policy();
+    config.max_wait_ms = 1_000;
+    config.first_project = Some("SWM".into());
+    let mut first = classed(2, "point", 2, "first");
+    first.ticket = "SWM-1".into();
+    first.enqueued_clock_ms = 399;
+    let mut urgent = classed(3, "must-fix", 3, "first");
+    urgent.enqueued_clock_ms = 399;
+    let state = state(vec![classed(1, "periodic", 0, "other"), first, urgent]);
+    // Four 100 ms aging steps reserve the turn below must-fix; the maximum wait leads all.
+    assert_eq!(order(&state, &config, 399), [3, 2, 1]);
+    assert_eq!(order(&state, &config, 400), [3, 1, 2]);
+    assert_eq!(order(&state, &config, 1_000), [1, 3, 2]);
+}
