@@ -20,7 +20,8 @@ its ticket.
   optional named memory size.
 - The peak resident memory and outcome of each finished run, retained in the
   existing admission store.
-- Host policy: headroom, reservation percentile, minimum runs, minimum size,
+- Host policy: headroom on the cap and on the reservation, reservation
+  percentile, spread limit, minimum runs, minimum size, peak retention period,
   raise after a kill, number of retained kinds, class priorities, first
   project, default sizes and maximum sizes.
 
@@ -35,16 +36,37 @@ its ticket.
 ## Behavior
 
 - A kind SHALL be the combination of priority class, repository and command
-  shape. The command shape is the Cargo subcommand, or the program name of any
-  other command, after `env`, `timeout` and `nice` prefixes.
-- A kind with at least the policy's minimum number of measured runs SHALL
-  receive a hard cap of its largest retained peak plus the policy headroom, and
-  a reservation of its policy percentile peak plus the same headroom.
-- If every retained run of a kind used fewer jobs than the request, then
-  ix-build SHALL scale each peak by the ratio of the job counts.
-- If a run is killed for exceeding its own memory cap, then the next size of
-  that kind SHALL be at least the killed run's cap plus the policy raise,
-  including when the kind has fewer than the minimum number of runs.
+  shape, read after any `env`, `timeout` and `nice` prefixes.
+- The command shape of a Cargo command SHALL be its subcommand with its package
+  and target selection: `--workspace`, `-p`, `--exclude`, `--all-targets`,
+  `--lib`, `--bins`, `--bin`, `--tests`, `--test`, `--examples`, `--example`,
+  `--benches`, `--bench` and `--doc`, in any order. The command shape of any
+  other command SHALL be its program name.
+- A kind SHALL be sized from history once it has the policy's minimum number of
+  recent runs. Recent runs are the newest runs of the kind, up to the policy
+  window.
+- The hard cap SHALL be the largest retained peak plus the policy headroom. The
+  largest peak SHALL stay retained for the policy retention period, even after
+  smaller runs have filled the window.
+- The reservation SHALL be the policy percentile of the recent peaks plus the
+  reservation headroom. If the largest retained peak exceeds that percentile by
+  more than the policy spread limit, then ix-build SHALL reserve from the
+  largest peak instead.
+- Until the policy's minimum number of runs used at least the requested jobs,
+  ix-build SHALL scale the peaks of runs with fewer jobs by the ratio of the
+  job counts, and SHALL use the larger of the scaled and the direct values.
+- When ix-build sets a command's job count, it SHALL NOT grant a job count
+  whose measured size exceeds the maximum size, unless the minimum number of
+  runs has finished under that maximum with at least that many jobs. It SHALL
+  grant the largest smaller count that fits, and at least one job.
+- If a run is killed by its own memory cap, then the next cap of that kind SHALL
+  be at least the killed run's cap plus the policy raise and at least the policy
+  default for the class. If a second run is killed before one finishes with a
+  peak at or above the killed cap, then the next cap SHALL be the maximum size.
+- A kill SHALL count as a kill by the run's own cap only when the measured peak
+  is within one percent of that cap or above it. A kill inside a nested scope, a
+  kill by the limit shared by all leases, and a kill whose cause is not known
+  SHALL raise nothing, and the final result SHALL name that cause.
 - If a request's kind has no usable history, then ix-build SHALL apply the
   host policy's default size for its class.
 - A derived size SHALL NOT exceed the request maximum, the class cap or, in
@@ -58,6 +80,9 @@ its ticket.
   arrival. `must-fix` requests skip the owner turn.
 - A request belongs to the first project when its ticket's team key or its
   repository equals the policy value `first_project`, ignoring case.
+- `policy set` SHALL write only the named key and the keys already present in the
+  policy file, because an older ix-build process refuses a policy with a key it
+  does not know.
 - The aging reservation and the maximum wait SHALL keep precedence over class
   and first project, so that every eligible request is eventually admitted.
 
@@ -66,21 +91,26 @@ its ticket.
 | ID | Constraint | Type | Validation |
 |----|------------|------|------------|
 | FR-017-CON-1 | Sizing history SHALL be kept in the existing admission store, in a format that ix-build 0.2.0 reads | Compatibility | Test |
-| FR-017-CON-2 | Headroom, percentile, minimum runs, minimum size, raise, retained kinds, class priorities and first project SHALL be host policy values | Operational | Test |
+| FR-017-CON-2 | Both headrooms, percentile, spread limit, minimum runs, minimum size, retention period, raise, retained kinds, class priorities and first project SHALL be host policy values | Operational | Test |
 
 ## Acceptance Criteria
 
 | ID | Criteria | Verification |
 |----|----------|--------------|
-| FR-017-AC-1 | A request without a named size whose kind has enough measured runs is granted a cap and reservation computed from those runs and the policy headroom, bounded by the policy maximum | Test |
-| FR-017-AC-2 | After a run is killed for exceeding its own cap, the next unnamed request of that kind receives a larger cap; a kill inside a nested scope raises nothing | Test |
+| FR-017-AC-1 | A request without a named size whose kind has enough measured runs is granted a cap and reservation computed from those runs and the policy headroom, bounded by the policy maximum and the class cap, and live admission charges that reservation for the request and for running leases | Test |
+| FR-017-AC-2 | After one kill by its own cap, the next unnamed request of that kind receives at least the raised cap and the class default, and after a second kill the maximum; a kill by a nested scope, by the shared limit or of unknown cause raises nothing and is named in the final result | Test |
 | FR-017-AC-3 | A request whose kind has no usable history receives the host policy default | Test |
 | FR-017-AC-4 | A named size is applied unchanged, and a named size above the policy maximum is refused | Test |
 | FR-017-AC-5 | Waiting requests are admitted by class priority, then first project, then owner turn, then arrival | Test |
 | FR-017-AC-6 | A waiting request of a lower class outside the first project is admitted ahead of newer higher-ranked requests once its aging reservation or maximum wait is due | Test |
 | FR-017-AC-7 | Status and the final result report the wait reasons and the size asked, granted and reserved with its basis and run count | Test |
 | FR-017-AC-8 | Metrics expose reserved and measured peak bytes per kind and queue waits by priority class | Test |
-| FR-017-AC-9 | Replaying a recorded distribution admits more requests at once with measured sizes than with flat 16 GB sizes on a 66 GB host, and no recorded peak exceeds the cap derived from its kind's records | Test |
+| FR-017-AC-9 | Replaying recorded leases in order, each sized only from earlier ones and rerun after a kill, kills no lease more than twice and at most 2% of leases at all; the same leases queued on a 66 GB host admit more at once than with flat 16 GB sizes | Test |
+| FR-017-AC-10 | A measured request whose size at the requested jobs exceeds the maximum is granted fewer jobs that fit | Test |
+| FR-017-AC-11 | A kind whose largest retained peak exceeds the spread limit reserves from its largest peak | Test |
+| FR-017-AC-12 | A large peak still sets the cap after smaller runs fill the window, until its retention period ends | Test |
+| FR-017-AC-13 | Fewer than the minimum number of runs at the requested jobs do not replace the scaled estimate | Test |
+| FR-017-AC-14 | `policy set` adds no key other than the one named | Test |
 
 ## Dependencies
 
